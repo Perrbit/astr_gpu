@@ -15,6 +15,7 @@ program output_fields_probe
   use output_fields, only: begin_derived_output_cpu,pack_derived_output_cpu,end_derived_output_cpu
   use output_lineage, only: prepare_output_lineage,stage_output_lineage
   use checkpoint_state_io, only: checkpoint_state_identity
+  use benchmark_runtime, only: configure_insitu_timing
 #ifdef TEST_FIELDS_GPU
   use commarray_gpu, only: rho_d,vel_d,prs_d,tmp_d,dxi_d
   use commarray_gpu, only: tve_d,spc_d
@@ -122,8 +123,14 @@ program output_fields_probe
     call MPI_Finalize(ierr)
     stop
   endif
-  cells(decomposition)=cells(decomposition)/ranks
-  origin(decomposition)=rank*cells(decomposition)
+  if(decomposition==0.and.fault=='derived_shared'.and.ranks==4) then
+    cells(1)=4
+    cells(2)=merge(2,4,rank/2==0)
+    origin=[4*mod(rank,2),2*(rank/2),0]
+  else
+    cells(decomposition)=cells(decomposition)/ranks
+    origin(decomposition)=rank*cells(decomposition)
+  endif
   im=cells(1); jm=cells(2); km=cells(3)
   allocate(rho(-hm:im+hm,-hm:jm+hm,-hm:km+hm),vel(-hm:im+hm,-hm:jm+hm,-hm:km+hm,3), &
     prs(-hm:im+hm,-hm:jm+hm,-hm:km+hm),tmp(-hm:im+hm,-hm:jm+hm,-hm:km+hm), &
@@ -314,7 +321,12 @@ program output_fields_probe
     stop
   endif
   if(fault(1:8)=='derived_') then
+    if(fault=='derived_shared') call configure_insitu_timing()
     derived=[(m,m=1,14)]; derived_count=14; derived_budget=2160
+    if(fault=='derived_shared') then
+      call get_command_argument(6,argument)
+      if(len_trim(argument)>0) read(argument,*) derived_budget
+    endif
     units='si'
     call get_command_argument(5,argument)
     if(len_trim(argument)>0) units=argument

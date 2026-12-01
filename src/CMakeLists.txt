@@ -142,6 +142,7 @@ set(ASTR_SOURCES
   mainloop.F90
   output_config.F90
   output_input_resources.F90
+  parallel_slab_io.F90
   output_fields.F90
   index_slice_stencil.F90
   index_slice_source.F90
@@ -329,6 +330,10 @@ if(ASTR_WITH_CUDA AND ASTR_CUDA_LINEINFO AND CMAKE_Fortran_COMPILER_ID MATCHES "
 endif()
 if(BUILD_TESTING)
   enable_language(CXX)
+  add_executable(parallel_slab_io_probe EXCLUDE_FROM_ALL
+    parallel_slab_io.F90 ../tests/gpu_validation/parallel_slab_io_probe.F90)
+  target_include_directories(parallel_slab_io_probe PRIVATE ${HDF5_INCLUDE_DIRS})
+  target_link_libraries(parallel_slab_io_probe PRIVATE MPI::MPI_Fortran ${HDF5_Fortran_LIBRARIES})
   add_executable(keep_operator_probe EXCLUDE_FROM_ALL
     astr_precision.F90 keep_operator.F90 ../tests/gpu_validation/keep_operator_probe.F90)
   add_executable(keep_sbp63_probe EXCLUDE_FROM_ALL

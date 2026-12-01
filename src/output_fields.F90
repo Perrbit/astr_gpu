@@ -6,6 +6,8 @@ module output_fields
   use hdf5
   use checkpoint_state_io, only: checkpoint_state_identity,checkpoint_state_require
   use insitu_run_config, only: catalog_field_names
+  use benchmark_runtime, only: insitu_timing_active
+  use parallel_slab_io, only: slab_layout,slab_open,slab_close,slab_tiles,slab_batch,slab_assemble,slab_write,slab_any_failed
   implicit none
   private
   public :: write_basic_output,pack_basic_output_cpu,basic_output_names,write_slice_output_xdmf
@@ -308,11 +310,14 @@ contains
     character(*),optional,intent(in) :: file_name
     logical,optional,intent(in) :: write_xml
     real(real_kind),allocatable :: values(:),xyz(:,:)
+    real(real_kind),allocatable :: gathered(:),slab(:)
+    type(slab_layout) :: layout
     integer(int64) :: capacity,local_nodes,local_tiles,max_tiles,tile,ntiles(3),tile_grid(3),header(11),agreed(11)
     integer :: owned(3),first(3),extent(3),block(3),start(3),global_start(3),dim,position,m,i,j,k,n,err,rank
     integer :: selected_dims(3),ndims,d,nodes,status,packed_components,space_rank,verify_flag,agreed_verify
     integer :: bounds(2,3),lower(3),upper(3),coordinate_components
     integer :: selected_derived(14),nfields
+    integer :: tile_capacity,receive_nodes,slab_words,slab_start(3),slab_extent(3),tile_writer
     integer(hid_t) :: file,location,access,xfer,native,storage_type,sets(size(catalog_field_names)+2), &
       spaces(size(catalog_field_names)+2),mem,integer_set,integer_space,dtype
     integer(hsize_t) :: shape3(3),shape4(4),counts(4),offsets(4),memory_shape(1),actual_dims(4),max_dims(4)
@@ -325,6 +330,8 @@ contains
     character(:),allocatable :: basename,hdf_path,xml_path
     character(1024) :: geometry_source,agreed_geometry
     integer :: geometry_flag,agreed_geometry_flag
+    logical :: aggregate,timed,layout_valid,assembled,vector_fused,slab_failed
+    real(8) :: volume_started,phase_started,gather_seconds,write_seconds
     call MPI_Comm_rank(comm,rank,err)
     call require(err==MPI_SUCCESS,comm,'rank')
     call require(all(global_shape>1).and.all(cells>0).and.all(origin>=0).and. &
@@ -372,6 +379,10 @@ contains
     if(present(geometry_only)) only_geometry=geometry_only
     if(present(geometry_file)) geometry_source=geometry_file
     write_coordinates=geometry_source==basename
+    aggregate=axis==0.and..not.only_geometry.and..not.write_coordinates
+    timed=aggregate.and.insitu_timing_active()
+    gather_seconds=0.d0;write_seconds=0.d0
+    if(timed) volume_started=MPI_Wtime()
     call require(.not.only_geometry.or.write_coordinates,comm,'geometry writer cannot reference other geometry')
     call require(.not.verifying.or.only_geometry,comm,'verification requires geometry-only mode')
     call require(.not.only_geometry.or.catalog_mode.or.nfields==components,comm,'geometry cannot contain derived fields')
@@ -382,7 +393,9 @@ contains
     call require(err==MPI_SUCCESS.and.verify_flag==agreed_verify,comm,'geometry verification differs between ranks')
     call require(len_trim(geometry_source)>0.and.scan(trim(geometry_source),'&<>"')==0, &
       comm,'invalid geometry reference')
-    agreed_geometry=geometry_source; geometry_flag=merge(1,0,only_geometry); agreed_geometry_flag=geometry_flag
+    agreed_geometry=geometry_source
+    geometry_flag=merge(1,0,only_geometry)+merge(2,0,aggregate)
+    agreed_geometry_flag=geometry_flag
     call MPI_Bcast(agreed_geometry,1024,MPI_CHARACTER,0,comm,err)
     call require(err==MPI_SUCCESS.and.agreed_geometry==geometry_source,comm,'geometry reference differs between ranks')
     call MPI_Bcast(agreed_geometry_flag,1,MPI_INTEGER,0,comm,err)
@@ -426,15 +439,32 @@ contains
     do d=1,3
       block(d)=int(min(int(owned(d),int64),capacity/product(int(block,int64))))
     enddo
-    capacity=product(int(block,int64))
-    peak_bytes=capacity*real_bytes*(packed_components+coordinate_components)
+    if(aggregate) then
+      call require(.not.present(index_ranges).and..not.adding.and.len_trim(group)==0,comm,'x-group write requires full volume')
+      call slab_open(layout,comm,global_shape,origin,owned,layout_valid)
+      call require(layout_valid,comm,'x-group volume ownership')
+      call slab_tiles(layout,capacity,buffer_bytes,host_budget,packed_components+coordinate_components,make_velocity, &
+        block,tile_capacity,receive_nodes,slab_words,vector_fused,peak_bytes,layout_valid)
+      call require(layout_valid,comm,'volume x-group packing budget')
+      allocate(gathered(receive_nodes),slab(slab_words),stat=status)
+      call require(status==0,comm,'volume x-group buffers')
+      capacity=tile_capacity
+    else
+      capacity=product(int(block,int64))
+      peak_bytes=capacity*real_bytes*(packed_components+coordinate_components)
+    endif
     allocate(values(int(capacity)*packed_components),xyz(merge(int(capacity),0,need_coordinates),3),stat=status)
     call require(status==0,comm,'packing allocation')
     ntiles=(int(owned,int64)+block-1)/block
     local_tiles=0
     if(participates) local_tiles=product(ntiles)
-    call MPI_Allreduce(local_tiles,max_tiles,1,MPI_INTEGER8,MPI_MAX,comm,err)
-    call require(err==MPI_SUCCESS,comm,'tile count')
+    if(aggregate) then
+      ntiles=(int(layout%shape,int64)+block-1)/block
+      max_tiles=product(ntiles)
+    else
+      call MPI_Allreduce(local_tiles,max_tiles,1,MPI_INTEGER8,MPI_MAX,comm,err)
+      call require(err==MPI_SUCCESS,comm,'tile count')
+    endif
     ndims=3
     selected_dims=[1,2,3]
     if(axis>0) then
@@ -491,8 +521,8 @@ contains
     call require(err==0,comm,'close access property')
     call h5pcreate_f(H5P_DATASET_XFER_F,xfer,err)
     call require(err==0,comm,'transfer property')
-    call h5pset_dxpl_mpio_f(xfer,H5FD_MPIO_COLLECTIVE_F,err)
-    call require(err==0,comm,'collective transfer property')
+    call h5pset_dxpl_mpio_f(xfer,merge(H5FD_MPIO_INDEPENDENT_F,H5FD_MPIO_COLLECTIVE_F,aggregate),err)
+    call require(err==0,comm,'dataset transfer mode')
     native=h5kind_to_type(real_kind,H5_REAL_KIND)
     storage_type=H5T_IEEE_F64LE
     if(real_bytes==4) storage_type=H5T_IEEE_F32LE
@@ -583,13 +613,22 @@ contains
       call text_attribute(file,'index_range_order','i_min i_max j_min j_max k_min k_max',comm)
     endif
     field_bytes=0
+    slab_failed=.false.
     do tile=0,max_tiles-1
       nodes=0; start=0; extent=1
-      if(tile<local_tiles) then
+      if(aggregate) then
+        tile_grid=[mod(tile,ntiles(1)),mod(tile/ntiles(1),ntiles(2)),tile/(ntiles(1)*ntiles(2))]
+        slab_start=layout%first+int(tile_grid)*block
+        slab_extent=min(block,layout%shape-int(tile_grid)*block)
+        call slab_batch(layout,slab_start,slab_extent,start,extent,tile_writer,assembled)
+        nodes=product(extent)
+      else if(tile<local_tiles) then
         tile_grid=[mod(tile,ntiles(1)),mod(tile/ntiles(1),ntiles(2)),tile/(ntiles(1)*ntiles(2))]
         start=first+int(tile_grid)*block
         extent=min(block,owned-int(tile_grid)*block)
         nodes=product(extent)
+      endif
+      if(nodes>0) then
         if(.not.only_geometry) call pack(start,extent,nfields,values(:nodes*nfields))
         if(need_coordinates) then
           n=0
@@ -606,6 +645,14 @@ contains
       equal_values=.true.
       if(need_coordinates) equal_values=all_finite_xyz(xyz,nodes)
       if(.not.only_geometry) equal_values=equal_values.and.all_finite(values(:nodes*nfields))
+      if(aggregate) then
+        slab_failed=slab_any_failed(layout,.not.equal_values)
+        if(slab_failed) exit
+        call transfer_slab()
+        slab_failed=slab_any_failed(layout,slab_failed)
+        if(slab_failed) exit
+        cycle
+      endif
       call require(equal_values,comm,'nonfinite basic fields')
       global_start=origin+start-bounds(1,:)
       memory_shape=max(1,nodes)
@@ -642,6 +689,10 @@ contains
       call h5sclose_f(mem,err)
       call require(err==0,comm,'close tile memory space')
     enddo
+    if(aggregate) then
+      call require(.not.slab_failed,comm,'write finite volume x-group data')
+      call slab_close(layout)
+    endif
     do m=1,nfields+2
       selected_set=(m<=nfields.and..not.only_geometry).or. &
         (m==nfields+1.and.make_velocity.and..not.only_geometry).or.(m==nfields+2.and.write_coordinates)
@@ -665,13 +716,67 @@ contains
         trim(geometry_source),derived_indices,field_selection,basename)
     if(rank/=0) err=0
     call require(err==0,comm,'write XDMF')
+    if(timed) write(*,'(a,1x,i0,1x,i0,1x,l1,3(1x,es24.16e3))') 'ASTR_VOLUME_IO_TIMING',identity%step,rank,aggregate, &
+      gather_seconds,write_seconds,MPI_Wtime()-volume_started
   contains
+    subroutine transfer_slab()
+      integer :: component,slab_nodes
+      slab_nodes=product(slab_extent)
+      do component=1,nfields
+        call transfer_slab_scalar(sets(component),spaces(component),values((component-1)*nodes+1:component*nodes),0)
+      enddo
+      if(.not.make_velocity) return
+      if(vector_fused) then
+        do component=1,3
+          if(timed) phase_started=MPI_Wtime()
+          if(assembled) then
+            call slab_assemble(layout,slab_start,slab_extent,values(component*nodes+1:(component+1)*nodes), &
+              gathered,slab,component,3)
+          elseif(layout%rank==tile_writer) then
+            slab(component:3*nodes:3)=values(component*nodes+1:(component+1)*nodes)
+          endif
+          if(timed) gather_seconds=gather_seconds+MPI_Wtime()-phase_started
+        enddo
+        if(layout%rank==tile_writer) call timed_slab_write(sets(nfields+1),spaces(nfields+1),slab(:3*slab_nodes),-3)
+      else
+        do component=1,3
+          call transfer_slab_scalar(sets(nfields+1),spaces(nfields+1),values(component*nodes+1:(component+1)*nodes),component)
+        enddo
+      endif
+    end subroutine
+
+    subroutine transfer_slab_scalar(set,space,data,component)
+      integer(hid_t),intent(in) :: set,space
+      real(real_kind),contiguous,intent(in) :: data(:)
+      integer,intent(in) :: component
+      if(assembled) then
+        if(timed) phase_started=MPI_Wtime()
+        call slab_assemble(layout,slab_start,slab_extent,data,gathered,slab,1,1)
+        if(timed) gather_seconds=gather_seconds+MPI_Wtime()-phase_started
+        if(layout%rank==tile_writer) call timed_slab_write(set,space,slab(:product(slab_extent)),component)
+      elseif(layout%rank==tile_writer) then
+        call timed_slab_write(set,space,data,component)
+      endif
+    end subroutine
+
+    subroutine timed_slab_write(set,space,data,component)
+      integer(hid_t),intent(in) :: set,space
+      real(real_kind),contiguous,intent(in) :: data(:)
+      integer,intent(in) :: component
+      if(slab_failed) return
+      if(timed) phase_started=MPI_Wtime()
+      call slab_write(set,space,native,xfer,slab_start,slab_extent,component,data,err)
+      slab_failed=err/=0
+      if(timed) write_seconds=write_seconds+MPI_Wtime()-phase_started
+    end subroutine
+
     subroutine transfer_component(set,space,data,vector_component)
       integer(hid_t),intent(in) :: set,space
       real(real_kind),intent(inout) :: data(:)
       integer,intent(in) :: vector_component
       integer :: rank_dims,shift
       real(real_kind) :: empty(1)
+      if(timed) phase_started=MPI_Wtime()
       shift=merge(1,0,vector_component>0); rank_dims=ndims+shift
       offsets(shift+1:rank_dims)=int(global_start(selected_dims(:ndims)),hsize_t)
       counts(shift+1:rank_dims)=int(extent(selected_dims(:ndims)),hsize_t)
@@ -695,6 +800,7 @@ contains
         call h5dwrite_f(set,native,empty,memory_shape,err,mem_space_id=mem,file_space_id=space,xfer_prp=xfer)
       endif
       call require(err==0,comm,'field tile transfer')
+      if(timed) write_seconds=write_seconds+MPI_Wtime()-phase_started
     end subroutine
   end subroutine
 

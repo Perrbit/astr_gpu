@@ -464,9 +464,11 @@ def derived_probe(probe, path, mode, *, ranks=2, decomposition=1, components=6, 
 
 def derived_reference(ranks, decomposition):
     k, j, i = np.indices((5, 7, 9))
-    owner = np.zeros_like(i)
-    if ranks == 2:
-        owner = (i, j, k)[decomposition-1] >= (8, 6, 4)[decomposition-1]//2
+    if decomposition == 0:
+        owner = (i >= 4) + 2*(j >= 2)
+    else:
+        width = (8, 6, 4)[decomposition-1]//ranks
+        owner = np.minimum((i, j, k)[decomposition-1]//width, ranks-1)
     encoding = 100*i + 10*j + k + owner/1024
     return encoding, np.stack((i+j/32, j+i/16, k+i*j/64), axis=-1)
 
@@ -522,6 +524,40 @@ def test_derived_field_layout(probe, tmp_path, decomposition, mode, selection):
         assert peak <= 2160
         assert size == coordinates[selected][..., 0].size*(6+len(selection))*8
     assert sum(p.stat().st_size for p in tmp_path.rglob("*") if p.is_file()) < 4*1024**2
+
+
+@pytest.mark.parametrize("ranks,decomposition,budget,components", [
+    (1, 1, 2160, 6), (4, 1, 2160, 6), (2, 2, 2160, 6), (2, 3, 2160, 6), (4, 0, 2160, 6),
+    (4, 0, 256, 6), (4, 0, 2160, 12),
+])
+def test_volume_x_slab_preserves_rank_encoded_fields(probe, tmp_path, ranks, decomposition, budget, components):
+    for axis in range(4):
+        (tmp_path / f"0_{axis}").mkdir()
+        (tmp_path / f"geometry_{axis}").mkdir()
+    run = run_probe([MPIEXEC, "--oversubscribe", "--mca", "coll_hcoll_enable", "0", "-n", str(ranks),
+                     str(probe), str(tmp_path), str(components), str(decomposition), "derived_shared", "si",
+                     str(budget)], env={**os.environ, "ASTR_INSITU_TIMING": "1"})
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.count("OUTPUT_DERIVED_LAYOUT_PASS") == ranks
+    reports = [line.split() for line in run.stdout.splitlines() if line.startswith("ASTR_VOLUME_IO_TIMING ")]
+    assert len(reports) == ranks and all(line[3] == "T" for line in reports)
+    peak, _ = map(int, (tmp_path / "0_0/budget.txt").read_text().split())
+    assert peak <= budget
+    encoding, coordinates = derived_reference(ranks, decomposition)
+    names = NAMES[:components]+DERIVED_NAMES
+    for axis, selected in [(0, np.s_[:, :, :]), (1, np.s_[:, :, 4])]:
+        frame = tmp_path / f"0_{axis}"
+        with h5py.File(frame / "data.h5") as data:
+            assert set(data) == {"metadata", "velocity", *names}
+            for c, name in enumerate(names, 1):
+                offset = c/16 if c <= components else (c-components)/32
+                assert data[name][:].tobytes() == (encoding+offset)[selected].tobytes(), name
+            assert data["velocity"][:].tobytes() == np.stack([(encoding+c/16)[selected] for c in (2, 3, 4)], axis=-1).tobytes()
+        with h5py.File(tmp_path / f"geometry_{axis}/data.h5") as geometry:
+            assert geometry["coordinates"][:].tobytes() == coordinates[selected].tobytes()
+        xml = ET.parse(frame / "data.xdmf")
+        assert xml.find(".//Geometry/DataItem").text.strip() == f"../geometry_{axis}/data.h5:/coordinates"
+        assert [a.attrib["Name"] for a in xml.findall(".//Attribute")] == names+["velocity"]
 
 
 @pytest.mark.parametrize("components,units,ranks", [(12, "si", 2), (6, "dimensionless", 1)])
