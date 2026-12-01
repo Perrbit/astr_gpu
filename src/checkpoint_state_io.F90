@@ -4,6 +4,7 @@ module checkpoint_state_io
   use ieee_arithmetic, only: ieee_is_finite
   use mpi
   use hdf5
+  use parallel_slab_io, only: slab_layout,slab_open,slab_close,slab_tiles,slab_batch,slab_assemble,slab_write,slab_any_failed
   implicit none
   private
   public :: checkpoint_state_transfer, checkpoint_state_identity
@@ -337,7 +338,7 @@ contains
 
   subroutine checkpoint_perfect_gas_state(path,writing,global_shape,origin,cells,halo, &
                                          q,rho,vel,prs,tmp,identity,budget,comm,allow_repartition,restored_exact,refresh_halos, &
-                                         repartition_axes,exact)
+                                         repartition_axes,exact,write_buffer_bytes)
     character(*),intent(in) :: path
     logical,intent(in) :: writing
     logical,optional,intent(in) :: allow_repartition
@@ -350,6 +351,7 @@ contains
       prs(:,:,:),tmp(:,:,:)
     type(checkpoint_state_identity),intent(inout) :: identity
     integer(int64),intent(in) :: budget
+    integer(int64),optional,intent(in) :: write_buffer_bytes
     real(real_kind),allocatable :: buffer(:,:,:,:)
     integer(int64) :: remaining
     integer :: extents(3)
@@ -375,7 +377,7 @@ contains
     ! Role 2 preserves q and cached primitives independently, including halos.
     call checkpoint_state_transfer(path,writing,restore_exact,global_shape,origin,cells,halo, &
       buffer,identity,remaining,comm,role=2,allow_repartition=permit,restored_exact=matched, &
-      repartition_axes=repartition_axes)
+      repartition_axes=repartition_axes,write_buffer_bytes=write_buffer_bytes)
     if(present(restored_exact)) restored_exact=matched
     if (.not.writing) then
       if(.not.matched) then
@@ -392,7 +394,8 @@ contains
 
   subroutine checkpoint_air5_state(path,writing,global_shape,origin,cells,halo, &
                                   q,carry,compensated,rho,vel,prs,tmp,tve,spc,identity,budget,comm, &
-                                  allow_repartition,restored_exact,refresh_halos,repartition_axes,step_history)
+                                  allow_repartition,restored_exact,refresh_halos,repartition_axes,step_history, &
+                                  write_buffer_bytes)
     character(*),intent(in) :: path
     logical,intent(in) :: writing,compensated
     logical,optional,intent(in) :: allow_repartition,repartition_axes(3)
@@ -405,6 +408,7 @@ contains
     real(real_kind),allocatable,optional,intent(inout) :: step_history(:,:,:)
     type(checkpoint_state_identity),intent(inout) :: identity
     integer(int64),intent(in) :: budget
+    integer(int64),optional,intent(in) :: write_buffer_bytes
     real(real_kind),allocatable :: buffer(:,:,:,:)
     integer(int64) :: remaining,metadata(2),expected(2)
     integer :: extents(3),h
@@ -448,7 +452,7 @@ contains
     endif
     call checkpoint_state_transfer(path,writing,.true.,global_shape,origin,cells,halo, &
       buffer,identity,remaining,comm,role=7,metadata=metadata,allow_repartition=permit,restored_exact=matched, &
-      repartition_axes=repartition_axes)
+      repartition_axes=repartition_axes,write_buffer_bytes=write_buffer_bytes)
     if(present(restored_exact)) restored_exact=matched
     call require(all(metadata==expected),comm,'AIR5 compensation contract mismatch')
     if(.not.writing) then
@@ -664,7 +668,7 @@ contains
 
   subroutine checkpoint_state_transfer(path,writing,exact,global_shape,origin,cells,halo,q,identity, &
                                        buffer_limit,comm,role,metadata,allow_repartition,restored_exact,repartition_axes,group_name, &
-                                       physical_only,statistics_segment)
+                                       physical_only,statistics_segment,write_buffer_bytes)
     character(*), intent(in) :: path
     character(*),optional,intent(in) :: group_name
     logical, intent(in) :: writing,exact
@@ -679,16 +683,23 @@ contains
     real(real_kind), contiguous, intent(inout) :: q(:,:,:,:)
     type(checkpoint_state_identity), intent(inout) :: identity
     integer(int64), intent(in) :: buffer_limit
+    integer(int64), optional,intent(in) :: write_buffer_bytes
     integer(int64) :: header(13),agreed(13),local(8),owned(3),full(3),g(3),points,extras_count,offset,total
     integer(int64) :: metadata_root(64)
     integer :: metadata_count,root_metadata_count
     integer(int64), allocatable :: partitions(:),current(:)
     real(real_kind), allocatable :: extras(:)
-    integer(hid_t) :: file,container,access,xfer,dset,space,mem,native,storage_type
+    real(real_kind), allocatable :: slab_local(:),gathered(:),slab(:)
+    type(slab_layout) :: layout
+    integer(hid_t) :: file,container,access,xfer,independent,dset,space,mem,native,storage_type
     integer(hsize_t) :: dims3(3),mdims3(3),start3(3),count3(3),dims1(1),mdims1(1),start1(1),count1(1)
-    integer :: rank,np,err,mpi_i64,ncomp,old_np,r,a,i,j,k,m,n,allocerr,mode(4),root_mode(4),state_role
+    integer :: rank,np,err,mpi_i64,ncomp,old_np,r,a,i,j,k,m,n,allocerr,mode(5),root_mode(5),state_role
     integer :: axes_mode(3),root_axes(3),producer_bytes
-    logical :: permit,restore_exact,matched,lean,segment_present
+    integer :: slab_block(3),slab_capacity,receive_nodes,slab_words,timing_status
+    integer(int64) :: slab_tiles_per_axis(3),slab_peak
+    logical :: permit,restore_exact,matched,lean,segment_present,use_slabs,valid,fused,timed_write
+    real(8) :: slab_elapsed,transfer_elapsed,phase_started
+    character(8) :: timing_mode
     character(16) :: name
     character(64) :: partition_error
     character(len(path)) :: root_path
@@ -703,9 +714,12 @@ contains
     restore_exact=exact
     lean=.false.
     if(present(physical_only)) lean=physical_only
-    mode=[merge(1,0,writing),merge(1,0,exact),merge(1,0,permit),merge(1,0,present(statistics_segment))]
+    use_slabs=.false.
+    if(present(write_buffer_bytes)) use_slabs=writing.and.write_buffer_bytes>0
+    mode=[merge(1,0,writing),merge(1,0,exact),merge(1,0,permit),merge(1,0,present(statistics_segment)), &
+      merge(1,0,use_slabs)]
     root_mode=mode
-    call MPI_Bcast(root_mode,4,MPI_INTEGER,0,comm,err)
+    call MPI_Bcast(root_mode,size(root_mode),MPI_INTEGER,0,comm,err)
     call require(err==MPI_SUCCESS.and.all(root_mode==mode),comm,'transfer mode mismatch')
     axes_mode=1
     if(present(repartition_axes)) axes_mode=merge(1,0,repartition_axes)
@@ -743,6 +757,7 @@ contains
       (state_role==8.and.ncomp==26).or.(state_role==9.and.(ncomp==34.or.ncomp==204)).or. &
       (state_role==10.and.ncomp==136).or.(state_role==11.and.ncomp==5.and.lean), &
       comm,'state component role')
+    if(use_slabs) call require(any(state_role==[2,7,11]).and..not.present(group_name),comm,'state slab write role')
     g=int(global_shape,int64)
     header=[magic,schema,1_int64,g,int(ncomp,int64),int(np,int64),identity%step, &
       real_to_word(identity%time),real_to_word(identity%dt_used),real_to_word(identity%dt_next), &
@@ -885,9 +900,36 @@ contains
     mdims3=full
     count3=owned
     if (.not.writing.and..not.restore_exact) count3=int(cells,hsize_t)+1
+    if(use_slabs) then
+      ! The offset and length of rank_extras are already fixed by the saved table.
+      deallocate(current,partitions)
+      call slab_open(layout,comm,global_shape,origin,int(owned),valid)
+      call require(valid,comm,'state x-group ownership')
+      call slab_tiles(layout,product(owned),write_buffer_bytes,buffer_limit,1,.false., &
+        slab_block,slab_capacity,receive_nodes,slab_words,fused,slab_peak,valid)
+      call require(valid,comm,'state x-group packing budget')
+      allocate(slab_local(slab_capacity),gathered(receive_nodes),slab(slab_words),stat=allocerr)
+      call require(allocerr==0,comm,'state x-group buffers')
+      slab_tiles_per_axis=(int(layout%shape,int64)+slab_block-1)/slab_block
+      call h5pcreate_f(H5P_DATASET_XFER_F,independent,err)
+      call require(err==0,comm,'state independent transfer property')
+      call h5pset_dxpl_mpio_f(independent,H5FD_MPIO_INDEPENDENT_F,err)
+      call require(err==0,comm,'state independent transfer mode')
+      call get_environment_variable('ASTR_INSITU_TIMING',timing_mode,status=timing_status)
+      timed_write=timing_status==0.and.timing_mode=='1'
+      slab_elapsed=0.d0; transfer_elapsed=0.d0
+    endif
     do m=1,ncomp
       write(name,'("q",i4.4)') m
       call dataset(file,trim(name),dims3,storage_type,writing,comm,dset,space)
+      if(use_slabs) then
+        call write_state_slabs()
+        call h5sclose_f(space,err)
+        call require(err==0,comm,'close state slab file space')
+        call h5dclose_f(dset,err)
+        call require(err==0,comm,'close state slab dataset')
+        cycle
+      endif
       call h5screate_simple_f(3,mdims3,mem,err)
       call require(err==0,comm,'state memory space')
       start3=origin
@@ -906,6 +948,10 @@ contains
       call require(err==0,comm,'state transfer')
       call close_dataset(dset,space,mem,comm)
     enddo
+    if(use_slabs) then
+      call slab_close(layout)
+      deallocate(slab_local,gathered,slab)
+    endif
     block
       ! Repartition reads validate the old extras dataset but do not reuse halos.
       if (.not.writing.and..not.restore_exact) extras_count=0
@@ -931,7 +977,13 @@ contains
         err=0
       endif
       call require(err==0,comm,'extras memory selection')
-      if (writing) then
+      if(use_slabs) then
+        err=0
+        if(timed_write) phase_started=MPI_Wtime()
+        if(extras_count>0) call h5dwrite_f(dset,native,extras,mdims1,err, &
+          mem_space_id=mem,file_space_id=space,xfer_prp=independent)
+        if(timed_write) transfer_elapsed=transfer_elapsed+MPI_Wtime()-phase_started
+      else if (writing) then
         call h5dwrite_f(dset,native,extras,mdims1,err, &
           mem_space_id=mem,file_space_id=space,xfer_prp=xfer)
       else
@@ -942,6 +994,12 @@ contains
       if (.not.writing.and.restore_exact) call extra_values(.false.)
       call close_dataset(dset,space,mem,comm)
     end block
+    if(use_slabs) then
+      call h5pclose_f(independent,err)
+      call require(err==0,comm,'close state independent transfer property')
+      if(timed_write) write(*,'(a,1x,i0,1x,i0,1x,i0,2(1x,es24.16e3))') &
+        'ASTR_CHECKPOINT_SLAB_TIMING',identity%step,rank,slab_peak,slab_elapsed,transfer_elapsed
+    endif
     call h5pclose_f(xfer,err)
     call require(err==0,comm,'close transfer property')
     if(present(group_name)) then
@@ -954,6 +1012,46 @@ contains
     call require(err==0,comm,'close state file')
     ! Do not globally shut down HDF5: the caller may have other files open.
   contains
+    subroutine write_state_slabs()
+      integer(int64) :: tile,grid(3)
+      integer :: start(3),extent(3),local_start(3),local_extent(3),writer,ss(3),p,ii,jj,kk
+      logical :: assembled,failed
+      failed=.false.
+      do tile=0,product(slab_tiles_per_axis)-1
+        grid=[mod(tile,slab_tiles_per_axis(1)),mod(tile/slab_tiles_per_axis(1),slab_tiles_per_axis(2)), &
+          tile/(slab_tiles_per_axis(1)*slab_tiles_per_axis(2))]
+        start=layout%first+int(grid)*slab_block
+        extent=min(slab_block,layout%shape-int(grid)*slab_block)
+        call slab_batch(layout,start,extent,local_start,local_extent,writer,assembled)
+        ss=local_start+halo+1
+        p=0
+        if(timed_write) phase_started=MPI_Wtime()
+        do kk=ss(3),ss(3)+local_extent(3)-1
+          do jj=ss(2),ss(2)+local_extent(2)-1
+            do ii=ss(1),ss(1)+local_extent(1)-1
+              p=p+1
+              slab_local(p)=q(ii,jj,kk,m)
+            enddo
+          enddo
+        enddo
+        if(assembled) call slab_assemble(layout,start,extent,slab_local(:p),gathered,slab,1,1)
+        if(timed_write) slab_elapsed=slab_elapsed+MPI_Wtime()-phase_started
+        err=0
+        if(layout%rank==writer) then
+          if(timed_write) phase_started=MPI_Wtime()
+          if(assembled) then
+            call slab_write(dset,space,native,independent,start,extent,0,slab(:product(extent)),err)
+          else
+            call slab_write(dset,space,native,independent,start,extent,0,slab_local(:p),err)
+          endif
+          if(timed_write) transfer_elapsed=transfer_elapsed+MPI_Wtime()-phase_started
+        endif
+        failed=slab_any_failed(layout,err/=0)
+        if(failed) exit
+      enddo
+      call require(.not.failed,comm,'state slab transfer '//trim(name))
+    end subroutine
+
     subroutine extra_values(pack)
       logical, intent(in) :: pack
       integer :: p

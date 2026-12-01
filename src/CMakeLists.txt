@@ -939,8 +939,12 @@ if(BUILD_TESTING)
   target_include_directories(checkpoint_bundle_probe PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/checkpoint_bundle_modules")
   target_link_libraries(checkpoint_bundle_probe PRIVATE MPI::MPI_Fortran astr_checkpoint_filesystem)
 
+  add_library(checkpoint_slab_fault SHARED EXCLUDE_FROM_ALL ../tests/gpu_validation/checkpoint_slab_fault.c)
+  target_include_directories(checkpoint_slab_fault PRIVATE ${HDF5_INCLUDE_DIRS})
+  target_link_libraries(checkpoint_slab_fault PRIVATE MPI::MPI_C ${HDF5_LIBRARIES} ${CMAKE_DL_LIBS})
+
   add_executable(checkpoint_state_probe EXCLUDE_FROM_ALL
-    checkpoint_state_io.F90 insitu_time_integral.F90 insitu_velocity_statistics.F90
+    parallel_slab_io.F90 checkpoint_state_io.F90 insitu_time_integral.F90 insitu_velocity_statistics.F90
     ../tests/gpu_validation/checkpoint_probe_mpi_counts.F90
     ../tests/gpu_validation/checkpoint_state_probe.F90)
   set_target_properties(checkpoint_state_probe PROPERTIES

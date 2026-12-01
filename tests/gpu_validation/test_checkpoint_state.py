@@ -90,14 +90,14 @@ def test_statistics_metadata_rejection(tmp_path, defect):
     run(path, "statistics_exact", 2, components=34, success=False)
 
 
-def run(path, mode, ranks=1, axis=1, components=5, halo=1, success=True):
+def run(path, mode, ranks=1, axis=1, components=5, halo=1, success=True, slab_bytes=0):
     if not PROBE.is_file():
         pytest.skip("build checkpoint_state_probe through the root CMake first")
     env = os.environ.copy()
     env.update(OMPI_ALLOW_RUN_AS_ROOT="1", OMPI_ALLOW_RUN_AS_ROOT_CONFIRM="1")
     result = subprocess.run(
         [MPIEXEC, "--oversubscribe", "-n", str(ranks), str(PROBE), str(path), mode,
-         str(axis), str(components), str(halo)],
+         str(axis), str(components), str(halo), str(slab_bytes)],
         env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=45,
     )
     if success:
@@ -108,6 +108,24 @@ def run(path, mode, ranks=1, axis=1, components=5, halo=1, success=True):
         assert "checkpoint state rejected:" in result.stdout, result.stdout
     assert sum(p.stat().st_size for p in path.parent.iterdir() if p.is_file()) <= 4 * 1024**2
     return result.stdout
+
+
+@pytest.mark.parametrize("kind,components,halo", [("cache", 11, 1), ("air5", 34, 1), ("lean", 5, 0)])
+def test_slab_write_preserves_checkpoint_schema_and_exact_bits(tmp_path, kind, components, halo):
+    old, new = tmp_path / "rank-local.h5", tmp_path / "slab.h5"
+    run(old, f"{kind}_write", 4, 0, components, halo)
+    run(new, f"{kind}_write", 4, 0, components, halo, slab_bytes=128)
+    with h5py.File(old, "r") as reference, h5py.File(new, "r") as candidate:
+        assert set(reference) == set(candidate)
+        for name in reference:
+            a, b = reference[name], candidate[name]
+            assert a.shape == b.shape and a.dtype == b.dtype
+            assert a[...].tobytes() == b[...].tobytes(), name
+        if kind == "lean":
+            assert candidate["rank_extras"].size == 0
+        else:
+            assert np.any(np.signbit(candidate["rank_extras"][:]) & (candidate["rank_extras"][:] == 0))
+    run(new, f"{kind}_exact", 4, 0, components, halo)
 
 
 @pytest.mark.parametrize("components", [5, 11])

@@ -13,7 +13,8 @@ program checkpoint_state_probe
   real(real_kind), allocatable :: carry(:,:,:,:)
   real(real_kind) :: expected
   character(1024) :: path,arg,mode
-  logical :: writing,exact,is_owned,cache
+  logical :: writing,exact,is_owned,cache,lean
+  integer(int64) :: write_buffer_bytes
   type(checkpoint_state_identity) :: identity
   call MPI_Init(err)
   call MPI_Comm_rank(MPI_COMM_WORLD,rank,err)
@@ -26,6 +27,9 @@ program checkpoint_state_probe
   read(arg,*) ncomp
   call get_command_argument(5,arg)
   read(arg,*) halo
+  write_buffer_bytes=0
+  call get_command_argument(6,arg)
+  if(len_trim(arg)>0) read(arg,*) write_buffer_bytes
   if(trim(mode)=='context_reject'.or.trim(mode)=='context_clear') then
     call checkpoint_state_context('test-batch','test-last-complete')
     if(trim(mode)=='context_clear') call checkpoint_state_context('','')
@@ -36,17 +40,25 @@ program checkpoint_state_probe
     call MPI_Finalize(err)
     stop
   endif
-  if ((np/=1.and.np/=2.and.np/=4).or.axis<1.or.axis>3.or. &
+  if ((np/=1.and.np/=2.and.np/=4).or.axis<0.or.axis>3.or.(axis==0.and.np/=4).or. &
       (ncomp/=5.and.ncomp/=11.and.ncomp/=34).or.halo<0.or.halo>1) &
     call MPI_Abort(MPI_COMM_WORLD,2,err)
-  writing=trim(mode)=='write'.or.trim(mode)=='cache_write'.or.trim(mode)=='air5_write'
+  writing=trim(mode)=='write'.or.trim(mode)=='cache_write'.or.trim(mode)=='air5_write'.or.trim(mode)=='lean_write'
   cache=index(trim(mode),'cache_')==1
+  lean=index(trim(mode),'lean_')==1
   if (cache.and.ncomp/=11) call MPI_Abort(MPI_COMM_WORLD,2,err)
-  exact=trim(mode)/='repartition'
+  if(lean.and.(ncomp/=5.or.halo/=0)) call MPI_Abort(MPI_COMM_WORLD,2,err)
+  exact=writing.or.(trim(mode)/='repartition'.and..not.lean)
   origin=0
   cells=global_shape-1
-  cells(axis)=cells(axis)/np
-  origin(axis)=rank*cells(axis)
+  if(axis==0) then
+    cells(1)=4
+    cells(2)=merge(2,4,rank/2==0)
+    origin=[4*mod(rank,2),2*(rank/2),0]
+  else
+    cells(axis)=cells(axis)/np
+    origin(axis)=rank*cells(axis)
+  endif
   owned=cells
   where (origin+cells==global_shape-1) owned=owned+1
   ! Account for q plus worst-case extras and metadata, not just HDF5 payload.
@@ -81,13 +93,17 @@ program checkpoint_state_probe
     if(writing) carry=q(halo+1:halo+cells(1)+1,halo+1:halo+cells(2)+1,halo+1:halo+cells(3)+1,12:22)
     call checkpoint_air5_state(trim(path),writing,global_shape,origin,cells,halo, &
       q(:,:,:,1:11),carry,trim(mode)/='air5_compensation_off',q(:,:,:,23),q(:,:,:,24:26), &
-      q(:,:,:,27),q(:,:,:,28),q(:,:,:,29),q(:,:,:,30:34),identity,budget,MPI_COMM_WORLD)
+      q(:,:,:,27),q(:,:,:,28),q(:,:,:,29),q(:,:,:,30:34),identity,budget,MPI_COMM_WORLD, &
+      write_buffer_bytes=write_buffer_bytes)
     q(:,:,:,12:22)=0.0_real_kind
     q(halo+1:halo+cells(1)+1,halo+1:halo+cells(2)+1,halo+1:halo+cells(3)+1,12:22)=carry
   else if (cache) then
     call checkpoint_perfect_gas_state(trim(path),writing,global_shape,origin,cells,halo, &
       q(:,:,:,1:5),q(:,:,:,6),q(:,:,:,7:9),q(:,:,:,10),q(:,:,:,11), &
-      identity,budget,MPI_COMM_WORLD)
+      identity,budget,MPI_COMM_WORLD,write_buffer_bytes=write_buffer_bytes)
+  else if(lean) then
+    call checkpoint_state_transfer(trim(path),writing,.false.,global_shape,origin,cells,halo,q,identity, &
+      2_int64*np*64+real_bytes,MPI_COMM_WORLD,role=11,physical_only=.true.,write_buffer_bytes=write_buffer_bytes)
   else
     call checkpoint_state_transfer(trim(path),writing,exact,global_shape,origin,cells,halo,q,identity, &
                                    budget,MPI_COMM_WORLD)
@@ -228,6 +244,7 @@ contains
     is_owned=all(xyz>=0).and.all(xyz<owned)
     if (original.and..not.is_owned) then
       v=-real(1000000*rank+100000*m+10000*k+100*j+i,real_kind)/8
+      if(m==1.and.i==1.and.j==1.and.k==1) v=-0.0_real_kind
     else if (.not.original.and.(any(xyz<0).or.any(xyz>cells))) then
       v=-huge(1.0_real_kind)
     else

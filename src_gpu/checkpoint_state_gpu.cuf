@@ -54,13 +54,14 @@ contains
   end subroutine rebuild_checkpoint_primitives_gpu
 
   subroutine checkpoint_lean_perfect_gas_gpu(path,writing,global_shape,origin,cells,identity,budget,device_budget,comm, &
-                                            allow_repartition,restored_exact,repartition_axes)
+                                            allow_repartition,restored_exact,repartition_axes,write_buffer_bytes)
     character(*),intent(in) :: path
     logical,intent(in) :: writing,allow_repartition,repartition_axes(3)
     logical,intent(out) :: restored_exact
     integer,intent(in) :: global_shape(3),origin(3),cells(3),comm
     type(checkpoint_state_identity),intent(inout) :: identity
     integer(int64),intent(in) :: budget,device_budget
+    integer(int64),optional,intent(in) :: write_buffer_bytes
     real(real_kind),allocatable :: buffer(:,:,:,:)
     real(real_kind),allocatable,device :: stage(:,:,:)
     integer(int64) :: remaining,stage_bytes
@@ -83,7 +84,7 @@ contains
     endif
     call checkpoint_state_transfer(path,writing,.false.,global_shape,origin,cells,0,buffer,identity,remaining,comm, &
       role=11,allow_repartition=allow_repartition,restored_exact=restored_exact,repartition_axes=repartition_axes, &
-      physical_only=.true.)
+      physical_only=.true.,write_buffer_bytes=write_buffer_bytes)
     if(.not.writing) then
       q_d=0.e0_real_kind
       do component=1,5
@@ -186,7 +187,7 @@ contains
 
 #ifdef ASTR_AIR5_CHEMISTRY
   subroutine checkpoint_air5_gpu(path,writing,global_shape,origin,cells,halo,identity,budget,comm, &
-                                 allow_repartition,restored_exact,refresh_halos,repartition_axes)
+                                 allow_repartition,restored_exact,refresh_halos,repartition_axes,write_buffer_bytes)
     use ieee_arithmetic, only: ieee_is_finite
     character(*),intent(in) :: path
     logical,intent(in) :: writing
@@ -196,6 +197,7 @@ contains
     integer,intent(in) :: global_shape(3),origin(3),cells(3),halo,comm
     type(checkpoint_state_identity),intent(inout) :: identity
     integer(int64),intent(in) :: budget
+    integer(int64),optional,intent(in) :: write_buffer_bytes
     real(real_kind),allocatable :: buffer(:,:,:,:),carry_stage(:,:,:,:)
     real(real_kind),allocatable :: history_stage(:,:,:)
     integer(int64) :: remaining,metadata(2),expected(2),carry_bytes,nodes
@@ -267,7 +269,7 @@ contains
     endif
     call checkpoint_state_transfer(path,writing,.true.,global_shape,origin,cells,halo, &
       buffer,identity,remaining,comm,role=7,metadata=metadata,allow_repartition=permit,restored_exact=matched, &
-      repartition_axes=repartition_axes)
+      repartition_axes=repartition_axes,write_buffer_bytes=write_buffer_bytes)
     if(present(restored_exact)) restored_exact=matched
     call checkpoint_state_require(all(metadata==expected),comm,'AIR5 device compensation contract mismatch')
     if(.not.writing) then
@@ -297,7 +299,7 @@ contains
   end subroutine
 #endif
   subroutine checkpoint_perfect_gas_gpu(path,writing,global_shape,origin,cells,halo,identity,budget,comm, &
-                                       allow_repartition,restored_exact,refresh_halos,repartition_axes,exact)
+                                       allow_repartition,restored_exact,refresh_halos,repartition_axes,exact,write_buffer_bytes)
     character(*),intent(in) :: path
     logical,intent(in) :: writing
     logical,optional,intent(in) :: allow_repartition
@@ -308,6 +310,7 @@ contains
     integer,intent(in) :: global_shape(3),origin(3),cells(3),halo,comm
     type(checkpoint_state_identity),intent(inout) :: identity
     integer(int64),intent(in) :: budget
+    integer(int64),optional,intent(in) :: write_buffer_bytes
     real(real_kind),allocatable :: buffer(:,:,:,:)
     integer(int64) :: remaining
     integer :: extents(3)
@@ -335,7 +338,7 @@ contains
     endif
     call checkpoint_state_transfer(path,writing,restore_exact,global_shape,origin,cells,halo, &
       buffer,identity,remaining,comm,role=2,allow_repartition=permit,restored_exact=matched, &
-      repartition_axes=repartition_axes)
+      repartition_axes=repartition_axes,write_buffer_bytes=write_buffer_bytes)
     if(present(restored_exact)) restored_exact=matched
     if (.not.writing) then
       if(.not.matched) then

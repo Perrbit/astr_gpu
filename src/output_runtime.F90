@@ -1228,10 +1228,11 @@ contains
     type(checkpoint_state_identity),intent(inout) :: identity
     type(checkpoint_state_identity) :: expected
     real(real_kind),allocatable :: buffer(:,:,:,:)
-    integer(int64) :: header(13),remaining
+    integer(int64) :: header(13),remaining,write_buffer_bytes
     logical :: matched,lean
     expected=identity
     lean=.not.options%exact_restart
+    write_buffer_bytes=merge(options%buffer_bytes,0_int64,writing)
     if(.not.writing) then
       call checkpoint_state_header(path,header,comm=MPI_COMM_WORLD)
       if(options%exact_restart) call check(header(13)/=11, &
@@ -1247,13 +1248,14 @@ contains
       if(use_gpu) then
         call checkpoint_air5_gpu(path,writing,[ia,ja,ka]+1,[ig0,jg0,kg0],[im,jm,km],hm, &
           identity,state_host_budget(),MPI_COMM_WORLD,allow_repartition=air5_repartition_case(),restored_exact=matched, &
-          refresh_halos=refresh_checkpoint_halos,repartition_axes=registered_repartition_axes())
+          refresh_halos=refresh_checkpoint_halos,repartition_axes=registered_repartition_axes(), &
+          write_buffer_bytes=write_buffer_bytes)
       else
 #endif
         call checkpoint_air5_state(path,writing,[ia,ja,ka]+1,[ig0,jg0,kg0],[im,jm,km],hm, &
           q,air5_carry,air5_compensated,rho,vel,prs,tmp,tve,spc,identity,state_host_budget(),MPI_COMM_WORLD, &
           allow_repartition=air5_repartition_case(),restored_exact=matched,refresh_halos=refresh_checkpoint_halos, &
-          repartition_axes=registered_repartition_axes(),step_history=air5_step_history)
+          repartition_axes=registered_repartition_axes(),step_history=air5_step_history,write_buffer_bytes=write_buffer_bytes)
 #ifdef _CUDA
       endif
 #endif
@@ -1264,11 +1266,12 @@ contains
       if(lean) then
       call checkpoint_lean_perfect_gas_gpu(path,writing,[ia,ja,ka]+1,[ig0,jg0,kg0],[im,jm,km], &
         identity,state_host_budget(),options%device_budget_bytes,MPI_COMM_WORLD, &
-        registered_repartition_case(),matched,registered_repartition_axes())
+        registered_repartition_case(),matched,registered_repartition_axes(),write_buffer_bytes=write_buffer_bytes)
       else
       call checkpoint_perfect_gas_gpu(path,writing,[ia,ja,ka]+1,[ig0,jg0,kg0],[im,jm,km],hm, &
         identity,state_host_budget(),MPI_COMM_WORLD,allow_repartition=registered_repartition_case(),restored_exact=matched, &
-        refresh_halos=refresh_checkpoint_halos,repartition_axes=registered_repartition_axes(),exact=options%exact_restart)
+        refresh_halos=refresh_checkpoint_halos,repartition_axes=registered_repartition_axes(),exact=options%exact_restart, &
+        write_buffer_bytes=write_buffer_bytes)
       if(.not.writing.and..not.options%exact_restart) call rebuild_checkpoint_primitives_gpu()
       endif
       call checkpoint_crashfix_gpu(path,writing,state_host_budget(),options%device_budget_bytes,MPI_COMM_WORLD,matched, &
@@ -1287,7 +1290,8 @@ contains
         if(writing) buffer=q(0:im,0:jm,0:km,:)
         call checkpoint_state_transfer(path,writing,.false.,[ia,ja,ka]+1,[ig0,jg0,kg0],[im,jm,km],0, &
           buffer,identity,remaining,MPI_COMM_WORLD,role=11,allow_repartition=registered_repartition_case(), &
-          restored_exact=matched,repartition_axes=registered_repartition_axes(),physical_only=.true.)
+          restored_exact=matched,repartition_axes=registered_repartition_axes(),physical_only=.true., &
+          write_buffer_bytes=write_buffer_bytes)
         if(.not.writing) then
           q=0.e0_real_kind
           q(0:im,0:jm,0:km,:)=buffer
@@ -1297,7 +1301,7 @@ contains
         call checkpoint_perfect_gas_state(path,writing,[ia,ja,ka]+1,[ig0,jg0,kg0],[im,jm,km],hm, &
         q,rho,vel,prs,tmp,identity,state_host_budget(),MPI_COMM_WORLD, &
         allow_repartition=registered_repartition_case(),restored_exact=matched,refresh_halos=refresh_checkpoint_halos, &
-        repartition_axes=registered_repartition_axes(),exact=options%exact_restart)
+        repartition_axes=registered_repartition_axes(),exact=options%exact_restart,write_buffer_bytes=write_buffer_bytes)
       endif
       if(.not.writing.and..not.options%exact_restart) then
         call updatefvar()
