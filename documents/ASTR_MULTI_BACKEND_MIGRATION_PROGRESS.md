@@ -15590,3 +15590,32 @@ FP64 GPUfusion `astr`，4 rank 的设备序号为 0、1、2、3。
 `dcu_128443427_verified.json` 与 `dcu_128443427_transport_exact.log`。
 MB8 按已批准的代表性工程移植范围收口；不把未跑的组合写作通过，
 不扩大恢复合同或自动转入 CPP-P。未操作其他作业或写 Git。
+
+## 12. MB6/MB7 常用联合配置与默认并行 I/O 复核
+
+冻结源码为 `934e8c81de82eebc2a623f958cc3ac9034c99e45`。对比缓存的
+1923 份构建输入，只同步 28 份差异；保持原 CMake 路径、GPUFusion、
+`gfx906` 和 FP64，设备状态对象散列与时间戳不变。构建与依赖预检通过，
+两端使用相同可执行文件（SHA-256 `dab46c5e19044430ceafbb15956fbe14e29f532d58340ca375bccd51dfeabf99`）。
+见[增量构建记录](../results/dcu_mb67_production_io_934e8c8/build_evidence/build.log)。
+
+`cancon` 的 `129633108`、`129633642` 复用 16³ 冻结夹具，各组运行
+连续 4 步和 `2+2`。首批只执行了第一组，因为 `srun` 继承了读取算例清单
+的标准输入；第二批隔离标准输入，仅补跑另外两组。
+
+| 组合 | 双卡拓扑 | 对 CPU/旧 CUDA Fortran 的最大缩放差 | CFL 上界最大值 |
+| --- | --- | ---: | ---: |
+| 周期 KEEP `643c/643c`、ME6-Opti、`compact10` | `1×2×1` | `3.1825e-14` | `0.08156` |
+| 静态波纹 `bc41`、KEEP `643e`、ME6-Opti、`explicit10` | `1×1×2` | `1.1092e-15` | `3.4053e-4` |
+| 平板 MP7-LD `743e/643c`、`bc11/22/41/52 incoming_only` | `2×1×1` | `2.5627e-14` | `4.7186e-5` |
+
+三组实测设备缓冲 halo；紧致算例另核对了 device-aware PCR。物理节点
+守恒场有限，密度与内能为正。连续和分段运行的 RK 调用、时钟和步长相位
+一致，终态 15 个检查点数据集及 `control.bin` 逐位一致。九个求解段中
+18 个 rank 正常退出。见[独立离线复核](../results/dcu_mb67_production_io_934e8c8/short-evidence/verified.json)。
+这些是已选组合的工程验收，不扩大为 MB6/MB7 全组合或长时物理验证。
+
+同一二进制已在 `wuzh02` 单节点四卡完成历史 256³ 紧致 KEEP I/O 工况的
+独立 `4` 与 `2+2`。默认写入的三维场、共享坐标和检查点共 25 个数据集
+逐位一致，12 个 rank 正常退出。实际文件大小、事件时间和缓冲峰值见
+[并行 I/O 计划 §7](ASTR_PRODUCTION_PARALLEL_IO_PLAN.md)。
