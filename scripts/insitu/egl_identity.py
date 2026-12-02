@@ -2,6 +2,24 @@
 import ctypes as c
 import uuid
 
+
+def gl_context_information(window):
+    """Read the driver identity reported by the current VTK EGL context."""
+    labels = {"OpenGL vendor string": "gl_vendor", "OpenGL renderer string": "gl_renderer",
+              "OpenGL version string": "gl_version"}
+    result = {}
+    for line in window.ReportCapabilities().splitlines():
+        label, _, value = line.partition(":")
+        if label in labels:
+            result[labels[label]] = value.strip()
+    if set(result) != set(labels.values()) or not all(result.values()):
+        raise RuntimeError("EGL window did not report its OpenGL context identity")
+    renderer = result["gl_renderer"].lower()
+    if any(driver in renderer for driver in ("llvmpipe", "softpipe", "swrast", "software rasterizer")):
+        raise RuntimeError("Device geometry is using a software OpenGL renderer: "+result["gl_renderer"])
+    return result
+
+
 class EGL:
     def __init__(self):
         self.lib = c.CDLL("libEGL.so.1")

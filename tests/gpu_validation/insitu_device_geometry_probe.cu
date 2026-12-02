@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
+#ifdef ASTR_INSITU_VTK_ORACLE
 #include <vtkNew.h>
 #include <vtkPolyData.h>
 #include <vtkPoints.h>
@@ -17,6 +18,7 @@
 #include <vtkPointData.h>
 #include <vtkXMLPolyDataWriter.h>
 #include <vtkXMLPolyDataReader.h>
+#endif
 #include <nvtx3/nvToolsExt.h>
 #include <math_constants.h>
 
@@ -162,6 +164,7 @@ SurfaceAudit inspect_device_view(const astr_insitu::DeviceGeometryView& view,dou
   if(status!=cudaSuccess) throw std::runtime_error("Device view audit reduction readback failed");
   return result;
 }
+#ifdef ASTR_INSITU_VTK_ORACLE
 void roundtrip(const viskores::cont::DataSet& data,bool surface,const std::string& path) {
   vtkNew<vtkPolyData> mesh;
   vtkNew<vtkPoints> points;points->SetDataTypeToDouble();
@@ -226,6 +229,7 @@ void roundtrip(const viskores::cont::DataSet& data,bool surface,const std::strin
       if(a->GetPointId(j)!=b->GetPointId(j)) throw std::runtime_error("VTK cell connectivity differs");
   }
 }
+#endif
 
 Measures inspect(const viskores::cont::DataSet& data,bool surface,double iso,bool curve=false) {
   Measures m;
@@ -423,10 +427,14 @@ int run(int argc,char** argv,int rank,int ranks) {
     if(!curve) slice=inspect(products.slice,false,iso);
     surface=inspect(products.surface,true,iso,curve);
     if(argc>3) {
+#ifdef ASTR_INSITU_VTK_ORACLE
       const std::string prefix=argv[3];
       if(!curve) roundtrip(products.slice,false,prefix+".rank"+std::to_string(rank)+".slice.vtp");
       roundtrip(products.surface,true,prefix+".rank"+std::to_string(rank)+".surface.vtp");
       std::printf("IS8_GEOMETRY_ROUNDTRIP rank=%d exact=1\n",rank);
+#else
+      throw std::invalid_argument("VTK roundtrip requires the VTK test oracle");
+#endif
     }
     nvtxRangePop();
   }

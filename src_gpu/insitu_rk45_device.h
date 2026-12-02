@@ -119,6 +119,7 @@ ASTR_RK45_EXEC int rk45_step(const Evaluator& evaluate, const IntegrationReal* p
     return cash_karp_step(evaluate, previous, next, parameter, step, actual, error);
   if (minimum > maximum || minimum == 0) return Unexpected;
 
+  bool rejected_upper = false;
   while (error > tolerance) {
     int status = cash_karp_step(evaluate, previous, next, parameter, step, actual, error);
     if (status != StepOk) return status;
@@ -129,8 +130,16 @@ ASTR_RK45_EXEC int rk45_step(const Evaluator& evaluate, const IntegrationReal* p
     else candidate = IntegrationReal(.9) * step * std::pow(ratio,
       ratio > 1 ? IntegrationReal(-.25) : IntegrationReal(-.2));
     if (!std::isfinite(candidate)) return Nonfinite;
+    if (rejected_upper && error <= tolerance) {
+      // After rejection, growth is a suggestion for the next call only.
+      const auto suggestion = std::abs(candidate);
+      step = std::copysign(suggestion > maximum ? maximum :
+        (suggestion < minimum ? minimum : suggestion), step);
+      return parameter + step == parameter ? Unexpected : StepOk;
+    }
     bool bound = false;
-    if (std::abs(candidate) > maximum) {
+    const bool upper_bound = std::abs(candidate) > maximum;
+    if (upper_bound) {
       step = maximum * step / std::abs(step);
       bound = true;
     } else if (std::abs(candidate) < minimum) {
@@ -138,8 +147,16 @@ ASTR_RK45_EXEC int rk45_step(const Evaluator& evaluate, const IntegrationReal* p
       bound = true;
     } else step = candidate;
     if (parameter + step == parameter) return Unexpected;
-    if (bound)
-      return cash_karp_step(evaluate, previous, next, parameter, step, actual, error);
+    if (bound) {
+      const int bounded_status = cash_karp_step(evaluate, previous, next, parameter, step, actual, error);
+      if (bounded_status != StepOk || !upper_bound || maximum == minimum || error <= tolerance)
+        return bounded_status;
+      rejected_upper = true;
+      step = IntegrationReal(.9) * step * std::pow(error / tolerance, IntegrationReal(-.25));
+      if (!std::isfinite(step)) return Nonfinite;
+      if (std::abs(step) < minimum) step = std::copysign(minimum,step);
+      if (parameter + step == parameter) return Unexpected;
+    }
   }
   return StepOk;
 }

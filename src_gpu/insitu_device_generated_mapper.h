@@ -7,7 +7,32 @@
 #include <utility>
 
 namespace astr_insitu {
-// Opt-in component candidate. VTK owns GL storage; CUDA registration belongs here.
+// Device generation and upload share VTK backing storage on DCU.
+#ifdef ASTR_DCU_RENDERER
+class MappedVtkBuffer {
+public:
+  void prepare(vtkOpenGLBufferObject* buffer,std::size_t bytes,
+               vtkOpenGLBufferObject::ObjectType type) {
+    target=buffer;capacity=bytes;target_type=type;
+  }
+  void* map() {
+    void* pointer=target->MapDcuDeviceWrite(capacity,target_type);
+    mapped=true;
+    return pointer;
+  }
+  void unmap() {
+    if(!mapped) return;
+    target->UnmapDcuDeviceWrite();
+    mapped=false;
+  }
+  void release() {unmap();target=nullptr;}
+private:
+  vtkOpenGLBufferObject* target=nullptr;
+  vtkOpenGLBufferObject::ObjectType target_type=vtkOpenGLBufferObject::ArrayBuffer;
+  std::size_t capacity=0;
+  bool mapped=false;
+};
+#else
 class MappedVtkBuffer {
 public:
   MappedVtkBuffer()=default;
@@ -59,6 +84,7 @@ private:
   int handle=0;
   std::size_t capacity=0;
 };
+#endif
 
 class GeneratedDeviceMapper : public DirectDeviceMapper {
 public:

@@ -87,7 +87,7 @@ module insitu_session
   logical,save :: statistics_segment_known=.true.
   character(64),parameter :: statistics_geometry_code=ASTR_STATISTICS_GEOMETRY_ID
   character(1024),save :: restore_batch=''
-#if defined(ASTR_WITH_CATALYST) && defined(ASTR_INSITU_NATIVE_CUDA)
+#if defined(ASTR_WITH_CATALYST) && defined(ASTR_INSITU_RESOURCE_OBSERVER)
   interface
     integer(c_int) function resource_begin(comm,host,device,reserve,shared_fixture,output) &
         bind(C,name='astr_insitu_resource_begin')
@@ -328,7 +328,7 @@ contains
   subroutine begin_output_insitu()
     integer :: status
     if(.not.native_output.or..not.formal.or..not.enabled.or..not.options%render) return
-#if defined(ASTR_WITH_CATALYST) && defined(ASTR_INSITU_NATIVE_CUDA)
+#if defined(ASTR_WITH_CATALYST) && defined(ASTR_INSITU_RESOURCE_OBSERVER)
     if(resource_observer_started) return
     status=resource_begin(int(MPI_COMM_WORLD,c_int), &
       int(options%host_budget_bytes,c_int64_t),int(options%device_budget_bytes,c_int64_t), &
@@ -805,7 +805,8 @@ contains
 #ifdef _CUDA
     use insitu_statistics_gpu, only: configure_statistics_device_budget
     use case_capability_gpu, only: gpu_profile_mp_ld_flatplate_supported,gpu_sbli_insitu_supported
-#elif defined(ASTR_GPU_CPP)
+#endif
+#ifdef ASTR_GPU_CPP
     use insitu_wall_runtime_cpp, only: sbli_insitu_cpp_supported
     use insitu_m12_cpp, only: profile_insitu_cpp_supported,m12_diagnostic_layout_supported
 #endif
@@ -1828,7 +1829,7 @@ contains
     integer :: status,extent(3)
     logical :: ok
     if(options%processing_backend=='device'.and.options%rendering_pipeline/='compatible') then
-#ifdef ASTR_WITH_CATALYST
+#ifdef ASTR_INSITU_RESOURCE_OBSERVER
       status=resource_check('statistics_retained_device'//c_null_char)
       call require_sample(status==0,'cannot check resident statistics resources')
 #endif
@@ -1847,7 +1848,7 @@ contains
     call spatial_statistics_gpu(cell_volume,volume,mean,variance,ok)
     call require_sample(ok,'invalid final native spatial statistics')
     final_statistics_meta=[statistics_time,statistics_window,volume,sqrt(variance),regional%rms_r]
-#ifdef ASTR_WITH_CATALYST
+#ifdef ASTR_INSITU_RESOURCE_OBSERVER
     status=resource_check('statistics_exported'//c_null_char)
     call require_sample(status==0,'cannot check statistics export resources')
 #endif
@@ -2206,7 +2207,7 @@ contains
 #ifdef _CUDA
     if(formal.and.options%products=='m12_diagnostics'.and..not.native_output) call begin_m12_completed_gpu(step)
 #endif
-#if defined(ASTR_WITH_CATALYST) && defined(ASTR_INSITU_NATIVE_CUDA)
+#if defined(ASTR_WITH_CATALYST) && defined(ASTR_INSITU_RESOURCE_OBSERVER)
     if(formal.and.enabled.and.options%render) then
       if(.not.resource_observer_started) then
       resource_status=resource_begin(int(MPI_COMM_WORLD,c_int), &
@@ -2345,7 +2346,7 @@ contains
     if(allocated(final_statistics)) deallocate(final_statistics)
     call release_selected_runtime()
     call release_insitu_geometry()
-#if defined(ASTR_WITH_CATALYST) && defined(ASTR_INSITU_NATIVE_CUDA)
+#if defined(ASTR_WITH_CATALYST) && defined(ASTR_INSITU_RESOURCE_OBSERVER)
     status=resource_finish()
     call require_sample(status==0,'cannot finalize native resource observer')
 #endif

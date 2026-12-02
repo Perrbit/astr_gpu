@@ -11,6 +11,9 @@
 #include <mpi.h>
 #include <cstdio>
 #include <cinttypes>
+#ifdef ASTR_DCU_RENDERER
+#include <chrono>
+#endif
 #include <cstdlib>
 #include <fstream>
 #include <limits>
@@ -226,13 +229,19 @@ astr_insitu::DeviceMesh astr_insitu::build_device_plane(int fcomm,std::int64_t s
 #include "insitu_product_failure.h"
 extern "C" void astr_insitu_runtime_failure(const char*);
 
-double astr_insitu::runtime_product_clock() {
+astr_insitu::RuntimeProductStamp astr_insitu::runtime_product_clock() {
   static const bool enabled=[] {
     const char* value=std::getenv("ASTR_INSITU_TIMING");
     return value && (std::string(value)=="1" || std::string(value)=="true" || std::string(value)=="TRUE" ||
       std::string(value)=="t" || std::string(value)=="T" || std::string(value)=="on" || std::string(value)=="ON");
   }();
-  return enabled?MPI_Wtime():-1.;
+  if(!enabled) return {};
+  RuntimeProductStamp stamp{MPI_Wtime(),0};
+#ifdef ASTR_DCU_RENDERER
+  stamp.unix_ns=std::chrono::duration_cast<std::chrono::nanoseconds>(
+    std::chrono::system_clock::now().time_since_epoch()).count();
+#endif
+  return stamp;
 }
 
 #ifdef ASTR_INSITU_DEVICE_RENDERING
@@ -321,7 +330,7 @@ std::shared_ptr<astr_insitu::CompactMesh> runtime_compatible_geometry(
 void astr_insitu::clear_runtime_compatible_geometry() {runtime_compact_cache.clear();}
 #endif
 int astr_insitu::publish_runtime_product(const char* pipeline,const char* backend,const char* script,int fcomm,std::int64_t step,Real time,
-    astr_insitu::RuntimeProductView& context,astr_insitu::DeviceMesh mesh,std::string error,double started) {
+    astr_insitu::RuntimeProductView& context,astr_insitu::DeviceMesh mesh,std::string error,RuntimeProductStamp started) {
   const auto comm=MPI_Comm_f2c(fcomm);
   const auto prepared=runtime_product_clock();
   if(astr_insitu::consensus_product_failure(comm,error)) {
@@ -348,11 +357,17 @@ int astr_insitu::publish_runtime_product(const char* pipeline,const char* backen
     result=render_compact_products(backend,script,fcomm,step,time,"runtime_catalog",false,Real(0.),Real(0.),Real(0.),{},&context,packet);
   } else result=astr_insitu::render_resident_products(pipeline,backend,script,fcomm,step,time,"runtime_catalog",
     {std::move(mesh)},false,true,&context);
-  if(started>=0.) {
-    const double finished=runtime_product_clock();int rank=0;MPI_Comm_rank(comm,&rank);
+  if(started.mpi_seconds>=0.) {
+    const auto finished=runtime_product_clock();int rank=0;MPI_Comm_rank(comm,&rank);
     std::printf("ASTR_RUNTIME_STAGE_TIMING rank=%d id=%s step=%" PRId64 " native_local_seconds=%.17g "
       "consensus_seconds=%.17g consumer_inclusive_seconds=%.17g status=%d\n",rank,context.id.c_str(),step,
-      prepared-started,agreed-prepared,finished-agreed,result);
+      prepared.mpi_seconds-started.mpi_seconds,agreed.mpi_seconds-prepared.mpi_seconds,
+      finished.mpi_seconds-agreed.mpi_seconds,result);
+#ifdef ASTR_DCU_RENDERER
+    std::printf("ASTR_DCU_PRODUCT_WINDOW rank=%d id=%s step=%" PRId64 " begin_ns=%" PRId64
+      " prepared_ns=%" PRId64 " render_ns=%" PRId64 " end_ns=%" PRId64 "\n",rank,context.id.c_str(),step,
+      started.unix_ns,prepared.unix_ns,agreed.unix_ns,finished.unix_ns);
+#endif
   }
   return result;
 #else
@@ -604,6 +619,17 @@ struct RuntimeLineNumber {
 viskores::cont::DataSet astr_insitu::clip_runtime_device_mesh(viskores::cont::DataSet data,
     const astr_insitu::RuntimeProductView& context,int arity) {
   if(!data.GetNumberOfCoordinateSystems() || !data.GetCellSet().GetNumberOfCells()) return {};
+  const bool count_stages=(context.labels[0]=="q_surface" || context.labels[0]=="streamlines") &&
+    runtime_product_clock().mpi_seconds>=0.;
+  int rank=0;
+  if(count_stages) MPI_Comm_rank(MPI_COMM_WORLD,&rank);
+  const auto report_count=[&](int plane) {
+    if(!count_stages) return;
+    std::printf("ASTR_RUNTIME_CLIP_COUNT rank=%d id=%s plane=%d points=%lld cells=%lld\n",rank,
+      context.id.c_str(),plane,static_cast<long long>(data.GetCoordinateSystem().GetNumberOfPoints()),
+      static_cast<long long>(data.GetCellSet().GetNumberOfCells()));
+  };
+  report_count(-1);
   viskores::cont::Invoker invoke(viskores::cont::DeviceAdapterTagCuda{});
   for(int d=0;d<3;++d) {
     const Real lower=Real(context.reals[6+2*d]),upper=Real(context.reals[7+2*d]);
@@ -621,6 +647,7 @@ viskores::cont::DataSet astr_insitu::clip_runtime_device_mesh(viskores::cont::Da
       viskores::filter::contour::ClipWithField clip;
       clip.SetActiveField("_astr_clip_distance");clip.SetClipValue(0.);
       data=clip.Execute(data);astr_insitu::synchronize_device_stage("ClipRuntimeSurface");
+      report_count(2*d+side);
       if(!data.GetCellSet().GetNumberOfCells()) return {};
     }
   }
@@ -656,6 +683,7 @@ viskores::cont::DataSet astr_insitu::clip_runtime_device_mesh(viskores::cont::Da
   auto coordinates=data.GetCoordinateSystem().GetData().AsArrayHandle<viskores::cont::ArrayHandle<astr_insitu::NativeVector>>();
   astr_insitu::require_device_only(coordinates);
   if(arity==3) astr_insitu::remove_zero_area_surface_cells(data);
+  report_count(6);
   return data;
 }
 
@@ -665,8 +693,8 @@ viskores::cont::DataSet runtime_scalar_surface(const astr_insitu::RuntimeProduct
     const int* ids,int fields,const int* extent,Real* coordinates,Real* values) {
   const viskores::Id nodes=viskores::Id(extent[0])*extent[1]*extent[2];
   auto grid=viskores::cont::DataSetBuilderUniform().Create(viskores::Id3(extent[0],extent[1],extent[2]));
-  grid.AddPointField("_astr_physical_xyz",astr_insitu::borrow_cuda_array(
-    reinterpret_cast<astr_insitu::NativeVector*>(coordinates),nodes));
+  const auto source=astr_insitu::borrow_cuda_array(reinterpret_cast<astr_insitu::NativeVector*>(coordinates),nodes);
+  grid.AddPointField("_astr_physical_xyz",source);
   viskores::filter::FieldSelection selected;
   selected.AddField("_astr_physical_xyz");
   const int criterion=context.labels[0]=="lambda2_surface"?35:(context.labels[0]=="lambda_ci_surface"?36:22);
@@ -691,6 +719,28 @@ viskores::cont::DataSet runtime_scalar_surface(const astr_insitu::RuntimeProduct
     const auto field=result.GetPointField("raw"+std::to_string(ids[f]));
     astr_insitu::require_device_only(field.GetData().AsArrayHandle<viskores::cont::ArrayHandle<Real>>());
     data.AddField(field);
+  }
+  if(criterion==22) {
+    // Every contour vertex interpolates two source nodes on a grid edge.
+    using namespace astr_insitu;
+    DisplayMetadata initial;
+    for(int d=0;d<4;++d) {initial[2*d]=INFINITY;initial[2*d+1]=-INFINITY;}initial[8]=Real(0.);
+    const auto metadata=viskores::cont::make_ArrayHandleTransform(viskores::cont::make_ArrayHandleZip(source,
+      viskores::cont::ArrayHandleConstant<Real>(Real(0.),nodes)),ScalarDisplayMetadata{});
+    const auto bounds=viskores::cont::Algorithm::Reduce(viskores::cont::DeviceAdapterTagCuda{},metadata,
+      initial,MergeDisplayMetadata{});
+    synchronize_device_stage("RuntimeSurfaceSourceBounds");
+    require_device_only(source);
+    bool contained=bounds[8]==Real(0.);
+    for(int d=0;d<3;++d) {
+      const Real lower=Real(context.reals[6+2*d]),upper=Real(context.reals[7+2*d]);
+      contained=contained && std::isfinite(lower) && std::isfinite(upper) && lower<upper &&
+        lower<=bounds[2*d] && bounds[2*d+1]<=upper;
+    }
+    if(contained) {
+      remove_zero_area_surface_cells(data);
+      return data;
+    }
   }
   return astr_insitu::clip_runtime_device_mesh(std::move(data),context);
 }
@@ -1017,7 +1067,7 @@ extern "C" int astr_insitu_render_physical_product(const char* pipeline,const ch
     Real* coordinates,Real* values,const Real* references,int provider,const Real* statistics,std::int64_t samples,
     int selected_field,std::int64_t budget,std::int64_t retained,std::int64_t host_budget) {
   const auto comm=MPI_Comm_f2c(fcomm);
-  const double started=astr_insitu::runtime_product_clock();
+  const auto started=astr_insitu::runtime_product_clock();
   std::string error;
   astr_insitu::DeviceMesh mesh;
   astr_insitu::RuntimeProductView context;
@@ -1052,7 +1102,7 @@ extern "C" int astr_insitu_render_index_product(const char* pipeline,const char*
     const int* first,const int* unique_upper)
 {
   const auto comm=MPI_Comm_f2c(fcomm);
-  const double started=astr_insitu::runtime_product_clock();
+  const auto started=astr_insitu::runtime_product_clock();
   std::string error;
   astr_insitu::DeviceMesh mesh;
   astr_insitu::RuntimeProductView context;

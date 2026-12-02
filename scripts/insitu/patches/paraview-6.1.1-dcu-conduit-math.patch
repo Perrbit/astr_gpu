@@ -1,0 +1,51 @@
+--- a/VTK/IO/CatalystConduit/CMakeLists.txt
++++ b/VTK/IO/CatalystConduit/CMakeLists.txt
+@@ -22,6 +22,9 @@
+   list(TRANSFORM classes_cuda APPEND ".cxx")
+   set(CMAKE_CUDA_USE_RESPONSE_FILE_FOR_INCLUDES OFF)
+   vtk_module_link(VTK::IOCatalystConduit PRIVATE viskores::cuda)
++  configure_file(vtkConduitDcuMath.h.in vtkConduitDcuMath.h)
++  set_source_files_properties(${classes_cuda}
++    PROPERTIES COMPILE_DEFINITIONS ASTR_VTK_DCU_CONDUIT_MATH)
+ endif ()
+ 
+ if (TARGET viskores::cuda)
+--- a/VTK/IO/CatalystConduit/vtkConduitArrayUtilities.cxx
++++ b/VTK/IO/CatalystConduit/vtkConduitArrayUtilities.cxx
+@@ -1,5 +1,9 @@
+ // SPDX-FileCopyrightText: Copyright (c) Ken Martin, Will Schroeder, Bill Lorensen
+ // SPDX-License-Identifier: BSD-3-Clause
++#ifdef ASTR_VTK_DCU_CONDUIT_MATH
++#include "vtkConduitDcuMath.h"
++#endif
++
+ #include "vtkLegacy.h"
+ 
+ #include "vtkConduitArrayUtilities.h"
+--- a/VTK/IO/CatalystConduit/vtkConduitArrayUtilitiesDevice.cxx
++++ b/VTK/IO/CatalystConduit/vtkConduitArrayUtilitiesDevice.cxx
+@@ -1,5 +1,9 @@
+ // SPDX-FileCopyrightText: Copyright (c) Ken Martin, Will Schroeder, Bill Lorensen
+ // SPDX-License-Identifier: BSD-3-Clause
++#ifdef ASTR_VTK_DCU_CONDUIT_MATH
++#include "vtkConduitDcuMath.h"
++#endif
++
+ #include "vtkConduitArrayUtilitiesDevice.h"
+ 
+ #include "vtkArrayDispatch.h"
+--- /dev/null
++++ b/VTK/IO/CatalystConduit/vtkConduitDcuMath.h.in
+@@ -0,0 +1,12 @@
++// SPDX-License-Identifier: BSD-3-Clause
++#ifndef vtkConduitDcuMath_h
++#define vtkConduitDcuMath_h
++
++#include "vtkMathConfigure.h"
++
++// GPUFusion defines __NVCC__, but its host pass cannot call CUDA's device overloads.
++#cmakedefine VTK_HAS_STD_ISINF
++#cmakedefine VTK_HAS_STD_ISNAN
++#cmakedefine VTK_HAS_STD_ISFINITE
++
++#endif

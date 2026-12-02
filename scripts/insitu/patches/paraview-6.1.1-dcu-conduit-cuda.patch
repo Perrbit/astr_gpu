@@ -1,0 +1,16 @@
+--- a/VTK/IO/CatalystConduit/CMakeLists.txt
++++ b/VTK/IO/CatalystConduit/CMakeLists.txt
+@@ -17,6 +17,13 @@
+   PRIVATE_CLASSES ${private_classes})
+ 
+ 
++if (ASTR_VTK_DCU_GRAPHICS_LIBRARY AND classes_cuda)
++  find_package(Viskores 1.1 CONFIG REQUIRED)
++  list(TRANSFORM classes_cuda APPEND ".cxx")
++  set(CMAKE_CUDA_USE_RESPONSE_FILE_FOR_INCLUDES OFF)
++  vtk_module_link(VTK::IOCatalystConduit PRIVATE viskores::cuda)
++endif ()
++
+ if (TARGET viskores::cuda)
+   # Temporarily suppress "has address taken but no possible call to it" warnings,
+   # until we figure out its implications.

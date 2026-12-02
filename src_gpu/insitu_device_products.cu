@@ -1,7 +1,6 @@
 #include "insitu_device_geometry.h"
+#include "insitu_device_product_trace.h"
 #include "insitu_device_streamlines.h"
-#include "insitu_device_wall_trace.h"
-#include "insitu_catalog_json.h"
 #include "insitu_compact_mesh.h"
 #include "insitu_device_product_audit.h"
 #include "insitu_device_wall.h"
@@ -24,47 +23,19 @@
 #include <optional>
 #include <cstring>
 
-extern "C" void astr_insitu_device_allocation_preflight(std::size_t,const char*);
 extern "C" int astr_insitu_allocation_guard_active();
 extern "C" void astr_insitu_runtime_failure(const char*);
 using Real=astr::numerical_real;
+using astr_insitu::device_products_initialized;
+bool astr_insitu::device_products_initialized=false;
 
 namespace {
-// Every operation is rank-local; the following agreement precedes any next
-// distributed tracer call. A damaged device context is never recovered here.
-struct RuntimeTraceStages {
-  MPI_Comm comm;
-  const char* id;
-  std::int64_t step;
-  template<class Operation>
-  auto operator()(const char* stage,Operation operation) const -> decltype(operation()) {
-    using Result=decltype(operation());
-    std::optional<std::conditional_t<std::is_void_v<Result>,bool,Result>> result;
-    std::string error;
-    try {
-      astr_insitu::LocalAllocationRecovery local_allocations;
-#ifdef ASTR_BUILD_TESTING
-      if(const char* fault=std::getenv("ASTR_INSITU_TEST_TRACE_ALLOCATION_REFUSAL")) {
-        int rank=0;astr_insitu::trace_mpi(MPI_Comm_rank(comm,&rank));
-        if(std::string(fault)==std::string(id)+":"+std::to_string(step)+":"+std::to_string(rank)+":"+stage)
-          astr_insitu_device_allocation_preflight(std::numeric_limits<std::size_t>::max(),"runtime distributed trace test");
-      }
-#endif
-      if constexpr(std::is_void_v<Result>) {operation();result.emplace(true);}
-      else result.emplace(operation());
-    } catch(const std::exception& caught) {error=caught.what();}
-    if(astr_insitu::consensus_product_failure(comm,error)) throw astr_insitu::CollectiveTraceError(error);
-    if constexpr(!std::is_void_v<Result>) return std::move(*result);
-  }
-};
-
 struct SliceCache {
   viskores::Id3 dimensions{0,0,0},offset{0,0,0};
   int device=-1;
   bool valid=false;
   astr_insitu::CompactMesh geometry;
 } slice_cache;
-bool initialized=false;
 
 struct ProductStage {
   const char* name;
@@ -212,13 +183,13 @@ struct PhysicalTraceAudit : viskores::worklet::WorkletMapField {
     if(!status.CheckOk() || expected.GetNumberOfComponents()!=1) error=INFINITY;
     else {
       for(int d=0;d<3;++d) {
-        if(!isfinite(expected[0][d])) error=INFINITY;
+        if(!viskores::IsFinite(expected[0][d])) error=INFINITY;
         else error=fmax(error,fabs(velocity[d]-expected[0][d]));
       }
       error=fmax(error,fabs(view.u[index]-expected[0][0]));
     }
     for(int d=0;d<3;++d) {
-      if(!isfinite(velocity[d]) || !isfinite(point[d])) error=INFINITY;
+      if(!viskores::IsFinite(velocity[d]) || !viskores::IsFinite(point[d])) error=INFINITY;
       display=fmax(display,fabs(Real(view.display_coordinates[index][d])-Real(float(point[d]))));
     }
     const Real speed=sqrt(velocity[0]*velocity[0]+velocity[1]*velocity[1]+velocity[2]*velocity[2]);
@@ -383,9 +354,9 @@ try {
       cudaMemGetInfo(&free_bytes,&total_bytes)!=cudaSuccess || free_bytes<std::uint64_t(required) ||
       bound>free_bytes-required)
     throw std::runtime_error("Device wall geometry controlled allocation budget/reserve");
-  if(!initialized) {
+  if(!device_products_initialized) {
     int argc=1;char program[]="astr-insitu-device";char* args[]={program,nullptr};char** argv=args;
-    viskores::cont::Initialize(argc,argv);initialized=true;
+    viskores::cont::Initialize(argc,argv);device_products_initialized=true;
   }
   viskores::cont::GetRuntimeDeviceTracker().ForceDevice(viskores::cont::DeviceAdapterTagCuda{});
   if(viskores::cont::cuda::internal::CudaAllocator::UsingManagedMemory())
@@ -471,9 +442,9 @@ try {
       ny!=gy || nz!=gz || nx<=0 || ox<0 || ox+nx>global_cells || plane_j<0 || plane_j>=ny ||
       step<0 || !std::isfinite(time) || !positions || !fields)
     throw std::invalid_argument("Local M12 planes require the admitted standard-device x-slab inputs");
-  if(!initialized) {
+  if(!device_products_initialized) {
     int argc=1;char program[]="astr-insitu-device";char* args[]={program,nullptr};char** argv=args;
-    viskores::cont::Initialize(argc,argv);initialized=true;
+    viskores::cont::Initialize(argc,argv);device_products_initialized=true;
   }
   viskores::cont::GetRuntimeDeviceTracker().ForceDevice(viskores::cont::DeviceAdapterTagCuda{});
   if(viskores::cont::cuda::internal::CudaAllocator::UsingManagedMemory())
@@ -545,9 +516,9 @@ try {
     throw std::invalid_argument("CURVE trace test oracle is unavailable in production builds");
 #endif
   }
-  if(!initialized) {
+  if(!device_products_initialized) {
     int argc=1;char program[]="astr-insitu-device";char* args[]={program,nullptr};char** argv=args;
-    viskores::cont::Initialize(argc,argv);initialized=true;
+    viskores::cont::Initialize(argc,argv);device_products_initialized=true;
   }
   viskores::cont::GetRuntimeDeviceTracker().ForceDevice(viskores::cont::DeviceAdapterTagCuda{});
   const std::string selected=profile?profile:"";
@@ -923,605 +894,5 @@ try {
 }
 
 extern "C" void astr_insitu_device_products_release() {
-  slice_cache=SliceCache{};initialized=false;
+  slice_cache=SliceCache{};device_products_initialized=false;
 }
-
-#ifdef ASTR_INSITU_DEVICE_RENDERING
-namespace {
-struct RuntimeTrajectoryKey {
-  std::string source,seeds;
-  std::array<double,5> integration;
-  int steps,direction;
-  bool operator<(const RuntimeTrajectoryKey& other) const {
-    return std::tie(source,seeds,integration,steps,direction)<
-      std::tie(other.source,other.seeds,other.integration,other.steps,other.direction);
-  }
-};
-struct RuntimeLineQuantity {
-  int component=0;
-  bool magnitude=false;
-  Real factor=Real(1.);
-  std::vector<int> fields;
-  bool operator<(const RuntimeLineQuantity& other) const {
-    return std::tie(component,magnitude,factor,fields)<std::tie(other.component,other.magnitude,other.factor,other.fields);
-  }
-};
-struct RuntimeLineRegion {
-  viskores::cont::DataSet data;
-  std::map<RuntimeLineQuantity,std::shared_ptr<astr_insitu::DeviceGeometryOwner>> owners;
-};
-struct RuntimeTrajectory {
-  astr_insitu::DeviceStreamlines trace;
-  std::map<std::array<double,6>,RuntimeLineRegion> regions;
-};
-struct RuntimeLines {
-  bool active=false,frozen=false;
-  Real* halo=nullptr;
-  Real* coordinates=nullptr;
-  Real* coordinate_halo=nullptr;
-  std::array<int,9> partition{};
-  int physical=0;
-  std::array<Real,6> bounds{},local_bounds{};
-  std::map<RuntimeTrajectoryKey,RuntimeTrajectory> trajectories;
-  std::set<RuntimeTrajectoryKey> metadata;
-  int integrations=0,clipped=0,scalar_builds=0,owner_reuse=0;
-} runtime_lines;
-
-struct RuntimeLineScalar : viskores::worklet::WorkletMapField {
-  using ControlSignature=void(FieldIn,FieldOut);
-  using ExecutionSignature=void(_1,_2);
-  int component;bool magnitude;Real factor;
-  VISKORES_CONT explicit RuntimeLineScalar(const RuntimeLineQuantity& q):component(q.component),magnitude(q.magnitude),factor(q.factor) {}
-  VISKORES_EXEC void operator()(const astr_insitu::NativeVector& v,Real& result) const {
-    result=(magnitude?viskores::Sqrt(viskores::Dot(v,v)):v[component])*factor;
-  }
-};
-
-struct RuntimeFinalTraceMetadata : viskores::worklet::WorkletMapField {
-  using ControlSignature=void(FieldIn,WholeArrayIn,FieldOut,FieldOut);
-  using ExecutionSignature=void(_1,_2,_3,_4);
-  template<class Final>
-  VISKORES_EXEC void operator()(viskores::Id particle,const Final& final,Real& status,Real& remaining) const {
-    const auto value=final.Get(particle);status=value[0];remaining=value[1];
-  }
-};
-struct RuntimeTraceCellIdentity : viskores::worklet::WorkletMapField {
-  using ControlSignature=void(FieldIn,WholeArrayIn,WholeArrayIn,FieldOut,FieldOut);
-  using ExecutionSignature=void(_1,_2,_3,_4,_5);
-  int seeds,direction;
-  VISKORES_CONT RuntimeTraceCellIdentity(int count,int mode):seeds(count),direction(mode) {}
-  template<class Indices,class Particles>
-  VISKORES_EXEC void operator()(viskores::Id cell,const Indices& indices,const Particles& particles,
-      viskores::Id& seed,viskores::Id& way) const {
-    const auto particle=particles.Get(indices.Get(2*cell));seed=particle%seeds;
-    way=direction?direction:(particle<seeds?1:-1);
-  }
-};
-
-RuntimeLineQuantity line_quantity(const astr_insitu::RuntimeProductView& view,const Real* references) {
-  RuntimeLineQuantity result;
-  for(const auto& field:view.fields) result.fields.push_back(field.first);
-  const auto& field=view.labels[1]=="geometry"?view.fields.front().second:view.labels[4];
-  if(field=="velocity_magnitude") result.magnitude=true;
-  else if(field=="velocity_y") result.component=1;
-  else if(field=="velocity_z" || field=="w_Uinf") result.component=2;
-  else if(field!="velocity_x" && field!="u_Uinf")
-    throw std::invalid_argument("Existing streamlines support velocity components or magnitude only");
-  if(field=="u_Uinf" || field=="w_Uinf") {
-    if(!std::isfinite(references[0]) || references[0]==Real(0.))
-      throw std::invalid_argument("Normalized streamline color needs a finite nonzero velocity reference");
-    result.factor=Real(1.)/references[0];
-    if(!std::isfinite(result.factor)) throw std::invalid_argument("Streamline color reference reciprocal is not representable");
-  }
-  return result;
-}
-
-RuntimeTrajectoryKey trajectory_key(const std::string& source,const std::string& seeds,const std::string& direction,
-    const int* words,const double* settings) {
-  RuntimeTrajectoryKey key;
-  key.source=source;key.seeds=seeds;std::copy_n(settings+26,5,key.integration.begin());key.steps=words[6];
-  if(direction!="forward" && direction!="backward" && direction!="both")
-    throw std::invalid_argument("Unknown explicit streamline direction");
-  key.direction=direction=="forward"?1:(direction=="backward"?-1:0);
-  return key;
-}
-
-void runtime_line_oracle(const astr_insitu::RuntimeProductView& context,const astr_insitu::DeviceGeometryView& view,
-    int fcomm,std::int64_t step,std::int64_t host_budget) {
-  const char* prefix=std::getenv("ASTR_INSITU_TEST_RUNTIME_LINE_PREFIX");
-  if(!prefix || !*prefix) return;
-#ifdef ASTR_BUILD_TESTING
-  const std::uint64_t bytes=std::uint64_t(view.points)*4*sizeof(Real)+std::uint64_t(view.cells)*2*sizeof(viskores::Id);
-  if(bytes>std::uint64_t(host_budget) || bytes>64*1024*1024)
-    throw std::runtime_error("Runtime streamline validation oracle exceeds its bounded host allocation");
-  std::vector<astr_insitu::NativeVector> xyz(view.points);
-  std::vector<Real> values(view.points);
-  std::vector<viskores::Id> indices(2*view.cells);
-  if(view.points) {
-    if(cudaMemcpy(xyz.data(),view.coordinates,xyz.size()*sizeof(xyz[0]),cudaMemcpyDeviceToHost)!=cudaSuccess ||
-       cudaMemcpy(values.data(),view.scalar,values.size()*sizeof(Real),cudaMemcpyDeviceToHost)!=cudaSuccess ||
-       cudaMemcpy(indices.data(),view.connectivity,indices.size()*sizeof(viskores::Id),cudaMemcpyDeviceToHost)!=cudaSuccess)
-      throw std::runtime_error("Cannot download the explicitly requested streamline validation oracle");
-  }
-  int rank=0;astr_insitu::trace_mpi(MPI_Comm_rank(MPI_Comm_f2c(fcomm),&rank));
-  const auto path=std::string(prefix)+"."+context.id+".step"+std::to_string(step)+".rank"+std::to_string(rank)+".bin";
-  std::ofstream file(path,std::ios::binary|std::ios::out);
-  const std::uint64_t header[]={sizeof(Real),std::uint64_t(view.points),std::uint64_t(view.cells)};
-  file.write("ASTRLI01",8);file.write(reinterpret_cast<const char*>(header),sizeof(header));
-  if(!xyz.empty()) file.write(reinterpret_cast<const char*>(xyz.data()),xyz.size()*sizeof(xyz[0]));
-  if(!values.empty()) file.write(reinterpret_cast<const char*>(values.data()),values.size()*sizeof(Real));
-  if(!indices.empty()) file.write(reinterpret_cast<const char*>(indices.data()),indices.size()*sizeof(viskores::Id));
-  file.close();if(!file) throw std::runtime_error("Cannot publish the streamline validation oracle");
-  std::printf("ASTR_RUNTIME_LINE_ORACLE rank=%d id=%s step=%" PRId64 " oracle_download_bytes=%llu runtime_zero_readback_evidence=0\n",
-    rank,context.id.c_str(),step,static_cast<unsigned long long>(bytes));
-#else
-  throw std::invalid_argument("Runtime streamline validation oracle is unavailable in this production build");
-#endif
-}
-
-void prepare_runtime_line_bounds(const int* global,const int* extent,const int* offset,int physical,
-    Real* halo,Real* coordinate_halo,Real* coordinates) {
-  std::array<int,9> partition{};
-  std::copy_n(global,3,partition.begin());std::copy_n(extent,3,partition.begin()+3);std::copy_n(offset,3,partition.begin()+6);
-  if(runtime_lines.frozen) {
-    if(runtime_lines.halo!=halo || runtime_lines.coordinates!=coordinates || runtime_lines.coordinate_halo!=coordinate_halo ||
-        runtime_lines.partition!=partition || runtime_lines.physical!=physical)
-      throw std::logic_error("A streamline group received another frozen velocity/geometry");
-    return;
-  }
-  const viskores::Id nodes=viskores::Id(extent[0]+1)*(extent[1]+1)*(extent[2]+1);
-  auto xyz=astr_insitu::borrow_cuda_array(reinterpret_cast<astr_insitu::NativeVector*>(coordinates),nodes);
-  const auto metadata=viskores::cont::make_ArrayHandleTransform(viskores::cont::make_ArrayHandleZip(xyz,
-    viskores::cont::ArrayHandleConstant<Real>(Real(0.),nodes)),astr_insitu::ScalarDisplayMetadata{});
-  astr_insitu::DisplayMetadata initial;
-  for(int d=0;d<4;++d) {initial[2*d]=INFINITY;initial[2*d+1]=-INFINITY;}initial[8]=Real(0.);
-  const auto bounds=viskores::cont::Algorithm::Reduce(viskores::cont::DeviceAdapterTagCuda{},metadata,initial,
-    astr_insitu::MergeDisplayMetadata{});
-  astr_insitu::synchronize_device_stage("RuntimeStreamlineDomainMetadata");astr_insitu::require_device_only(xyz);
-  if(bounds[8]!=Real(0.)) throw std::runtime_error("Nonfinite streamline physical geometry");
-  for(int d=0;d<6;++d) runtime_lines.local_bounds[d]=bounds[d];
-  runtime_lines.halo=halo;runtime_lines.coordinates=coordinates;runtime_lines.coordinate_halo=coordinate_halo;
-  runtime_lines.partition=partition;runtime_lines.physical=physical;
-}
-}
-
-extern "C" void astr_insitu_runtime_line_group(int begin) {
-  astr_insitu::clear_runtime_compatible_geometry();
-  if(begin) {
-    if(runtime_lines.active) throw std::logic_error("Runtime streamline group already open");
-    runtime_lines=RuntimeLines{};runtime_lines.active=true;
-  } else {
-    int rank=0;MPI_Comm_rank(MPI_COMM_WORLD,&rank);
-    std::printf("ASTR_RUNTIME_LINE_GROUP rank=%d integrations=%d clipped_geometries=%d scalar_builds=%d owner_reuse=%d retained_after=0\n",
-      rank,runtime_lines.integrations,runtime_lines.clipped,runtime_lines.scalar_builds,runtime_lines.owner_reuse);
-    runtime_lines=RuntimeLines{};
-  }
-}
-
-extern "C" int astr_insitu_runtime_line_metadata(const char* source,const char* labels,const int* words,
-    const double* settings,int fcomm) {
-  std::string error;
-  try {
-    auto text=[&](int index) {
-      std::string result(labels+32*index,32);
-      while(!result.empty() && result.back()==' ') result.pop_back();
-      return result;
-    };
-    runtime_lines.metadata.insert(trajectory_key(source,text(7),text(9),words,settings));
-  } catch(const std::exception& caught) {error=caught.what();}
-  if(astr_insitu::consensus_product_failure(MPI_Comm_f2c(fcomm),error)) {
-    astr_insitu_runtime_failure(error.c_str());return 1;
-  }
-  return 0;
-}
-
-extern "C" int astr_insitu_render_line_product(const char* pipeline,const char* backend,const char* script,
-    int fcomm,std::int64_t step,Real time,const char* id,const char* source,const char* definition,const char* directory,
-    std::int64_t version,const char* labels,const int* words,const double* settings,const int* global,const int* local,
-    const int* start,int physical,Real* halo,Real* coordinate_halo,Real* coordinates,const Real* references,
-    int provider,const Real* statistics,std::int64_t samples,std::int64_t host_budget) {
-  const auto comm=MPI_Comm_f2c(fcomm);
-  const auto started=astr_insitu::runtime_product_clock();
-  astr_insitu::RuntimeProductView context;
-  astr_insitu::DeviceMesh mesh;
-  std::string error;
-  RuntimeTrajectoryKey key{};
-  RuntimeLineQuantity quantity;
-  astr_insitu::TraceConfiguration parameters{};
-  try {
-    astr_insitu::LocalAllocationRecovery local_allocations;
-    if(!runtime_lines.active) throw std::logic_error("Runtime streamline producer needs a frozen group");
-    context=astr_insitu::runtime_product_view(id,source,definition,directory,version,labels,words,settings);
-    context.host_budget=host_budget;
-    context.statistics_provider=provider;context.samples=samples;std::copy_n(statistics,3,context.statistics.begin());
-    quantity=line_quantity(context,references);
-    key=trajectory_key(context.source,context.labels[7],context.labels[9],context.integers.data(),context.reals.data());
-    parameters={Real(key.integration[0]),Real(key.integration[1]),Real(key.integration[2]),Real(key.integration[3]),
-      Real(key.integration[4]),key.steps,key.direction};parameters.validate();
-    if(!initialized) {int argc=1;char program[]="astr-runtime-streamlines";char* args[]={program,nullptr};
-      char** argv=args;viskores::cont::Initialize(argc,argv);initialized=true;}
-    viskores::cont::GetRuntimeDeviceTracker().ForceDevice(viskores::cont::DeviceAdapterTagCuda{});
-    if(viskores::cont::cuda::internal::CudaAllocator::UsingManagedMemory())
-      viskores::cont::cuda::internal::CudaAllocator::ForceManagedMemoryOff();
-    astr_insitu::prepare_runtime_product_allocations(context,fcomm,step);
-    prepare_runtime_line_bounds(global,local,start,physical,halo,coordinate_halo,coordinates);
-  } catch(const std::exception& caught) {error=caught.what();}
-  if(astr_insitu::consensus_product_failure(comm,error)) {
-    astr_insitu_runtime_failure(error.c_str());return 1;
-  }
-  if(!runtime_lines.frozen) {
-    Real low[3],high[3],lower[3],upper[3];
-    for(int d=0;d<3;++d) {low[d]=runtime_lines.local_bounds[2*d];high[d]=runtime_lines.local_bounds[2*d+1];}
-    astr_insitu::trace_mpi(MPI_Allreduce(low,lower,3,astr_insitu::numerical_mpi_type(),MPI_MIN,comm));
-    astr_insitu::trace_mpi(MPI_Allreduce(high,upper,3,astr_insitu::numerical_mpi_type(),MPI_MAX,comm));
-    for(int d=0;d<3;++d) {runtime_lines.bounds[2*d]=lower[d];runtime_lines.bounds[2*d+1]=upper[d];}
-    runtime_lines.frozen=true;
-  }
-  try {
-    const auto seeds=astr_insitu::tgv_streamline_seeds(key.seeds,key.seeds=="sbli-layered16"?&runtime_lines.bounds:nullptr);
-    for(const auto& site:seeds) for(int d=0;d<3;++d)
-      if(site[d]<runtime_lines.bounds[2*d] || site[d]>runtime_lines.bounds[2*d+1])
-        throw std::invalid_argument("The selected existing seed layout lies outside this physical domain");
-  } catch(const std::exception& caught) {error=caught.what();}
-  if(astr_insitu::consensus_product_failure(comm,error)) {
-    astr_insitu_runtime_failure(error.c_str());return 1;
-  }
-  const viskores::Id3 extent(local[0],local[1],local[2]),offset(start[0],start[1],start[2]),all(global[0],global[1],global[2]);
-  auto found=runtime_lines.trajectories.find(key);
-  const bool integrated=found==runtime_lines.trajectories.end();
-  if(integrated) {
-    try {
-      const RuntimeTraceStages stages{comm,id,step};
-      const auto dimensions=extent+viskores::Id3(7);
-      const auto views=stages("views",[&] {
-        return std::make_pair(astr_insitu::view_component_halo(halo,dimensions),
-          physical?astr_insitu::view_component_halo(coordinate_halo,dimensions):astr_insitu::SampleVectorComponents{});
-      });
-      const auto& velocity=views.first;
-      const auto& xyz=views.second;
-      RuntimeTrajectory result;
-      result.trace=astr_insitu::trace_tgv_device(velocity,velocity,extent,offset,comm,std::uint64_t(host_budget),
-        false,0,false,false,global[0],true,physical?&xyz:nullptr,Real(1.),key.seeds,all,true,
-        key.seeds=="sbli-layered16"?&runtime_lines.bounds:nullptr,&parameters,runtime_lines.metadata.count(key)!=0,stages);
-      stages("cache",[&] {found=runtime_lines.trajectories.emplace(key,std::move(result)).first;});
-      ++runtime_lines.integrations;
-    } catch(const astr_insitu::CollectiveTraceError& caught) {
-      error=caught.what();
-    } catch(const std::exception& caught) {
-      // MPI failures or failures outside the matched local phases remain fatal.
-      std::fprintf(stderr,"Runtime distributed streamline stage failed: %s\n",caught.what());MPI_Abort(comm,1);return 1;
-    }
-  }
-  if(!error.empty()) return astr_insitu::publish_runtime_product(
-    pipeline,backend,script,fcomm,step,time,context,std::move(mesh),error,started);
-  try {
-    astr_insitu::LocalAllocationRecovery local_allocations;
-    auto& trajectory=found->second;
-    std::array<double,6> bounds{};std::copy_n(context.reals.begin()+6,6,bounds.begin());
-    auto region=trajectory.regions.find(bounds);
-    if(region==trajectory.regions.end()) {
-      RuntimeLineRegion value;
-      value.data=astr_insitu::clip_runtime_device_mesh(trajectory.trace.resident_geometry,context,2);
-      region=trajectory.regions.emplace(bounds,std::move(value)).first;++runtime_lines.clipped;
-    }
-    auto& product=region->second;
-    const bool geometry=context.labels[1]=="geometry";
-    std::vector<std::string> point_names,cell_names;
-    for(const auto& field:context.fields) point_names.push_back(field.second);
-    if(geometry) {
-      for(const char* name:{"accepted_length","termination_status","untravelled_arc_length"}) point_names.emplace_back(name);
-      cell_names={"SeedIds","IntegrationDirection"};
-    }
-    auto owner=product.owners.find(quantity);
-    if(owner==product.owners.end()) {
-      viskores::cont::DataSet data;
-      if(product.data.GetNumberOfCoordinateSystems()) {
-        data.SetCellSet(product.data.GetCellSet());data.AddCoordinateSystem(product.data.GetCoordinateSystem());
-        const auto velocity=product.data.GetPointField("velocity").GetData().AsArrayHandle<
-          viskores::cont::ArrayHandle<astr_insitu::NativeVector>>();
-        viskores::cont::ArrayHandle<Real> scalar;
-        viskores::cont::Invoker invoke(viskores::cont::DeviceAdapterTagCuda{});
-        invoke(RuntimeLineScalar(quantity),velocity,scalar);astr_insitu::synchronize_device_stage("RuntimeStreamlineColorScalar");
-        astr_insitu::require_device_only(velocity);astr_insitu::require_device_only(scalar);data.AddPointField("quantity",scalar);
-        if(geometry) {
-          for(const auto& field:context.fields) {
-            RuntimeLineQuantity component;component.component=field.first-2;
-            viskores::cont::ArrayHandle<Real> values;
-            if(component.component==quantity.component) values=scalar;
-            else {invoke(RuntimeLineScalar(component),velocity,values);astr_insitu::synchronize_device_stage("RuntimeTraceExportComponent");}
-            astr_insitu::require_device_only(values);data.AddPointField(field.second,values);
-          }
-          const auto particles=product.data.GetPointField("particle").GetData().AsArrayHandle<viskores::cont::ArrayHandle<viskores::Id>>();
-          const auto arc=product.data.GetPointField("accepted_length").GetData().AsArrayHandle<viskores::cont::ArrayHandle<Real>>();
-          std::vector<viskores::Vec<Real,2>> final(trajectory.trace.final_state.size());
-          for(std::size_t i=0;i<final.size();++i) final[i]={Real(trajectory.trace.final_state[i].status),
-            std::max(Real(0.),parameters.maximum_length-trajectory.trace.final_state[i][4])};
-          const auto state=viskores::cont::make_ArrayHandle(final,viskores::CopyFlag::On);
-          viskores::cont::ArrayHandle<Real> status,remaining;
-          invoke(RuntimeFinalTraceMetadata{},particles,state,status,remaining);
-          astr_insitu::synchronize_device_stage("RuntimeTraceExportTermination");
-          data.AddPointField("accepted_length",arc);data.AddPointField("termination_status",status);
-          data.AddPointField("untravelled_arc_length",remaining);
-          const auto cells=data.GetCellSet().AsCellSet<viskores::cont::CellSetSingleType<>>();
-          const auto indices=cells.GetConnectivityArray(viskores::TopologyElementTagCell{},viskores::TopologyElementTagPoint{});
-          viskores::cont::ArrayHandle<viskores::Id> seeds,directions;
-          invoke(RuntimeTraceCellIdentity(trajectory.trace.seed_count,key.direction),
-            viskores::cont::ArrayHandleIndex(cells.GetNumberOfCells()),indices,particles,seeds,directions);
-          astr_insitu::synchronize_device_stage("RuntimeTraceExportIdentity");
-          data.AddCellField("SeedIds",seeds);data.AddCellField("IntegrationDirection",directions);
-          astr_insitu::require_device_only(particles);astr_insitu::require_device_only(arc);
-          astr_insitu::require_device_only(status);astr_insitu::require_device_only(remaining);
-          astr_insitu::require_device_only(seeds);astr_insitu::require_device_only(directions);
-        }
-      }
-      auto value=std::make_shared<astr_insitu::DeviceGeometryOwner>(data,step,time,2,"quantity",false,point_names,cell_names,geometry);
-      owner=product.owners.emplace(quantity,std::move(value)).first;++runtime_lines.scalar_builds;
-    } else ++runtime_lines.owner_reuse;
-    const auto colors=geometry?nullptr:owner->second->color_display(astr_insitu::device_display_palette(context.labels[6]),false,
-      Real(context.reals[22]),Real(context.reals[23]));
-    const auto& view=owner->second->get();
-    runtime_line_oracle(context,view,fcomm,step,host_budget);
-    mesh.name="runtime_product";mesh.actor_key=context.id;mesh.owner=owner->second;
-    mesh.draw.positions=reinterpret_cast<const float*>(view.display_coordinates);
-    mesh.draw.colors=reinterpret_cast<const unsigned char*>(colors);mesh.draw.indices=view.display_connectivity;
-    mesh.draw.points=view.points;mesh.draw.cells=view.cells;mesh.draw.arity=2;mesh.draw.device=view.device;
-    std::copy(view.bounds,view.bounds+6,mesh.draw.bounds);
-    mesh.controls["actual_min"]=view.speed_range[0];mesh.controls["actual_max"]=view.speed_range[1];
-    mesh.controls["trajectory_integration_performed"]=integrated;
-    mesh.controls["trajectory_seed_count"]=trajectory.trace.seed_count;mesh.controls["trajectory_particles"]=trajectory.trace.particles;
-    mesh.controls["trajectory_control_read_bytes"]=trajectory.trace.control_read_bytes;
-    mesh.controls["trajectory_owner_query_read_bytes"]=trajectory.trace.owner_query_read_bytes;
-    for(const char* name:{"length","step_budget","domain_exit","subminimum"}) mesh.controls[std::string("termination_")+name]=0.;
-    for(std::size_t i=0;i<trajectory.trace.final_state.size();++i) {
-      const auto status=trajectory.trace.final_state[i].status;
-      const char* reason=status==astr_insitu::TraceLength?"length":(status==astr_insitu::TraceSteps?"step_budget":
-        (status==astr_insitu::Outside?"domain_exit":"subminimum"));
-      mesh.controls[std::string("termination_")+reason]+=1.;
-    }
-  } catch(const std::exception& caught) {error=caught.what();}
-  return astr_insitu::publish_runtime_product(pipeline,backend,script,fcomm,step,time,context,std::move(mesh),error,started);
-}
-
-namespace {
-struct WallLineKey {
-  std::vector<std::int64_t> seeds;
-  std::array<Real,5> integration;
-  int steps,direction;
-  bool operator<(const WallLineKey& other) const {
-    return std::tie(seeds,integration,steps,direction)<std::tie(other.seeds,other.integration,other.steps,other.direction);
-  }
-};
-struct WallLineCache {
-  std::shared_ptr<astr_insitu::DeviceGeometryOwner> owner;
-  std::map<std::string,double> controls;
-};
-struct WallLineGroup {
-  bool active=false;
-  int integrations=0,reuses=0;
-  std::map<WallLineKey,WallLineCache> entries;
-} wall_line_group;
-
-struct WallPlaneAxis : viskores::worklet::WorkletMapField {
-  using ControlSignature=void(FieldIn,WholeArrayIn,FieldOut);
-  using ExecutionSignature=void(_1,_2,_3);
-  int axis,width;
-  VISKORES_CONT WallPlaneAxis(int axis,int width):axis(axis),width(width) {}
-  template<class Coordinates>
-  VISKORES_EXEC void operator()(viskores::Id i,const Coordinates& xyz,Real& value) const {
-    value=xyz.Get(axis==0?i:i*width)[axis];
-  }
-};
-struct WallPlaneControls : viskores::worklet::WorkletMapField {
-  using ControlSignature=void(FieldIn,WholeArrayIn,FieldOut);
-  using ExecutionSignature=void(_1,_2,_3);
-  viskores::Id indices[8];
-  VISKORES_CONT WallPlaneControls(int width,int height,const int* first,const int* lower,const int* upper) {
-    indices[0]=lower[0]-first[0];indices[1]=upper[0]-first[0];
-    indices[2]=viskores::Id(lower[2]-first[2])*width;indices[3]=viskores::Id(upper[2]-first[2])*width;
-    indices[4]=0;indices[5]=width-1;indices[6]=0;indices[7]=viskores::Id(height-1)*width;
-  }
-  template<class Coordinates>
-  VISKORES_EXEC void operator()(viskores::Id i,const Coordinates& xyz,Real& value) const {
-    value=xyz.Get(indices[i])[(i==2 || i==3 || i==6 || i==7)?2:0];
-  }
-};
-struct WallPlaneSeed : viskores::worklet::WorkletMapField {
-  using ControlSignature=void(FieldIn,WholeArrayIn,FieldOut);
-  using ExecutionSignature=void(_1,_2,_3);
-  int first[2],lower[2],upper[2],width;
-  bool last[2];
-  VISKORES_CONT WallPlaneSeed(int width,const int* begin,const int* lo,const int* hi,const int* range)
-    : width(width) {
-    for(int d=0;d<2;++d) {
-      const int axis=d==0?0:2;
-      first[d]=begin[axis];lower[d]=lo[axis];upper[d]=hi[axis];last[d]=hi[axis]==range[2*axis+1];
-    }
-  }
-  template<class Coordinates>
-  VISKORES_EXEC void operator()(const viskores::Vec<viskores::Id,2>& index,const Coordinates& xyz,
-      viskores::Vec<Real,4>& output) const {
-    bool owned=true;
-    for(int d=0;d<2;++d) owned=owned && index[d]>=lower[d] &&
-      (index[d]<upper[d] || (last[d] && index[d]==upper[d]));
-    output=viskores::Vec<Real,4>(Real(0));
-    if(owned) {
-      const auto point=xyz.Get(index[0]-first[0]+viskores::Id(width)*(index[1]-first[1]));
-      output={point[0],point[1],point[2],Real(1)};
-    }
-  }
-};
-struct WallShearNorm : viskores::worklet::WorkletMapField {
-  using ControlSignature=void(FieldIn,FieldOut);
-  using ExecutionSignature=void(_1,_2);
-  VISKORES_EXEC void operator()(const astr_insitu::NativeVector& value,Real& norm) const {
-    const Real scale=viskores::Max(viskores::Abs(value[0]),viskores::Abs(value[2]));
-    norm=scale==Real(0)?Real(0):scale*viskores::Sqrt((value[0]/scale)*(value[0]/scale)+(value[2]/scale)*(value[2]/scale));
-  }
-};
-}
-
-extern "C" void astr_insitu_runtime_wall_line_group(int begin) {
-  if(begin) {
-    if(wall_line_group.active) throw std::logic_error("Wall trace group already open");
-    wall_line_group=WallLineGroup{};wall_line_group.active=true;
-  } else {
-    for(auto& item:wall_line_group.entries) item.second.owner->retain_display_only();
-    int rank=0;MPI_Comm_rank(MPI_COMM_WORLD,&rank);
-    std::printf("ASTR_RUNTIME_WALL_LINE_GROUP rank=%d integrations=%d owner_reuse=%d retained_after=0\n",
-      rank,wall_line_group.integrations,wall_line_group.reuses);
-    wall_line_group=WallLineGroup{};
-  }
-}
-
-extern "C" int astr_insitu_render_wall_trace_product(const char* pipeline,const char* backend,const char* script,
-    int fcomm,std::int64_t step,Real time,const char* id,const char* source,const char* definition,const char* directory,
-    std::int64_t version,const char* labels,const int* words,const double* settings,const int* field_ids,int fields,
-    int width,int height,Real* coordinates,Real* values,const int* first,const int* origin,const int* cells,
-    const int* ranges,const Real* physical,int provider,const Real* statistics,std::int64_t samples,std::int64_t host_budget) {
-  using namespace astr_insitu;
-  const auto comm=MPI_Comm_f2c(fcomm);
-  const auto started=runtime_product_clock();
-  RuntimeProductView context;DeviceMesh mesh;std::string error;
-  const RuntimeTraceStages stages{comm,id,step};
-  try {
-    LocalAllocationRecovery local_allocations;
-    context=runtime_product_view(id,source,definition,directory,version,labels,words,settings);
-    context.host_budget=host_budget;context.statistics_provider=provider;context.samples=samples;
-    std::copy_n(statistics,3,context.statistics.begin());
-    if(!initialized) {
-      int argc=1;char program[]="astr-wall-traces";char* arguments[]={program,nullptr};char** argv=arguments;
-      viskores::cont::Initialize(argc,argv);initialized=true;
-    }
-    if(viskores::cont::cuda::internal::CudaAllocator::UsingManagedMemory())
-      viskores::cont::cuda::internal::CudaAllocator::ForceManagedMemoryOff();
-    prepare_runtime_product_allocations(context,fcomm,step);
-    if(!wall_line_group.active) throw std::logic_error("Wall trace needs a frozen input group");
-  } catch(const std::exception& caught) {error=caught.what();}
-  if(consensus_product_failure(comm,error)) {astr_insitu_runtime_failure(error.c_str());return 1;}
-  try {
-    const auto key=stages("wall-definition",[&] {
-      WallLineKey key{};std::int64_t count=0;char message[512]{};
-      if(!astr_catalog_wall_trace_seeds(definition,std::strlen(definition),nullptr,0,&count,message,sizeof(message)))
-        throw std::invalid_argument(message);
-      key.seeds.resize(2*count);
-      if(!astr_catalog_wall_trace_seeds(definition,std::strlen(definition),key.seeds.data(),key.seeds.size(),&count,message,sizeof(message)))
-        throw std::invalid_argument(message);
-      for(int d=0;d<5;++d) key.integration[d]=Real(settings[26+d]);
-      key.steps=words[6];key.direction=context.labels[9]=="both"?0:(context.labels[9]=="backward"?-1:1);
-      return key;
-    });
-    auto found=wall_line_group.entries.find(key);
-    const bool integrated=found==wall_line_group.entries.end();
-    if(integrated) {
-      const auto device=viskores::cont::DeviceAdapterTagCuda{};
-      viskores::cont::GetRuntimeDeviceTracker().ForceDevice(device);
-      int lo[3],hi[3];
-      for(int d=0;d<3;++d) {lo[d]=std::max(origin[d],ranges[2*d]);hi[d]=std::min(origin[d]+cells[d],ranges[2*d+1]);}
-      const bool active=origin[1]==0 && width>1 && height>1 && hi[0]>lo[0] && hi[2]>lo[2];
-      std::array<Real,8> control{INFINITY,-INFINITY,INFINITY,-INFINITY,INFINITY,-INFINITY,INFINITY,-INFINITY};
-      const int seed_count=int(key.seeds.size()/2);
-      std::vector<Real> seed_packet(4*seed_count,Real(0)),seed_global(4*seed_count);
-      viskores::cont::ArrayHandle<Real> x,z,tx,tz;
-      stages("wall-fields",[&] {
-        if(!active) return;
-        const viskores::Id nodes=viskores::Id(width)*height;
-        auto xyz=borrow_cuda_array(reinterpret_cast<NativeVector*>(coordinates),nodes);
-        int component_x=-1,component_z=-1;
-        for(int d=0;d<fields;++d) {if(field_ids[d]==31) component_x=d;if(field_ids[d]==32) component_z=d;}
-        if(component_x<0 || component_z<0) throw std::invalid_argument("Wall trace needs both complete shear components");
-        tx=borrow_cuda_array(values+component_x*nodes,nodes);tz=borrow_cuda_array(values+component_z*nodes,nodes);
-        viskores::cont::Invoker invoke(device);
-        invoke(WallPlaneAxis(0,width),viskores::cont::ArrayHandleIndex(width),xyz,x);
-        synchronize_device_stage("WallTraceAxisX");
-        invoke(WallPlaneAxis(2,width),viskores::cont::ArrayHandleIndex(height),xyz,z);
-        synchronize_device_stage("WallTraceAxisZ");
-        viskores::cont::ArrayHandle<Real> metadata;
-        invoke(WallPlaneControls(width,height,first,lo,hi),viskores::cont::ArrayHandleIndex(8),xyz,metadata);
-        synchronize_device_stage("WallTraceBounds");
-        const auto scalar=metadata.ReadPortal();for(int d=0;d<8;++d) control[d]=scalar.Get(d);
-        std::vector<viskores::Vec<viskores::Id,2>> seeds(seed_count);
-        for(int i=0;i<seed_count;++i) seeds[i]={key.seeds[2*i],key.seeds[2*i+1]};
-        auto indices=viskores::cont::make_ArrayHandle(seeds,viskores::CopyFlag::On);
-        viskores::cont::ArrayHandle<viskores::Vec<Real,4>> packet;
-        invoke(WallPlaneSeed(width,first,lo,hi,ranges),indices,xyz,packet);
-        synchronize_device_stage("WallTraceSeedPacket");
-        const auto selected=packet.ReadPortal();
-        for(int i=0;i<seed_count;++i) for(int d=0;d<4;++d) seed_packet[4*i+d]=selected.Get(i)[d];
-        require_device_only(xyz);require_device_only(tx);require_device_only(tz);
-      });
-      Real local_region[4]={control[4],-control[5],control[6],-control[7]},region[4];
-      trace_mpi(MPI_Allreduce(local_region,region,4,numerical_mpi_type(),MPI_MIN,comm));
-      region[1]=-region[1];region[3]=-region[3];
-      trace_mpi(MPI_Allreduce(seed_packet.data(),seed_global.data(),4*seed_count,numerical_mpi_type(),MPI_SUM,comm));
-      auto seeds=stages("wall-seed-validation",[&] {
-        for(int d=0;d<4;++d) if(!std::isfinite(region[d])) throw std::invalid_argument("Wall trace region has no two-dimensional cells");
-        std::vector<NativeVector> output(seed_count);
-        for(int i=0;i<seed_count;++i) {
-          if(seed_global[4*i+3]!=Real(1)) throw std::invalid_argument("Wall seed does not have one physical owner");
-          output[i]={seed_global[4*i],seed_global[4*i+1],seed_global[4*i+2]};
-          for(int d=0;d<3;++d) if(!std::isfinite(output[i][d])) throw std::invalid_argument("Wall seed is nonfinite");
-        }
-        return output;
-      });
-      auto grid=stages("wall-evaluator",[&] {
-        return active?std::make_unique<WallLengthGrid>(x,z,tx,tz,physical[2],
-          std::array<Real,4>{physical[0],physical[1],physical[4],physical[5]},
-          std::array<Real,4>{region[0],region[1],region[2],region[3]}):nullptr;
-      });
-      const WallTracePartition partition{NativeVector(control[0],physical[2],control[2]),
-        NativeVector(control[1],physical[2],control[3]),viskores::Vec<bool,3>(hi[0]==ranges[1],true,hi[2]==ranges[5]),active};
-      const TraceConfiguration parameters{key.integration[0],key.integration[1],key.integration[2],key.integration[3],
-        key.integration[4],key.steps,key.direction};
-      auto traced=trace_wall_device(grid.get(),seeds,partition,parameters,comm,stages);
-      stages("wall-geometry",[&] {
-        auto data=traced.resident_geometry;
-        if(data.GetNumberOfCoordinateSystems()) {
-          auto vectors=data.GetPointField("velocity").GetData().AsArrayHandle<viskores::cont::ArrayHandle<NativeVector>>();
-          viskores::cont::ArrayHandle<Real> norm;viskores::cont::Invoker invoke(device);
-          invoke(WallShearNorm{},vectors,norm);synchronize_device_stage("WallTraceShearMagnitude");
-          require_device_only(norm);data.AddPointField("quantity",norm);
-        }
-        WallLineCache cached;cached.owner=std::make_shared<DeviceGeometryOwner>(data,step,time,2,"quantity",true);
-        for(const char* name:{"length","steps","zero","stage_zero","accuracy","physical_exit","region_exit"})
-          cached.controls[std::string("wall_trace_terminal_")+name]=0;
-        for(const auto& state:traced.final_state) {
-          const char* reason=state.status==TraceLength?"length":state.status==TraceSteps?"steps":state.status==WallZero?"zero":
-            state.status==WallStageZero?"stage_zero":state.status==WallAccuracyLimited?"accuracy":
-            state.status==WallPhysicalExit?"physical_exit":"region_exit";
-          ++cached.controls[std::string("wall_trace_terminal_")+reason];
-        }
-        for(int i=0;i<traced.particles;++i) {
-          const auto prefix="wall_trace_final"+std::to_string(i)+"_";
-          const auto& state=traced.final_state[i];
-          for(int d=0;d<3;++d) cached.controls[prefix+char('x'+d)]=state[d];
-          cached.controls[prefix+"length"]=state[4];cached.controls[prefix+"steps"]=state.steps;
-          cached.controls[prefix+"status"]=state.status;cached.controls[prefix+"direction"]=traced.directions[i];
-        }
-        cached.controls["wall_trace_seed_count"]=seed_count;cached.controls["wall_trace_particles"]=traced.particles;
-        cached.controls["wall_trace_control_read_bytes"]=traced.control_read_bytes;
-        cached.controls["wall_trace_input_metadata_d2h_bytes"]=active?Real((8+4*seed_count)*sizeof(Real)):Real(0);
-        cached.controls["wall_source_nodes"]=active?double(viskores::Id(width)*height):0.;
-        const Real source_bounds[6]={control[4],control[5],physical[2],physical[2],control[6],control[7]};
-        for(int d=0;d<6;++d) cached.controls["wall_source_bound"+std::to_string(d)]=active?source_bounds[d]:Real(0);
-        found=wall_line_group.entries.emplace(key,std::move(cached)).first;
-      });
-      ++wall_line_group.integrations;
-    } else ++wall_line_group.reuses;
-    stages("wall-display",[&] {
-      auto& cached=found->second;
-      auto colors=cached.owner->color_display(device_display_palette(context.labels[6]),false,Real(settings[22]),Real(settings[23]));
-      const auto& view=cached.owner->get();
-      mesh.name="runtime_product";mesh.actor_key=context.id;mesh.owner=cached.owner;
-      mesh.draw.positions=reinterpret_cast<const float*>(view.display_coordinates);
-      mesh.draw.colors=reinterpret_cast<const unsigned char*>(colors);mesh.draw.indices=view.display_connectivity;
-      mesh.draw.points=view.points;mesh.draw.cells=view.cells;mesh.draw.arity=2;mesh.draw.device=view.device;
-      std::copy(view.bounds,view.bounds+6,mesh.draw.bounds);mesh.controls=cached.controls;
-      mesh.controls["wall_trace_integration_performed"]=integrated;
-      if(!integrated) {mesh.controls["wall_trace_control_read_bytes"]=0;mesh.controls["wall_trace_input_metadata_d2h_bytes"]=0;}
-      mesh.controls["actual_min"]=view.speed_range[0];mesh.controls["actual_max"]=view.speed_range[1];
-    });
-  } catch(const CollectiveTraceError& caught) {error=caught.what();}
-    catch(const std::exception& caught) {std::fprintf(stderr,"Distributed wall trace failed: %s\n",caught.what());MPI_Abort(comm,1);return 1;}
-  return publish_runtime_product(pipeline,backend,script,fcomm,step,time,context,std::move(mesh),error,started);
-}
-#endif

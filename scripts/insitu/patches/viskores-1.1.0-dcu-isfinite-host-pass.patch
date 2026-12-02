@@ -1,0 +1,46 @@
+--- a/viskores/Math.h
++++ b/viskores/Math.h
+@@ -37,6 +37,7 @@
+ #if !defined(VISKORES_CUDA_DEVICE_PASS)
+ #define VISKORES_USE_STL
+ #include <algorithm>
++#include <cmath>
+ #endif
+ 
+ #ifdef VISKORES_MSVC
+@@ -2219,8 +2220,9 @@
+ static inline VISKORES_EXEC_CONT bool IsFinite(T x)
+ {
+-#ifndef VISKORES_CUDA
+-  using std::isfinite;
+-#endif
++#ifndef VISKORES_CUDA_DEVICE_PASS
++  return std::isfinite(x);
++#else
+   return (isfinite(x) != 0);
++#endif
+ }
+ 
+--- a/viskores/Math.h.in
++++ b/viskores/Math.h.in
+@@ -49,6 +49,7 @@
+ #if !defined(VISKORES_CUDA_DEVICE_PASS)
+ #define VISKORES_USE_STL
+ #include <algorithm>
++#include <cmath>
+ #endif
+ 
+ #ifdef VISKORES_MSVC
+@@ -1067,8 +1068,9 @@
+ static inline VISKORES_EXEC_CONT bool IsFinite(T x)
+ {
+-#ifndef VISKORES_CUDA
+-  using std::isfinite;
+-#endif
++#ifndef VISKORES_CUDA_DEVICE_PASS
++  return std::isfinite(x);
++#else
+   return (isfinite(x) != 0);
++#endif
+ }
+ 

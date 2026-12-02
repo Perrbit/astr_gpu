@@ -18,6 +18,10 @@ struct Field {
     if(mode==1) {
       const R norm=std::sqrt(x[0]*x[0]+x[1]*x[1]);
       f[0]=-x[1]/norm;f[1]=x[0]/norm;f[2]=0;
+    } else if(mode==5) {
+      const R distance=x[0]>R(.025)?x[0]-R(.025):R(0);
+      const R angle=R(100)*distance*distance;
+      f[0]=std::cos(angle);f[1]=std::sin(angle);f[2]=0;
     } else if(mode==3) {
       f[0]=f[1]=f[2]=0;
     } else if(mode==4) {
@@ -64,6 +68,10 @@ PROBE_EXEC int check_core(R* result) {
     trace_segment(Field{0},Owner{},Writer{&largest},trace,32,R(.001),R(.1),R(1.e-8),R(1),100);
   if((trace.status!=TraceLength && !trace_subminimum_stop(trace,R(1),R(.001))) ||
       trace.steps>=100 || largest>R(1)) return 13;
+  const R tolerance=R(1.e-8),maximum=R(.098174770424681035);
+  step=R(.02);point[0]=point[1]=point[2]=0;
+  if(rk45_step(Field{5},point,next,R(0),step,actual,R(.001963495408493621),maximum,tolerance,error)!=StepOk ||
+      !(actual>0 && actual<maximum) || error>tolerance) return 14;
   return 0;
 }
 

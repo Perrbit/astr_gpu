@@ -14,7 +14,8 @@ module insitu_catalog_m12
   use benchmark_runtime, only: benchmark_field_io_disabled
 #ifdef _CUDA
   use insitu_m12_gpu, only: m12_diagnostic_layout_supported,m12_probe_count,capture_m12_probes_gpu,capture_m12_wall_gpu
-#elif defined(ASTR_GPU_CPP)
+#endif
+#ifdef ASTR_GPU_CPP
   use insitu_m12_cpp, only: m12_diagnostic_layout_supported,m12_probe_count, &
     capture_m12_probes_gpu=>capture_m12_probes_cpp,release_m12_probes_cpp, &
     capture_m12_wall_cpp,release_m12_wall_cpp

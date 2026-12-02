@@ -24,7 +24,7 @@ from vtkmodules.vtkRenderingOpenGL2 import vtkOpenGLPolyDataMapper
 from vtkmodules.util.numpy_support import vtk_to_numpy
 
 sys.path.insert(0, str(Path(catalyst.get_script_filename()).resolve().parent))
-from egl_identity import EGL
+from egl_identity import EGL, gl_context_information
 from image_publication import publish_pair, eps_output_enabled, RECOVERABLE_ERRNOS
 import product_dispatch as dispatch
 from streamline_preview import seed_projection, retain_display_resources
@@ -35,7 +35,7 @@ if len(arguments) not in (4, 5) or (arguments[3] not in (
         'standard-device', 'direct-device') and not (arguments[2]=='runtime_catalog' and arguments[3]=='compatible')):
     raise RuntimeError('Strict rendering requires an explicit resident pipeline')
 output = Path(arguments[0])
-expected_uuid, profile, pipeline = arguments[1:4]
+expected_device, profile, pipeline = arguments[1:4]
 runtime_handler = None
 if profile == 'runtime_catalog':
     from runtime_products import RuntimeProducts
@@ -106,6 +106,22 @@ def collective_error(message):
     if total.GetValue(0):
         # Check CUDA health and classify only after every rank has left the stage.
         dispatch.collective_failure(controller, message or 'Strict device rendering failed on another rank')
+
+
+def verify_device_binding(window):
+    if window.GetClassName() != 'vtkEGLRenderWindow':
+        raise RuntimeError('Strict device rendering requires an EGL hardware window')
+    if expected_device.startswith('pci:'):
+        check = ctypes.CDLL(None).astr_insitu_dcu_validate_egl_binding
+        check.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_char), ctypes.c_int]
+        check.restype = ctypes.c_int
+        message = ctypes.create_string_buffer(256)
+        if check(expected_device[4:].encode(), message, len(message)):
+            raise RuntimeError(message.value.decode())
+        return {'egl_pci': expected_device[4:], **gl_context_information(window)}
+    if EGL().current_uuid() != expected_device:
+        raise RuntimeError('Actual CUDA/EGL identity mismatch')
+    return {'egl_uuid': expected_device}
 
 
 def local_piece(data):
@@ -899,9 +915,7 @@ def render_product(name, item, step, time, points, cells):
     dispatch.collective_call(controller, lambda: pv.Render(view))
     window = vtkPVProcessWindow.GetRenderWindow()
     window.MakeCurrent()
-    actual = EGL().current_uuid()
-    collective_error('Actual CUDA/EGL identity mismatch' if
-        window.GetClassName() != 'vtkEGLRenderWindow' or actual != expected_uuid else '')
+    identity = dispatch.collective_call(controller, lambda: verify_device_binding(window))
     render_seconds = perf_counter() - render_start
     capture_start = perf_counter()
     error = ''
@@ -986,7 +1000,7 @@ def render_product(name, item, step, time, points, cells):
             'screenshot_capture_inclusive': capture_seconds,
             'image_encoding': encoding_seconds,
             'image_publication': publication_seconds}}, sort_keys=True), flush=True)
-    result = {'egl_uuid': actual, 'color_field': item['color'], 'color_range': item['color_range'],
+    result = {**identity, 'color_field': item['color'], 'color_range': item['color_range'],
         'scalar_bar_visible': bool(item['legend'].Visibility), 'scalar_bar_label_color': [0., 0., 0.],
         'local_points': points, 'local_cells': cells, 'image': 'published' if code == 0 else receipt,
         'lighting_enabled': bool(item['actor'].GetProperty().GetLighting()),

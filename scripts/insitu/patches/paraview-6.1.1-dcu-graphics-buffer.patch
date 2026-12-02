@@ -1,0 +1,198 @@
+--- a/VTK/Rendering/OpenGL2/CMakeLists.txt
++++ b/VTK/Rendering/OpenGL2/CMakeLists.txt
+@@ -444,6 +444,18 @@
+   vtk_module_definitions(VTK::RenderingOpenGL2 PRIVATE ASTR_VTK_DEVICE_RENDERING)
+ endif()
+ 
++set(ASTR_VTK_DCU_GRAPHICS_LIBRARY "" CACHE FILEPATH "ASTR DCU graphics provider library")
++set(ASTR_VTK_DCU_GRAPHICS_INCLUDE_DIR "" CACHE PATH "ASTR DCU graphics provider headers")
++if(ASTR_VTK_DCU_GRAPHICS_LIBRARY)
++  if(NOT ASTR_VTK_DEVICE_RENDERING OR NOT EXISTS "${ASTR_VTK_DCU_GRAPHICS_LIBRARY}" OR
++     NOT EXISTS "${ASTR_VTK_DCU_GRAPHICS_INCLUDE_DIR}/insitu_dcu_graphics_buffer.h")
++    message(FATAL_ERROR "DCU device rendering requires ASTR_VTK_DEVICE_RENDERING and the graphics provider")
++  endif()
++  vtk_module_link(VTK::RenderingOpenGL2 PRIVATE "${ASTR_VTK_DCU_GRAPHICS_LIBRARY}")
++  vtk_module_include(VTK::RenderingOpenGL2 PRIVATE "${ASTR_VTK_DCU_GRAPHICS_INCLUDE_DIR}")
++  vtk_module_definitions(VTK::RenderingOpenGL2 PRIVATE ASTR_VTK_DCU_GRAPHICS)
++endif()
++
+ set_property(SOURCE vtkEGLDefaultConfig.cxx vtkEGLWaylandConfig.cxx APPEND
+   PROPERTY
+     COMPILE_DEFINITIONS "VTK_OPENGL_USE_GLES=$<BOOL:${VTK_OPENGL_USE_GLES}>")
+--- a/VTK/Rendering/OpenGL2/vtkOpenGLBufferObject.h
++++ b/VTK/Rendering/OpenGL2/vtkOpenGLBufferObject.h
+@@ -96,6 +96,12 @@
+   /** CUDA-to-OpenGL copy. No host array is created; unavailable builds fail. */
+   bool UploadDevice(const void* pointer, size_t bytes, ObjectType type);
+ 
++  //BTX
++  /** Device producer access to the same storage used by UploadDevice on DCU. */
++  void* MapDcuDeviceWrite(size_t bytes, ObjectType type);
++  void UnmapDcuDeviceWrite();
++  //ETX
++
+   /**
+    * Get size of the buffer in bytes.
+    */
+@@ -146,6 +152,7 @@
+     const void* buffer, ptrdiff_t offset, ptrdiff_t size, ObjectType objectType);
+ 
+ private:
++  bool PrepareDcuStorage(size_t bytes, ObjectType type);
+   bool DownloadRangeInternal(void* buffer, ptrdiff_t offset, size_t size);
+ 
+   vtkOpenGLBufferObject(const vtkOpenGLBufferObject&) = delete;
+--- a/VTK/Rendering/OpenGL2/vtkOpenGLBufferObject.cxx
++++ b/VTK/Rendering/OpenGL2/vtkOpenGLBufferObject.cxx
+@@ -16,6 +16,10 @@
+ #include <cuda_gl_interop.h>
+ #include <cuda_runtime.h>
+ #endif
++#include <stdexcept>
++#ifdef ASTR_VTK_DCU_GRAPHICS
++#include "insitu_dcu_graphics_buffer.h"
++#endif
+ 
+ VTK_ABI_NAMESPACE_BEGIN
+ vtkStandardNewMacro(vtkOpenGLBufferObject);
+@@ -82,6 +86,9 @@
+ #ifdef ASTR_VTK_DEVICE_RENDERING
+   cudaGraphicsResource* CudaResource = nullptr;
+ #endif
++#ifdef ASTR_VTK_DCU_GRAPHICS
++  std::unique_ptr<astr_insitu::DcuGraphicsBuffer> DcuStorage;
++#endif
+ };
+ 
+ //------------------------------------------------------------------------------
+@@ -95,6 +102,13 @@
+ //------------------------------------------------------------------------------
+ vtkOpenGLBufferObject::~vtkOpenGLBufferObject()
+ {
++#ifdef ASTR_VTK_DCU_GRAPHICS
++  if (this->Internal->DcuStorage)
++  {
++    this->Internal->DcuStorage.reset();
++    this->Internal->Handle = 0;
++  }
++#endif
+ #ifdef ASTR_VTK_DEVICE_RENDERING
+   if (this->Internal->CudaResource)
+   {
+@@ -116,6 +130,14 @@
+ //------------------------------------------------------------------------------
+ void vtkOpenGLBufferObject::ReleaseGraphicsResources()
+ {
++#ifdef ASTR_VTK_DCU_GRAPHICS
++  if (this->Internal->DcuStorage)
++  {
++    this->Internal->DcuStorage->release();
++    this->Internal->DcuStorage.reset();
++    this->Internal->Handle = 0;
++  }
++#endif
+ #ifdef ASTR_VTK_DEVICE_RENDERING
+   if (this->Internal->CudaResource)
+   {
+@@ -207,6 +229,12 @@
+ //------------------------------------------------------------------------------
+ bool vtkOpenGLBufferObject::Allocate(size_t size, ObjectType objectType, ObjectUsage objectUsage)
+ {
++#ifdef ASTR_VTK_DCU_GRAPHICS
++  if (this->Internal->DcuStorage)
++  {
++    this->ReleaseGraphicsResources();
++  }
++#endif
+ #ifdef ASTR_VTK_DEVICE_RENDERING
+   if (this->Internal->CudaResource)
+   {
+@@ -251,6 +279,65 @@
+   return true;
+ }
+ 
++#ifdef ASTR_VTK_DCU_GRAPHICS
++bool vtkOpenGLBufferObject::PrepareDcuStorage(size_t bytes, ObjectType type)
++{
++  if (this->Internal->DcuStorage && this->GetType() == type && this->Internal->Size >= bytes)
++  {
++    return true;
++  }
++  const auto limit = static_cast<size_t>(std::numeric_limits<GLsizeiptr>::max());
++  if (!bytes || bytes > limit || bytes / 4 > limit - bytes)
++  {
++    this->Error = "Invalid DCU display buffer capacity";
++    return false;
++  }
++  this->ReleaseGraphicsResources();
++  const size_t capacity = bytes + bytes / 4;
++  if (astr_insitu_device_allocation_preflight)
++    astr_insitu_device_allocation_preflight(capacity, "OpenGL display buffer");
++  try
++  {
++    this->Internal->DcuStorage.reset(new astr_insitu::DcuGraphicsBuffer(capacity));
++  }
++  catch (...)
++  {
++    if (astr_insitu_device_allocation_preflight && astr_insitu_device_allocation_commit)
++      astr_insitu_device_allocation_commit(nullptr, capacity, "OpenGL display buffer");
++    throw;
++  }
++  if (astr_insitu_device_allocation_preflight && astr_insitu_device_allocation_commit)
++    astr_insitu_device_allocation_commit(this, capacity, "OpenGL display buffer");
++  this->SetType(type);
++  this->Internal->Size = capacity;
++  return true;
++}
++#endif
++
++void* vtkOpenGLBufferObject::MapDcuDeviceWrite(size_t bytes, ObjectType type)
++{
++#ifdef ASTR_VTK_DCU_GRAPHICS
++  if (!this->PrepareDcuStorage(bytes, type))
++    throw std::runtime_error(this->Error);
++  return this->Internal->DcuStorage->map_write();
++#else
++  (void)bytes;
++  (void)type;
++  throw std::runtime_error("DCU graphics buffer support was not built");
++#endif
++}
++
++void vtkOpenGLBufferObject::UnmapDcuDeviceWrite()
++{
++#ifdef ASTR_VTK_DCU_GRAPHICS
++  this->Internal->DcuStorage->unmap_write();
++  this->Internal->Handle = this->Internal->DcuStorage->name();
++  this->Dirty = false;
++#else
++  throw std::runtime_error("DCU graphics buffer support was not built");
++#endif
++}
++
+ bool vtkOpenGLBufferObject::UploadDevice(const void* pointer, size_t bytes, ObjectType type)
+ {
+ #ifdef ASTR_VTK_DEVICE_RENDERING
+@@ -263,6 +350,14 @@
+     this->Error = "CUDA display buffer must reside on the current device";
+     return false;
+   }
++#ifdef ASTR_VTK_DCU_GRAPHICS
++  if (!this->PrepareDcuStorage(bytes, type))
++    return false;
++  this->Internal->DcuStorage->upload(pointer, bytes);
++  this->Internal->Handle = this->Internal->DcuStorage->name();
++  this->Dirty = false;
++  return true;
++#else
+   if (!this->Internal->Handle || this->GetType() != type || this->Internal->Size < bytes)
+   {
+     // Draw counts remain exact; reuse capacity across small geometry changes.
+@@ -313,6 +408,7 @@
+   }
+   this->Dirty = false;
+   return true;
++#endif
+ #else
+   (void)pointer;
+   (void)bytes;

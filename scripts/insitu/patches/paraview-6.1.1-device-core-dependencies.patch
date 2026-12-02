@@ -42,3 +42,21 @@
      viskores_get_cuda_flags(cuda_flags)
      if(cuda_flags)
        set(CMAKE_CUDA_FLAGS ${cuda_flags} PARENT_SCOPE)
+--- a/VTK/ThirdParty/viskores/CMakeLists.txt
++++ b/VTK/ThirdParty/viskores/CMakeLists.txt
+@@ -1,3 +1,8 @@
++set(_vtkviskores_filter_target)
++if (NOT ASTR_VTK_DEVICE_RENDERING)
++  set(_vtkviskores_filter_target viskores::filter)
++endif ()
++
+ vtk_module_third_party(
+   INTERNAL
+   INTERFACE
+@@ -17,5 +22,5 @@ vtk_module_third_party(
+   EXTERNAL
+     PACKAGE Viskores
+-    TARGETS viskores::cont viskores::cont_testing viskores::filter viskores::worklet
++    TARGETS viskores::cont viskores::cont_testing ${_vtkviskores_filter_target} viskores::worklet
+     VERSION       "1.1.0"
+     STANDARD_INCLUDE_DIRS)

@@ -1,5 +1,47 @@
 # ParaView Streamline Coordinate Precision
 
+## DCU Device Display Buffers
+
+For the external FP64 Viskores 1.1.0 build with GPUFusion, apply
+`viskores-1.1.0-dcu-isfinite-host-pass.patch` with `-p1 --fuzz=0` before
+configuring `Viskores_USE_DOUBLE_PRECISION=ON`. It prepares both the source
+and generated math headers to resolve `IsFinite` against the host or device
+implementation in the corresponding compiler pass.
+
+`paraview-6.1.1-dcu-graphics-buffer.patch` applies to the private tree after
+the device-rendering, allocation lifecycle, and buffer-capacity patches.
+Build the provider from ASTR's root CMake with the GPUFusion backend and
+`ASTR_DCU_GRAPHICS_MESA_ROOT` pointing to the private Mesa/libdrm prefix:
+
+```bash
+cmake --build "$ASTR_BUILD" --target astr_insitu_dcu_graphics
+patch --dry-run --fuzz=0 -p1 -d "$PV_SOURCE" -i "$DCU_GRAPHICS_PATCH"
+patch --fuzz=0 -p1 -d "$PV_SOURCE" -i "$DCU_GRAPHICS_PATCH"
+cmake -S "$PV_SOURCE" -B "$PV_BUILD" -DASTR_VTK_DEVICE_RENDERING=ON \
+  -DASTR_VTK_DCU_GRAPHICS_LIBRARY="$DCU_GRAPHICS_LIBRARY" \
+  -DASTR_VTK_DCU_GRAPHICS_INCLUDE_DIR="$ASTR_ROOT/src_gpu"
+cmake --build "$PV_BUILD" --target RenderingOpenGL2
+```
+
+`DCU_GRAPHICS_LIBRARY` is the absolute path to the built provider. Use the
+same private Mesa and DTK libraries at runtime. VTK uploads existing device
+arrays through a device copy kernel; the generated mapper can write the same
+DRM-backed buffer directly through an HSA mapping. Neither entrance stages
+geometry in host memory. The provider requires the current EGL context to
+match the solver's PCI device. Without the DCU CMake option, VTK retains its
+existing NVIDIA path.
+
+With external CUDA-enabled Viskores and GPUFusion, also apply
+`paraview-6.1.1-dcu-conduit-cuda.patch` and
+`paraview-6.1.1-dcu-conduit-math.patch` in that order before configuring.
+The first assigns CUDA language to the Catalyst device-array utilities'
+actual `.cxx` files and imports the external CUDA target locally. The second
+restores the host standard classification functions in those CUDA units,
+using the existing VTK feature probes, without changing the shared math header.
+Neither changes the conversion algorithms or the NVIDIA configuration. Check
+that both `vtkConduitArrayUtilities*.cxx` files in `IOCatalystConduit` compile
+with GPUFusion, then build that module together with the Catalyst runtime.
+
 ## Device Display Buffer Capacity Reuse
 
 `paraview-6.1.1-device-buffer-capacity.patch` applies after the device-rendering

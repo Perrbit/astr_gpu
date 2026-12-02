@@ -38,6 +38,16 @@ extern "C" void astr_insitu_device_range_pop() { nvtxRangePop(); }
 #endif
 #ifdef ASTR_CUDA_RENDERER
 extern "C" int astr_insitu_map_current_cuda(int*,char*,int,char*,int);
+#endif
+#ifdef ASTR_DCU_RENDERER
+#include <cuda_runtime_api.h>
+#include "insitu_dcu_device_map.h"
+extern "C" int astr_insitu_product_device_health()
+{
+  return static_cast<int>(cudaDeviceSynchronize());
+}
+#endif
+#if defined(ASTR_CUDA_RENDERER) || defined(ASTR_DCU_RENDERER)
 extern "C" int astr_insitu_resource_check(const char*);
 #endif
 
@@ -75,7 +85,7 @@ conduit_int64 empty_cell = 0;
 int shape[3] = {0,0,0};
 int selected_profile = 0;
 bool native = false;
-std::string output_directory, expected_uuid;
+std::string output_directory, expected_device;
 std::vector<astr_insitu::StreamlineView> streamline_candidates;
 int allocation_failure(const char* stage, const char* detail, MPI_Comm comm)
 {
@@ -239,10 +249,19 @@ extern "C" int astr_insitu_mesh_configure(const char* output, int fcomm)
 try {
   MPI_Comm comm = MPI_Comm_f2c(fcomm);
   int bad = active || native || !output || !*output;
-  char uuid[37] = {}, message[256] = {};
+  char identity[37] = {}, message[256] = {};
   int index = -1;
-#ifdef ASTR_CUDA_RENDERER
-  bad |= astr_insitu_map_current_cuda(&index,uuid,sizeof(uuid),message,sizeof(message));
+#ifdef ASTR_DCU_RENDERER
+  try {
+    const auto selected=astr_insitu::map_dcu_egl_device();
+    index=selected.index;
+    std::snprintf(identity,sizeof(identity),"pci:%s",selected.pci.c_str());
+  } catch(const std::exception& error) {
+    bad=1;
+    std::snprintf(message,sizeof(message),"%s",error.what());
+  }
+#elif defined(ASTR_CUDA_RENDERER)
+  bad |= astr_insitu_map_current_cuda(&index,identity,sizeof(identity),message,sizeof(message));
 #else
   bad = 1;
   std::snprintf(message,sizeof(message),"Native EGL renderer requires a current CUDA context");
@@ -257,7 +276,7 @@ try {
   check_mpi(MPI_Allreduce(&bad,&any,1,MPI_INT,MPI_MAX,comm),"render environment consensus",comm);
   if (any) return 1;
   output_directory=output;
-  expected_uuid=uuid;
+  expected_device=identity;
   native=true;
   return 0;
 } catch (const std::exception& error) {
@@ -297,7 +316,7 @@ try {
   if (native) {
     auto args=conduit_node_fetch(init,"catalyst/scripts/probe/args");
     conduit_node_set_char8_str(conduit_node_append(args),output_directory.c_str());
-    conduit_node_set_char8_str(conduit_node_append(args),expected_uuid.c_str());
+    conduit_node_set_char8_str(conduit_node_append(args),expected_device.c_str());
     if (profile) {
       const char* products[]={"all","q_surface","streamlines","q_streamlines","velocity_slice","channel_walls","air5_walls"};
       conduit_node_set_char8_str(conduit_node_append(args),products[profile]);
@@ -305,7 +324,7 @@ try {
   }
   conduit_node_set_path_int64(init, "catalyst/mpi_comm", MPI_Comm_c2f(render_comm));
   check(catalyst_initialize(init));
-#ifdef ASTR_CUDA_RENDERER
+#if defined(ASTR_CUDA_RENDERER) || defined(ASTR_DCU_RENDERER)
   astr_insitu_resource_check("initialized");
 #endif
   conduit_node_destroy(init);
@@ -455,7 +474,7 @@ try {
     means.clear();
   }
   // Cells are disjoint; shared interface points are retained, not hidden as cells.
-#ifdef ASTR_CUDA_RENDERER
+#if defined(ASTR_CUDA_RENDERER) || defined(ASTR_DCU_RENDERER)
   astr_insitu_resource_check("frame_before");
 #endif
   const double execute_start = MPI_Wtime();
@@ -464,7 +483,7 @@ try {
   std::printf("ASTR_INSITU_BRIDGE_TIMING rank=%d step=%" PRId64 " copy=%.9g execute_inclusive=%.9g copy_bytes=%zu\n",
       rank,step,copy_seconds,execute_seconds,
       copied_values*sizeof(Real));
-#ifdef ASTR_CUDA_RENDERER
+#if defined(ASTR_CUDA_RENDERER) || defined(ASTR_DCU_RENDERER)
   astr_insitu_resource_check("frame_after");
 #endif
   return 0;
@@ -660,7 +679,7 @@ static int initialize_resident_renderer(const char* pipeline,const char* backend
     conduit_node_set_path_char8_str(init,"catalyst_load/search_paths/astr",backend);
     conduit_node_set_path_char8_str(init,"catalyst/scripts/probe/filename",script);
     auto args=conduit_node_fetch(init,"catalyst/scripts/probe/args");
-    for(const char* value:{output_directory.c_str(),expected_uuid.c_str(),profile,route.c_str()})
+    for(const char* value:{output_directory.c_str(),expected_device.c_str(),profile,route.c_str()})
       conduit_node_set_char8_str(conduit_node_append(args),value);
     if(!streamline_candidates.empty()) {
       Json::Value candidates(Json::arrayValue);
@@ -701,10 +720,17 @@ try {
       (active && (selected_profile!=8 || resident_pipeline!=route)))
     return allocation_failure("resident products","invalid renderer session",comm);
   if(int result=initialize_resident_renderer(pipeline,backend,script,fcomm,profile)) return result;
+#ifdef ASTR_DCU_RENDERER
+  const auto resource_tag=runtime?":"+runtime->id+":"+std::to_string(step):std::string();
+#endif
   if(!resident_frame_open) {
     resident_frame_open=true;resident_frame_step=step;resident_frame_time=time;
     resident_frame_groups=0;resident_execute_seconds=0.;
+#ifdef ASTR_DCU_RENDERER
+    astr_insitu_resource_check(("frame_before"+resource_tag).c_str());
+#else
     astr_insitu_resource_check("frame_before");
+#endif
   } else if(resident_frame_step!=step || resident_frame_time!=time) {
     return allocation_failure("resident products","unfinished product group from another frame",comm);
   }
@@ -786,7 +812,11 @@ try {
   if(complete) {
     std::printf("ASTR_INSITU_RESIDENT_BRIDGE rank=%d step=%" PRId64 " pipeline=%s geometry_host_bytes=0 execute_inclusive=%.9g\n",
       rank,step,route.c_str(),resident_execute_seconds);
+#ifdef ASTR_DCU_RENDERER
+    astr_insitu_resource_check(("frame_after"+resource_tag).c_str());
+#else
     astr_insitu_resource_check("frame_after");
+#endif
     resident_frame_open=false;
   }
   if(runtime) {
@@ -814,7 +844,7 @@ static void initialize_compact_renderer(const char* backend,const char* script,i
     conduit_node_set_path_char8_str(init,"catalyst_load/search_paths/astr",backend);
     conduit_node_set_path_char8_str(init,"catalyst/scripts/probe/filename",script);
     auto args=conduit_node_fetch(init,"catalyst/scripts/probe/args");
-    for(const char* value:{output_directory.c_str(),expected_uuid.c_str(),profile,runtime?"compatible":"device"})
+    for(const char* value:{output_directory.c_str(),expected_device.c_str(),profile,runtime?"compatible":"device"})
       conduit_node_set_char8_str(conduit_node_append(args),value);
     conduit_node_set_path_int64(init,"catalyst/mpi_comm",MPI_Comm_c2f(render_comm));
     check(catalyst_initialize(init));conduit_node_destroy(init);
@@ -822,7 +852,7 @@ static void initialize_compact_renderer(const char* backend,const char* script,i
 #ifdef ASTR_INSITU_DEVICE_RENDERING
     if(runtime) {resident_pipeline="compatible";detached_device_node=conduit_node_create();}
 #endif
-#ifdef ASTR_CUDA_RENDERER
+#if defined(ASTR_CUDA_RENDERER) || defined(ASTR_DCU_RENDERER)
     astr_insitu_resource_check("initialized");
 #endif
   }
@@ -978,7 +1008,7 @@ try {
     copy_bytes+=nodes*3*sizeof(Real)+
       (product.connectivity.size()+product.seed_ids.size()+product.directions.size())*sizeof(std::int64_t);
   }
-#ifdef ASTR_CUDA_RENDERER
+#if defined(ASTR_CUDA_RENDERER) || defined(ASTR_DCU_RENDERER)
   astr_insitu_resource_check("frame_before");
 #endif
   const double started=MPI_Wtime();
@@ -1000,7 +1030,7 @@ try {
   }
   std::printf("ASTR_INSITU_COMPACT_BRIDGE rank=%d step=%" PRId64 " final_geometry_bytes=%zu execute_inclusive=%.9g\n",
     rank,step,copy_bytes,MPI_Wtime()-started);
-#ifdef ASTR_CUDA_RENDERER
+#if defined(ASTR_CUDA_RENDERER) || defined(ASTR_DCU_RENDERER)
   astr_insitu_resource_check("frame_after");
 #endif
 #ifdef ASTR_INSITU_DEVICE_RENDERING
@@ -1022,12 +1052,12 @@ try {
 #ifdef ASTR_INSITU_DEVICE_RENDERING
   if(resident_frame_open) return allocation_failure("finalize","unfinished resident product frame",render_comm);
 #endif
-#ifdef ASTR_CUDA_RENDERER
+#if defined(ASTR_CUDA_RENDERER) || defined(ASTR_DCU_RENDERER)
   astr_insitu_resource_check("finalize_before");
 #endif
   auto end = conduit_node_create();
   check(catalyst_finalize(end));
-#ifdef ASTR_CUDA_RENDERER
+#if defined(ASTR_CUDA_RENDERER) || defined(ASTR_DCU_RENDERER)
   astr_insitu_resource_check("finalize_after");
 #endif
   conduit_node_destroy(end);

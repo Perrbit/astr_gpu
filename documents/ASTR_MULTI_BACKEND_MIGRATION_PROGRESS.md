@@ -15591,6 +15591,37 @@ FP64 GPUfusion `astr`，4 rank 的设备序号为 0、1、2、3。
 MB8 按已批准的代表性工程移植范围收口；不把未跑的组合写作通过，
 不扩大恢复合同或自动转入 CPP-P。未操作其他作业或写 Git。
 
+## 11. MB9-L 本地 C++ 原位可视化适配
+
+设备提取依赖由 `astr_insitu_device_analysis` 提供，供现有设备产品和
+无渲染探针共用。同一份 Q 等值面、物理切片、流线和壁面 worklet 可以在
+`ASTR_WITH_CATALYST=OFF`、`ASTR_BUILD_INSITU_DEVICE_PROBES=ON`、
+`BUILD_TESTING=ON` 下单独编译验证。给定现有 `Viskores_DIR` 后，构建
+`insitu_device_geometry_probe`、`insitu_device_structured_probe`、
+`insitu_device_streamlines_probe` 和 `insitu_wall_trace_worklet_probe`。
+VTK XML 往返只在启用 Catalyst 的旧测试构建中保留；生产渲染入口、默认
+产品和现有原生 CUDA 图形准入没有改动。不新增主机渲染回退。
+
+验证记录在 `results/mb9_l_20261130/`。关闭 Catalyst 的基线没有切片
+分析目标。拆分后，本地 FP64 CUDA 单/双卡 Q 与切片、跨 rank 流线和
+壁面 worklet 通过，其可执行文件链接清单不包含 Catalyst、VTK、
+EGL、OpenGL 或 NVML。Q 的独立参考最大误差为 `1.28e-15`，
+壁面轨迹最大误差为 `1.74e-13`。数值探针允许显式测试读回，
+不作为正式图片传输量证据。
+
+NVIDIA 主程序以动态产品清单运行：32³ 周期 TGV 的两条设备管线各覆盖
+单/双卡的切片、Q 等值面及瞬时流线；双卡槽道另验壁面曲线、CSV 和切片。
+按发布记录及实际 JPEG 核对，设备几何产品不回读字段或几何；壁面曲线
+按原有明确的主机折线绘图合同发送少量曲线值。产品启停前后的权威场
+逐位一致。静态预设旧夹具的失败日志独立保留：它未提交动态产品清单，
+没有触发渲染。新测试为 `test_cpp_mb9_visualization.py`。
+
+本地验收使用 Viskores CUDA 设备适配器，不表示该适配器已在 GPUFusion
+编译或运行。下一阶段先在平台验证同一设备分析探针、设备指针及通信，
+再验证两条管线的图形互操作、出图、像素回读及额外显存。不打开
+`gpufusion` 的原生 CUDA 渲染选项，不把 NVIDIA 出图列为 DCU 结果。
+本阶段仅用本地资源，没有平台或 Git 写操作。
+
 ## 12. MB6/MB7 常用联合配置与默认并行 I/O 复核
 
 冻结源码为 `934e8c81de82eebc2a623f958cc3ac9034c99e45`。对比缓存的
@@ -15619,3 +15650,2165 @@ MB8 按已批准的代表性工程移植范围收口；不把未跑的组合写�
 独立 `4` 与 `2+2`。默认写入的三维场、共享坐标和检查点共 25 个数据集
 逐位一致，12 个 rank 正常退出。实际文件大小、事件时间和缓冲峰值见
 [并行 I/O 计划 §7](ASTR_PRODUCTION_PARALLEL_IO_PLAN.md)。
+
+## 13. MB9 的 DCU 设备分析和图形预检
+
+起点是 `715ff6f` 加 §11 的已验收本地改动；相关源码及 Viskores 1.1.0
+已冻结在 `results/dcu_mb9_715ff6f/`。设备分析库使用独立 GPUFusion 构建，
+物理截面探针通过根 CMake 单独构建，不复用 NVIDIA 二进制，也不重链已验收的 DCU 求解器。
+
+在 `cancon` 和 `wuzh02` 的计算节点上，分配的 DCU 和可读写 DRM 渲染节点
+具有相同 PCI 地址，但 `cudaGLGetDevices` 返回 `801`。GPUFusion 库内该入口
+及 GL 缓冲注册、映射是直接返回 `801` 的实现，不是设备选错。两个节点的 EGL
+也未提供可用的设备枚举接口。见[cancon 探针](../results/dcu_mb9_715ff6f/cancon.graphics-c.log)
+和 [wuzh02 探针](../results/dcu_mb9_715ff6f/wuzh02.graphics-c.log)。
+
+独立 GBM 探针用分配的 PCI 地址匹配 DRM 渲染节点。`cancon` 的 `129638043`
+（`1002:66a1`）和 `wuzh02` 的 `50390774`（`1d94:51b7`）均报告
+`driver (null)` 并异常退出，没有产生硬件渲染证据。`wuzh02` 的 core 可见
+`kms_swrast_dri.so` 线程及退出清理时的异常，不能把它当作设备渲染成功。
+见[原始日志和回溯目录](../results/dcu_mb9_715ff6f/)。
+
+CUDA 的外部内存导入、映射和信号量导入确实转发到 HIP；仅有符号和转发
+尚不能证明 DCU 显存可被硬件 OpenGL 消费。先单列验证设备分析和显存句柄，
+再确认匹配的私有图形栈；不改公共系统，不纳入软件渲染或几何回读。
+
+### 13.1 物理截面组件已在 DCU 通过
+
+探针仅构建 `insitu_device_plane_probe`。采用 CMake 3.25、既有 HDF5 HL 封装器，
+并把同一 MPI 的头文件路径直接传给探针编译命令，解决 GPUFusion 编译时未识别
+响应文件中的 MPI 头文件路径的问题，不改生产构建。`cancon` 作业 `129640076`
+和 `129640180` 的 FP64 单卡、双卡均正常退出；各 rank 核对 168 个切割样本，
+各拓扑另核对 4 组笛卡尔/波纹、常规/共面切割。拓扑、绕序、零面积、共享边和
+源数据错误为 0；最大仿射场插值误差为 `8.882e-16`。见[组件原始日志](../results/dcu_mb9_715ff6f/dcu-plane/)。
+探针显式读回几何作数值对照，不作为原位产品接线或无回读证据。
+
+### 13.2 显存互操作的独立边界
+
+`wuzh02` 作业 `50391153` 的 `hipMemCreate` 在请求 4096 字节时返回
+`hipErrorOutOfMemory`。同节点同 PCI 的 `50391206` 显示约 15.7 GiB 空闲，
+1 MiB `hipMalloc` 成功，同样大小的可导出及不可导出 VMM 分配均失败。
+因此不是显存容量不足，也不是仅设置 POSIX FD 导出选项才失败。
+另一作业 `50391358` 匹配并打开了分配设备的 DRM 渲染节点，随后
+`amdgpu_device_initialize` 在 `ACCEL_WORKING` 查询返回 `-1` 时停止，
+没有到达显存分配、DMA-BUF 导出或 HIP 导入。见[探针证据](../results/dcu_mb9_715ff6f/hip-interop/)。
+这些结果限定于所测节点、设备和 DTK/DRM 组合，不能定位为权限问题，
+也不能据此断言其他图形栈已不可能工作。
+
+`cancon` 的 `129640494` 在 `b13r3n11` 取得进一步证据：匹配 DRM 节点的
+`amdgpu_device_initialize`、VRAM 分配、DMA-BUF 导出、HIP 导入和取映射指针
+均成功，DRM 接口为 3.40。随后 `hipMemset` 返回 `hipErrorInvalidValue`。
+同节点 `129641110` 的两个 GPUFusion 核已直接写入、读回 64 字节，DRM 侧
+CPU 可见映射也读到相同值；`hipFree` 释放该地址仍返回 `hipErrorInvalidValue`。
+`129641876` 使用 `hipDestroyExternalMemory` 并释放 DRM/FD，16 轮均读写正确
+且正常退出，但相邻轮的释放后空闲显存恰好下降 8 MiB，首末共下降 120 MiB。
+因此此路径虽支持设备访问，尚不满足生产释放合同。后续另测 DTK 暴露的
+HSA 成对映射与解除映射；探针的 64 字节读回不是正式几何回读。
+`129642894` 在同一节点按 PCI 地址匹配 HSA agent，使用
+`hsa_amd_interop_map_buffer` / `hsa_amd_interop_unmap_buffer` 重做 16 轮
+8 MiB DRM 缓冲的分配、设备读写与释放。每轮的 GPUFusion 核和 DRM 侧探针
+数据一致，调用方关闭 FD；16 次释放后报告的空闲显存均为 16881582080 字节，
+作业 `COMPLETED 0:0`。这是可复用的计算侧映射证据，不包括 OpenGL 导入或绘图。
+见 [HSA 映射日志](../results/dcu_mb9_715ff6f/hip-interop/cancon-hsa/hsa.log)。
+DTK 26.10《CUDA 程序适配使用手册》§5.1.2 仍将 CUDA–OpenGL 的注册、映射
+和设备匹配接口列为未支持，不能以升级版本代替这项对照。
+同节点的 `129641909` 明确返回 `llvmpipe` 和 Mesa 18.0.5，未验收硬件上下文。
+已在用户目录构建私有 `libdrm 2.4.120`，包括 RadeonSI 所需的 `libdrm_radeon`。
+Mesa 23.3.6 配置要求 LLVM 15 以上及标准 `AMDGPU` 目标。DTK 26.04 的
+LLVM 17 只暴露 `LingShu` 和 `X86`，配置在缺少 `amdgpu` 组件时停止。
+已从公共 DTK 24.04.3 确认 LLVM 15 提供 `AMDGPU` 目标及静态链接组件；
+仅用于用户目录里的 RadeonSI 构建，求解和设备分析仍采用原 DTK 26.04。
+Meson 已确认链接组件齐全；该 LLVM 禁用 RTTI，故私有 Mesa 同设 `cpp_rtti=false`。
+构建脚本复用私有 libdrm、Meson、Ninja 和公共 Python 3.8.10，不依赖登录机的
+`/usr/local/bin/python3.8`。见[私有构建及同节点硬件探针](../results/dcu_mb9_715ff6f/private-mesa/)。
+配置已通过并进入 RadeonSI 编译。独立三角形探针的 GPUFusion 核与主机对象均已编译，
+待私有 GL 库链接及实机验证：一帧由核直接写入共享缓冲，另一帧从普通设备数组
+向共享缓冲复制 24 字节顶点，分别对应两条正式管线的供给方式。GL 导入每帧的
+DMA-BUF，只取两枚像素判定前景与背景；探针代码没有顶点回读。
+这项验证不替代 VTK/Catalyst 产品或跨帧复用的验收。
+两进程构建曾在第 191 个目标收到 `cc1` 的 `SIGKILL`，当时没有编译错误诊断；
+同登录节点后查用户内存计数 `memory.failcnt=0`，原因未确认。
+使用 `build_mesa_llvm15.sh resume-serial` 在原目录单进程增量续编。
+续编已越过该文件，链接 `libgallium_dri.so` 时发现 Mesa 引用
+`RTDyldMemoryManager::getSymbolAddressInProcess(std::__cxx11::basic_string...)`，
+而 DTK 24.04.3 的 `libLLVMRuntimeDyld.a` 只导出旧 ABI 形式。
+私有 Mesa 仅对其 C++ 对象改用 `_GLIBCXX_USE_CXX11_ABI=0`，沿用 Ninja 目录；
+不改变 ASTR、Catalyst 或 Viskores 的 GCC 12 ABI。初次硬件试验控制器因编译失败
+退出，没有向 Slurm 申请卡。
+ABI 对齐后私有 Mesa 完成链接与安装。`129654482` 在 `b13r3n11` 匹配
+`0000:26:00.0` 与 `/dev/dri/renderD129`，取得 Vega20 RadeonSI OpenGL 4.6
+和 memory/semaphore FD 扩展，后因上下文探针退出阶段的 SIGSEGV 未进入绘制。
+`129654649` 的 GDB 栈将该探针故障定位到进程退出的 C++ 线程析构回调，
+尚未确认哪个库的析构函数失效。同作业独立运行的三角形探针成功把核直接写入的
+DRM DMA-BUF 作为硬件顶点缓冲绘出第一帧，两个像素均符合预期（8 字节像素回读，
+探针未回读几何）。它在第二帧结果前仍发生 SIGSEGV；不能据此前帧证明生命周期、
+标准设备数组的 D2D 供给、完整产品或正式管线通过。见[硬件原始日志](../results/dcu_mb9_715ff6f/private-mesa/)。
+`129654734` 单独复现双帧程序的故障：第二帧 `cudaMemcpyDeviceToDevice`
+经 DTK 的 `hipMemcpy` 进入主机 `__memcpy_sse2`，对 HSA 映射指针访问失败。
+改用 GPUFusion 复制核，把相同 24 字节直接写入映射地址；沿用原主机对象、
+同一硬件和像素对照。`129654880` 退出 0：直接写入帧的中心/右侧像素红通道
+为 `255/0`，复制核帧为 `0/255`，两帧总计 16 字节像素回读、0 顶点回读。
+该运行成功释放两帧缓冲和 EGL/GBM/HSA 上下文；不替代完整产品、跨帧持续复用
+或运行时追踪验收。修订仍限独立探针，尚未改 ASTR 或 VTK 的生产复制路径。
+没有修改系统库或以软件渲染代替验收。
+见[DRM 初探](../results/dcu_mb9_715ff6f/hip-interop/cancon-drm/fd.log)、
+[设备核读写](../results/dcu_mb9_715ff6f/hip-interop/cancon-kernel/kernel.log)
+和[释放及图形日志](../results/dcu_mb9_715ff6f/hip-interop/cancon-release/)。
+
+Viskores 1.1.0 的首次设备库编译触发 `IsFinite` 主机阶段误调用设备函数。
+私有依赖补丁按编译阶段调用等价分类函数，ASTR 源码和数值定义不变；
+补丁后的 `viskores_cont` 已在 `cancon` 链接成功，尚不等于运行和数据交换通过。
+双卡探针首次编译时，MPI/Viskores 的包含路径在 `--options-file` 内未被
+GPUFusion 转发。复验编译命令确认可用 `CMAKE_CUDA_USE_RESPONSE_FILE_FOR_INCLUDES=OFF`
+和 `NO_SYSTEM_FROM_IMPORTED=ON` 展开为显式 `-I`，随后探针对象编译成功。
+链接时发现初版设备库内的 C++ ABI 不一致：例如导出
+`GetHumanReadableSize[abi:cxx11]`，却同时存在对旧 ABI 同名函数的未解析引用。
+GPUFusion 默认选用平台 devtoolset-7 的头文件，单独定义 ABI 宏没有改变对象引用。
+独立编译探针证实 `--gcc-toolchain` 指向平台 GCC 12 后输出 `std::__cxx11` 符号；
+ASTR 壁面探针随后确认独立 Viskores 的默认 `FloatDefault` 为 FP32，不能连接当前
+FP64 分析。合并 `Viskores_USE_DOUBLE_PRECISION=ON` 与宿主工具链修订，在原目录
+重编受配置改变影响的对象。保留 ASTR 的类型静态断言，不以类型转换绕过。
+使用该 FP64 生成头及 GCC 12 编译选项，在原 ASTR 根构建中单独生成了壁面
+worklet 探针对象，退出 0；未链接初版设备库，也未运行壁面结果检查。
+流线及 Q 等值面的对象预编译也在同一根构建中进行，不链接初版设备库。
+流线预编译以 DCC 前端 `Killed` 退出，未到 Q 对象；尚未确认系统终止原因。
+双卡 MPI 探针对象已用修订后的配置编译；同一控制脚本只在新设备库通过
+`ldd -r` 并记录退出 0 后链接并提交本项短测。
+包含路径的设置只接入 ASTR 的 GPUFusion 原位分析构建；部署只替换经哈希核对的
+`src/CMakeLists.txt`，保留 §11 源码归档和原构建。探针强制设备适配器，核对
+分配设备及 MPI 指针和接收值，不以 CPU 适配器或主机中转作为通过。
+设备分析的[后续构建脚本](../results/dcu_mb9_715ff6f/dcu-plane/build_products.sh)
+沿用物理截面验证的根 CMake 构建目录，只在 Viskores 就绪后增加对应组件。
+
+### 13.3 Catalyst 依赖与完整步验收输入
+
+`cancon` 的公共 ParaView 为 5.8.0，不复用为本轮 6.1.1 的设备数组接口。
+沿用本地 Catalyst 2.1.0 源包，其 CMake 下限为 3.26；已部署并实测启动
+适配 glibc 2.17 的私有 CMake 3.31.6，使用现有 GCC 12.2 与相同 MPI
+构建 Catalyst。私有安装完成，`ldd -r` 无缺失符号，导出 `catalyst_execute`；
+目前仅有主机 API，尚未接 ParaView 渲染。ParaView 6.1.1 源包已完成平台端
+SHA-256 核对；在独立源码树依原平台顺序应用九份补丁，均使用 `--fuzz=0`，
+未改公共 ParaView 安装。
+[外部 Viskores 的 ParaView 配置预检](../results/dcu_mb9_715ff6f/private-paraview/configure_device.sh)
+已退出 0。Cache 确认 `VTK_MODULE_USE_EXTERNAL_VTK_vtkviskores=ON`，生成的
+`AcceleratorsVTKmCore` 规则引用本轮 FP64 Viskores 的源与生成头路径。
+当前只启动同一目录的 `cmake --build build --target CommonCore --parallel 1`，
+作为两条路径共用的主机基础库；不将 CMake 配置或主机编译作为渲染验收。
+初次生成的 `AcceleratorsVTKmCore` 链接规则仍通过外部 Viskores 的总目标
+引入整套滤镜。现有设备数组依赖补丁补齐外部库分支：仅在
+`ASTR_VTK_DEVICE_RENDERING=ON` 时，不给该数组模块引入 `viskores::filter`，
+提取仍由 ASTR 调度。新增补丁已对原始 6.1.1 源码通过 `--fuzz=0` 试应用。
+平台控制器等待 `CommonCore` 退出 0 后重新生成并检查实际链接规则，避免边编译边换配置。
+见[构建脚本和输入校验](../results/dcu_mb9_715ff6f/private-catalyst/)。
+
+已冻结 §11 的[两条管线输入](../results/dcu_mb9_715ff6f/mb9-l-render-inputs.tar.gz)：
+32³ 周期 TGV 的 NP=1、NP=2 各有产品开关对照，另有 NP=2 槽道壁面及其基线，
+共 12 个运行目录的网格、初场、控制文件及动态产品清单，不含计算输出。
+本地与 `cancon` 副本的 SHA-256 均为
+`e83aa2f728b92d8c05139af8434e71f0d30bee95fc02ecf9a73213827f5df4f2`。
+部署副本需改用平台的 Catalyst 实现目录和管线脚本位置，不改原夹具的计算或产品设置。
+
+### 13.4 设备回读取证工具校准
+
+`cancon` 作业 `129649880` 复用已核对 SHA-256 的 GPUFusion/HSA 探针，在
+`b13r3n11` 以 DTK 26.04 的 `hipprof --hip-trace --hsa-trace --trace-args`
+记录实际运行。作业退出 0，16 轮映射/释放完成。HIP JSON 捕获全部 16 次已知
+`cudaMemcpyDeviceToHost` 调用，对应 `hipMemcpy(sizeBytes=64, kind=2)`，合计
+1,024 字节。该探针只校准运行时复制追踪；正式产品的 GL 像素读回另由 VTK 像素
+审计记录，不在 HIP 复制账中重复计算。见[校准日志及轨迹](../results/dcu_mb9_715ff6f/trace-calibration/)。
+
+### 13.5 DCU 计算与图形显存的测量边界
+
+现有生产资源观察器依赖 NVML，不能直接用于 DCU。`cancon` 作业 `129654190`
+在 `b13r3n11` 以同一 PCI 设备的普通 HIP 分配和 DRM VRAM 缓冲作已知增量，
+退出 0。在 HIP 分配保持不变时新增 8 MiB DRM 缓冲，HIP `total-free` 和
+ROCm SMI 设备计数均增加 `8388608` 字节，释放该缓冲后二者均回到上一个样本。
+同一 PID 的 SMI 计数在这两步不变，当前节点 `/proc/self/fdinfo` 未提供 DRM 显存项。
+见[探针与原始读数](../results/dcu_mb9_715ff6f/vram-observer/)。
+
+使用专用设备参与验收：按与 MPI rank 匹配的 PCI 地址，用设备总量的基线差
+报告额外显存采样峰值，标注为整卡口径，不能把进程计数当作图形缓冲总量。
+保留设备空闲量和预算检查；HIP 释放后运行库保留的显存仍计入整卡占用。
+已在资源观察器实现显式 DCU 编译分支，由 `cudaMemGetInfo` 获取整卡量，
+以 `memory_scope=physical_device` 和对应 CSV 列名与 NVML 进程口径区分；
+先只接入无渲染的 `insitu_dcu_resource_probe`，未打开生产入口或修改默认预算。
+既有 NVIDIA 资源观察器对象复编通过。
+该独立探针的初次 CMake 配置误触发 DTK 不提供的 NVIDIA `nvptxcompiler_static`
+目标。改用当前 GPUFusion 编译器目录对应的 `cudart` 头与动态库后，沿用根构建复编成功。
+`cancon` 作业 `129656934` 在 `b13r1n01` 双 rank 退出 0，映射到不同 PCI
+设备 `26:00.0` 和 `43:00.0`。两卡均允许 8 MiB 测试分配，CSV 记录的设备
+采样增量均为 `8474624` 字节；两卡均拒绝超过 64 MiB 上限 1 字节的请求。
+日志有 PMIx `BAD-PARAM`，但两 rank 均报告通过。这是资源观察器组件验证，
+尚不是正式渲染产品的额外显存测量。
+
+### 13.6 VTK EGL 设备选择与两条管线的接线
+
+`129655107` 在同一节点验证 VTK 默认使用的 `EGL_PLATFORM_DEVICE_EXT`，
+双 rank 退出 0。rank 0 的 `0000:26:00.0` 对应 EGL 序号 2 和 `renderD129`；
+rank 1 的 `0000:43:00.0` 对应序号 1 和 `renderD130`。两者都是硬件 RadeonSI。
+设备序号不等于求解器 GPU 序号，必须按 render node 的 PCI 地址匹配。
+见[探针与原始日志](../results/dcu_mb9_715ff6f/egl-device/)。
+
+新增 DCU PCI 选择与当前 EGL 绑定校验；编译分支向 Catalyst 传递 `pci:` 身份，
+渲染脚本在当前上下文上集体检查。NVIDIA 保留 UUID 校验。本地 NVIDIA 会话对象
+复编通过，Python 通过语法检查；DCU 校验库已与私有 EGL 链接并导出校验符号，
+尚未打开 ASTR 生产构建开关。以上不是 Catalyst 出图证明。
+
+现有标准数组路径与直接 mapper 的普通顶点/颜色/连接上传共用 VTK `UploadDevice`；
+直接 mapper 的生成式绘图缓冲另有映射入口。两种入口已接到同一个 DRM/HSA
+缓冲实现的编译分支，下一步进行 VTK 模块链接及正式产品验证。不对 HSA 映射地址
+调用已实测失败的 `cudaMemcpyDeviceToDevice`。
+
+### 13.7 DCU 绘图缓冲的跨帧复用
+
+仓库新增 `DcuGraphicsBuffer`：同一 DRM BO 和 GL buffer 跨帧复用；计算映射前
+等待上一帧 GL 工作，计算完成后解除 HSA 映射才允许 GL 访问。直接生成写入映射指针，
+已有设备数组则由 GPUFusion 字节复制核供给。
+
+`129655697` 的 `4120` 字节逻辑容量在首帧失败，`129655784` 抓栈定位到
+RadeonSI 的 `glBufferStorageMemEXT` 导入存储阶段。仅把容量改为 8 MiB 的
+`129656032` 在同一 EGLDevice 入口正常完成八帧。现按 DRM 查询的 GART 页和 VA
+对齐量上调 backing allocation，保持 GL 逻辑容量不变。`129656185` 和
+`129656282` 的对齐版在两个不同 PCI 设备均通过八帧交替的直接写入/设备核上传，
+保持同一 GL 句柄，回读 64 字节像素、未回读几何，释放后句柄失效。
+在 `129656282` 的同一卡 A/B 中，对齐版退出 0，旧版仍在 `4120` 字节段错误。
+见[复现脚本及日志](../results/dcu_mb9_715ff6f/graphics-buffer/)。
+
+ASTR 根构建以 `ASTR_DCU_GRAPHICS_MESA_ROOT` 指向私有 Mesa，构建
+`astr_insitu_dcu_graphics` 供 VTK 使用。平台已生成
+`build/lib64/libastr_insitu_dcu_graphics.so`，相同运行时下 `ldd -r`
+未发现缺少的库或符号。新增
+`scripts/insitu/patches/paraview-6.1.1-dcu-graphics-buffer.patch`；
+以平台配置生成的编译参数，已在独立目录复编改后的
+`vtkOpenGLBufferObject.cxx`。补丁接入 `UploadDevice` 及直接生成映射；
+不改 NVIDIA 注册路径或普通主机上传。完整 `RenderingOpenGL2` 模块、
+Catalyst 实际出图及产品级数值与传输验收仍待完成。
+
+根构建已具备显式的 GPUFusion Catalyst 接线：保留原 CUDA 路径，
+GPUFusion 设备渲染使用私有绘图库和整卡显存观察器。相关构建选项默认仍关闭；
+本地 NVIDIA `astr_catalyst_adapter` 在原缓存中配置、链接成功，
+`insitu_session.F90` 按相同配置单独复编通过。
+平台的[适配库构建脚本](../results/dcu_mb9_715ff6f/private-paraview/build_astr_adapter.sh)
+只在私有 VTK 模块通过后更新三份接线文件，沿用原 ASTR 工具链与分析构建目录。
+此处未验证正式 DCU ASTR 可执行文件或 Catalyst 会话。
+
+### 13.8 正式算例及 Python 渲染环境预检
+
+平台 `CommonCore` 及外部 Viskores 重新配置已退出 0。实际
+`AcceleratorsVTKmCore` 链接规则只引用本轮 Viskores 的基础库，没有
+引入 Viskores 全部滤镜。私有 VTK 渲染模块及正式 ASTR 适配仍在构建。
+此前流线编译在进入 Q 对象前被 DCC 终止；Q 已在独立登录节点按同一生成规则
+单独编译成功，`time -v` 记录峰值 RSS 为 `277388 KiB`。
+未改数学模型或精度。本项只生成对象，壁面和 Q 的链接由各自探针继续验证。
+
+ParaView 所选 Python 3.9.6 原缺 Pillow、Matplotlib。将兼容平台的 wheel
+按 SHA-256 安装到私有目录（含 Python 3.9 条件依赖
+`importlib_resources` 和 `zipp`）；该解释器用 Matplotlib 3.8.4 作图，
+经 Pillow 11.3.0 写出并解码 200×100 JPEG。只验证 Python 依赖，不作
+GPU 渲染证据。见[安装与验证脚本](../results/dcu_mb9_715ff6f/private-paraview/).
+
+12 份冻结输入已在平台解包并仅替换 Catalyst 实现和管线脚本路径。
+新 DCU 产品的渲染记录使用 `egl_pci`，NVIDIA 保持 `egl_uuid`，
+二者都在比较当前 EGL 身份后写入。本地 NVIDIA 标准设备管线的 32³
+TGV 单卡对照重新通过，切片、Q、流线可解码，观察开关的终态逐值相同。
+平台脚本已分开设置非追踪计时和逐 rank HIP/HSA 传输追踪，尚未运行正式算例。
+
+### 13.9 FP64 Viskores 双卡设备指针验证
+
+FP64 `libviskores_cont` 已链接，通过 `ldd -r` 检查。该文件 SHA-256 为
+`5077935a55766c2d095b696706bfe1135deac2196bfdef0b791584e164358b18`。
+`cancon` 单节点双卡作业 `129659860` 在 `b13r1n09` 退出 0。
+强制选择 GPUFusion 提供的 CUDA 设备适配器，验证两个 rank 的 Viskores
+数组指针分别属于 0、1 号设备，再直接把发送／接收设备指针传给
+`MPI_Sendrecv`。每个 rank 接收的 64 个 FP64 值逐值正确。验证时每 rank
+显式回读 512 字节。日志有 PMIx `BAD-PARAM`，两 rank 均正常退出。
+该项确认设备指针可用，不断言 MPI 内部传输零拷贝，也不替代流线跨分区验证。
+见[原始运行记录及链接清单](../results/dcu_mb9_715ff6f/viskores-mpi/)。
+正在原构建目录逐个链接壁面、Q 探针；流线对象改在另一登录节点单进程
+重编，记录账户内存计数和编译峰值。此时三项均无平台数值验收结果。
+
+新增 [同相位产品离线检查](../tests/gpu_validation/check_cpp_mb9_catalog.py)，
+复用检查点逐值比较。四组既有 NVIDIA TGV 和两组槽道均通过；位于测试副本中的
+错误设备、非零几何／场回读记录及缺失 JPEG 均被拒绝。平台结果就绪后用它检查
+两条管线的设备身份、产品语义和终态，另核对解析轨迹与运行时传输。
+
+### 13.10 按产品核对运行时传输与显存
+
+GPUFusion 诊断计时新增 `ASTR_DCU_PRODUCT_WINDOW`，为每 rank、产品和
+完整步记录本地提取、MPI 一致判定及绘图提交的时间窗。耗时仍用
+`MPI_Wtime`；绝对时间戳仅用于对齐 HIP 跟踪。新增
+[HIP 跟踪分段器](../tests/gpu_validation/check_cpp_mb9_hip_trace.py)，
+保留分段内的复制、跨边界复制和可见的 HSA 复制调用。以 §13.4 的真实
+校准跟踪测试，识别 16 次各 64 字节的设备到主机活动，总计 1,024 字节；
+错误时间窗因没有匹配到设备核而拒绝。正式运行还需核对时间窗对齐，
+并结合原有采样／交换计数，不用此校准证明产品零回读。
+
+DCU 已有帧前、帧后显存样本增加产品 ID 和步号，不新增显存采样或
+同步。报告按设备基线列出这些采样值，不把帧边界读数当作瞬时峰值。
+NVIDIA 产品库已在原构建重编；两组离线结果复核通过。
+
+三份对应源文件已在平台核对 SHA-256。正式 ASTR 构建脚本在原构建缓存
+增量构建设备产品，并检查最终可执行文件的动态库及构建身份；
+此构建不申请 DCU，不替代两个 Catalyst 管线的产品测试。
+
+### 13.11 壁面共享驱动双卡通过
+
+根构建的壁面对象已可编译，原最终链接命令没有 GPUFusion 的 GCC 12
+选择参数，导致 `GLIBCXX` 符号无法解析。仅对原对象的链接补上
+`--gcc-toolchain` 即可通过；实际动态依赖为 GCC 12.2 的
+`libstdc++.so.6`。已将该参数接到 GPUFusion 原位目标的 CUDA 链接
+规则，不影响其他后端。根 CMake 配置及壁面重链通过，重链前后 CUDA
+对象 SHA-256 相同。Q 探针的新链接规则也已核对含相同工具链参数。
+
+`cancon` 作业 `129661351` 在 `b13r3n11` 使用双卡
+`2×1×1` 分区，18 个壁面共享驱动用例通过，出口状态 0，记录 4 次
+跨分区传递，最大误差 `1.2789769243681803e-13`。场源未镜像到主机；
+组件核对显式回读了诊断几何，不能作为正式出图零回读证据。
+见[壁面日志与链接记录](../results/dcu_mb9_715ff6f/dcu-plane/)。
+
+### 13.12 渲染库续编与同相位参考校验
+
+私有 ParaView 的 DCU 配置和生成均通过，实际 `RenderingOpenGL2` 链接
+规则包含 DCU 绘图提供库。原登录节点编译在 `CommonCore` 依赖阶段
+报 `gmake: fork: Cannot allocate memory`，尚未到渲染库链接。
+尝试用单节点 CPU 构建：4 核配 24 GiB 因内存与 CPU 比例被拒；按默认
+每核内存再申请又因 `QOSMinGRES` 被拒。两次均未分配节点或 DCU。
+
+在 `login04` 复用同一构建树单进程续编，不重新配置或打补丁。
+构建开始时账户内存限制为 4 GiB，约已用 195 MiB，`failcnt=0`；
+截至 16:08 已越过原失败对象，尚未完成整个渲染库。保留原失败日志；
+后续正式 ASTR 构建使用新续编收据，不复用旧失败收据。
+见[续编脚本和日志](../results/dcu_mb9_715ff6f/private-paraview/)。
+
+离线产品检查新增同拓扑冻结参考：按完整步与物理时刻比较 FP64 权威场、
+颜色量实测范围、物理包围盒和壁面曲线，缩放误差门槛为 `2e-10`；
+另核对产品点／单元计数和流线终止身份，不把这些汇总量当作完整网格
+拓扑或解析轨迹证据。用两次本地 NVIDIA TGV 结果验证，权威场和已发布
+汇总量的最大缩放差均为 0；复制品的 Q 图颜色量范围改动 `1e-6` 后被拒绝。
+此检查无需额外回读产品几何，尚待用于正式 DCU 双管线输出。
+
+### 13.13 冻结矩阵与零中转验收
+
+[冻结输入清单](../results/dcu_mb9_715ff6f/private-paraview/frozen-render-pairs.json)
+列出六组观察关／开配对：32³ TGV 的两条管线分别做 `1×1×1` 和
+`2×1×1`，16³ 槽道的两条管线均用 `2×1×1`。每对的 `datin/`
+文本逐字节相同；网格 HDF5 文件散列虽然不同，所有数据集及属性均相同，
+`x/y/z` 数组逐位一致。关组保留同一会话配置，但产品目录为空。
+
+平台脚本从冻结 `parallel.info` 显式选取拓扑，求解器仍采用
+`pinned` 和显式同步。只对运行副本把原位 `postprocess_transport`
+设为 `device-aware`，并记录副本散列。求解器传输不混入产品账本；
+原位场供给和流线供给的显式计数必须没有主机中转，再结合 HIP 跟踪
+核对。图像传输与代表壁面折线回读单列，不以报表计数替代跟踪。
+
+本地 NVIDIA 以该原位通信重做了两条管线的双卡 TGV 和双卡槽道对照。
+终态在观察前后逐位一致，与冻结参考的场和已发布分析量一致。每条
+TGV 管线的 12 个产品供给和 4 个流线供给、每条槽道管线的 4 个
+截面供给均为零主机中转。槽道两张壁面图和数值 CSV 共用一次折线
+采集：每 rank 每个输出步 432 字节，四次合计 1,728 字节，不按图片
+数量重复记账。分别注入 64 字节图像主机中转、超上限壁面回读的副本
+均被检查拒绝。这是本地通信与验收脚本验证，不是正式 DCU 出图结果。
+
+### 13.14 实际像素与 HIP 复制分账
+
+平台运行脚本保留 Slurm 每个 task 的 `rank%t.log` 和 `rank%t.err`，
+成功后合并 stdout 供原有算例检查；单 rank 的 HIP 账本用原始 stdout。
+这样不会因 `srun` 未设置 `OMPI_COMM_WORLD_RANK` 而把像素误记到 rank 0。
+执行端脚本 SHA-256 已核对。
+
+HIP 检查的 `--catalog` 模式核对每 rank、完整步和产品的窗口覆盖。
+渲染窗内或横跨其边界的 HIP 设备到主机复制会被拒绝；OpenGL 颜色、
+深度和截图载荷另列，不与 HIP 字节相加。HSA 复制调用及未归属的像素
+保留在记录中。墙面折线使用已有主机绘图，不能把它的少量现场回读计到
+三维图形渲染窗。正式 DCU 运行可用：
+
+```bash
+python3 tests/gpu_validation/check_cpp_mb9_hip_trace.py "$trace_json" "$case/rank0.log" \
+  --rank 0 --rank-local-log --rank-stderr "$case/rank0.err" --catalog "$case/input.products.jsonl"
+```
+
+本地双卡 TGV 实际记录 60 次 GL 读回；800×600 图像的每产品每步每 rank
+为 5 次、9,120,000 字节，共 109,440,000 字节像素载荷。
+用真实像素日志、已有平台 HIP 校准日志和独立故障注入检查了统计逻辑。
+保留的本地像素账本仅含实测 GL 事件，不记录合成的 HIP 零流量。
+这一量值不是 DCU 的估值或通过证据。
+
+### 13.15 分产品显存采样
+
+`cancon` 作业 `129664866` 在 `b13r3n11` 使用一张 DCU，
+核实了 PCI `0000:43:00.0` 的 `mem_info_vram_used`。五个阶段的
+sysfs 与 ROCm SMI 整卡用量一致。在 HIP 分配不变时，新增 8 MiB DRM
+缓冲使两者均增加 8,388,608 字节，释放后均回到前一读数；作业退出 0。
+见[校准日志](../results/dcu_mb9_715ff6f/vram-observer/vram-sysfs.log)。
+
+正式传输诊断由 [rank 采样器](../tests/gpu_validation/observe_cpp_mb9_vram.py)
+外部包装 HIP 跟踪，不改求解器或匹配计时。它从该 rank 的资源报告确定
+PCI，只读该设备的整卡用量，目标采样间隔约 5 ms。现有帧前／帧后采样
+仍保留。§13.14 命令加 `--vram "$case/trace.rank0/vram.jsonl"` 后，
+按产品实际时间窗统计采样峰值及相对首个窗前样本的增量，报告实际
+最大采样间隔；没有完整被测时间窗不算通过。采样可能漏掉更短的瞬时
+峰值，且不把整卡计数误报为进程独占分配。实机校准不替代正式产品的
+峰值测量；产品采样器已本地检查 PCI 解析、字节计算、时间窗覆盖及子进程状态。
+
+### 13.16 Q 提取的链接依赖复核
+
+原几何组件构建串行依赖整个 Viskores 向量滤镜库，其中包括 45 个梯度
+实例，并非 45 个 Q 计算阶段。对当前本地 Flying Edges 对象做符号检查，
+其向量滤镜引用只有 `SurfaceNormals` 的构造与虚表；平台已完成的
+`SurfaceNormals.cxx.o` 不引用其他向量滤镜或梯度算子。
+
+保留原 FP64 CUDA 几何探针及 Flying Edges 对象，按原生成链接命令只把
+向量滤镜库换成同版本现有 `SurfaceNormals.cxx.o`。动态依赖无向量滤镜
+整库，亦没有缺失符号。同一 32³ 单卡夹具的切片面积、Q 等值面面积、
+点数、单元数与冻结参考输出完全相同；最大独立插值误差
+`1.27675647831893e-15`，源数据错误为 0。见
+[本地最小链接证据](../results/dcu_mb9_715ff6f/dcu-plane/native-minimal-link/)。
+这是链接边界的证明，不是 GPUFusion 或正式 DCU 出图验收。
+
+[平台隔离构建与链接脚本](../results/dcu_mb9_715ff6f/dcu-plane/)
+只复用根 CMake 生成的 Flying Edges 编译参数，把对象和最终试验
+可执行文件写到隔离目录。已部署；入口落在已有构建的登录节点时未启动
+额外编译。原向量滤镜和渲染构建未中断，生产链接规则和数值算法未改。
+
+### 13.17 驱动回执与流线编译内存
+
+DCU 图像回执在已有 EGL/PCI 匹配后，记录当前窗口的 OpenGL vendor、
+renderer 和 version；软件光栅器或缺失上下文身份会被拒绝。已有 NVIDIA
+的 UUID 回执字段不变。参考实机 RadeonSI 名称验证了提取，缺失及
+`llvmpipe` 名称均被拒绝；本地 CUDA 单卡产品图像回归通过。新增字段
+只用于验收，不改变图像或流场定义。两份变更脚本已在平台按 SHA-256 核对。
+
+`login09` 已启动 §13.16 的 Q 隔离构建，原依赖构建保持运行。流线
+整单元复编在 `login03` 运行 43 分 53 秒后，DCC 前端被杀，
+峰值 RSS 为 4,191,864 KiB，接近账户 4 GiB 限额；期间
+`memory.failcnt` 从 5024 增至 5199。不再用原单元重试。
+探针拆分为主程序、笛卡尔 RK45 和曲网格 RK45 三个编译单元。
+复用原算子、参数和输入，未删减测试选项。拆分只影响探针，
+不代表正式 ASTR 渲染程序已经编译或流线已通过 DCU 验收。
+拆分后本地 CUDA 编译完成；四组显式 RK45 测试通过，覆盖单 rank、
+双 rank 和两种曲网格。另用双 rank 笛卡尔常速度场验证驻留及紧凑
+两种输出，各发生 16 次区间交接，最大误差 `1.7763568394002505e-15`。
+GPUFusion 源码增量包及逐单元峰值测量脚本已经上传，仍待实机编译验证。
+
+### 13.18 组件构建与首轮 DCU 解析检查接线
+
+复查此前 SSH 超时后没有拆分编译记录。已在 `login03` 启动
+`streamline-split-build`（控制器 PID 10821），校验增量包 SHA-256，
+增量生成原 CMake 构建配置，并进入主单元编译。后续两个 RK45 单元
+串行编译，逐个记录峰值内存；尚无最终编译状态或 DCU 流线结果。
+
+组件运行脚本新增显式候选名 `geometry-minimal` 和 `streamline-split`。
+它们各自检查对应构建收据，复用已验证的设备 MPI 环境并记录实际二进制
+SHA-256。不覆盖原几何探针及构建结果。已启动首个 Q 解析短测的等待控制器
+（`login01`，PID 32001）：仅在隔离对象编译、候选链接及 `ldd -r`
+检查成功后申请单节点、单卡，执行原 FP64 32³ Q／切片夹具。
+当前没有 Q 数值结果；NP=2 对照仍需在首个结果通过后执行。
+
+### 13.19 DCU Q／切片组件单卡和双卡通过
+
+`login09` 以生成的 GPUFusion 规则完成隔离 Flying Edges 对象，峰值
+RSS 为 1,243,156 KiB。原条件控制器因响应文件变量未展开，停在链接前
+检查，没有提交 Slurm 作业。修正替换命令后仅重链，复用相同 Flying Edges
+对象、现有 `SurfaceNormals.cxx.o` 和分析探针对象。候选
+`ldd -r` 无缺失符号或完整向量滤镜库依赖；保留失败命令证据。
+
+同一个 FP64 GPUFusion 二进制在 `b13r1n03` 通过 32³ 单卡
+（`129668331`）与 x 向双卡（`129668451`），均退出 0。两组的切片
+均为 1024 单元，Q 等值面均为 8944 三角形；各拓扑的点数与本地冻结参考
+完全相同。独立插值最大绝对差 `1.27675647831893e-15`，源数据错误
+为 0，面积相对冻结参考的最大缩放差 `5.157424719641556e-16`
+（分母为 `max(1, abs(reference))`）。完整的日志、依赖与
+[逐拓扑比较](../results/dcu_mb9_715ff6f/dcu-plane/q-dcu-minimal/report.json)
+已保存。组件以独立诊断方式访问输出，不能替代正式产品零几何回读证据。
+流线拆分编译、ParaView 依赖与两条 Catalyst 管线仍待结论。
+
+### 13.20 DCU 流线短测执行顺序
+
+在 `cancon` 的 `~/weiph/dcu_mb9_715ff6f/astr-analysis` 下启动等待控制器
+（`login04`，PID 44938，日志 `streamline-dcu-controller.log`）。它等
+`streamline-split-build.exit=0` 后依次调用
+`bash run_analysis_candidate.sh streamline-split 1` 和同一命令的双 rank
+版本 `streamline-split 2`。每项为单节点、每 rank 一卡两核、最长五分钟，
+使用 FP64 恒定物理速度场和驻留输出。单卡失败则不申请双卡；双卡还必须
+观察到非零的跨 rank 轨迹交接。结果分别写入 `streamline-split-np1.log`
+与 `streamline-split-np2.log`，同名 `.exit` 保存运行状态。
+编译等待在登录节点完成，不占用任务资源。正式产品的图像、设备传输量及
+显存峰值仍由两条 Catalyst 管线的生产接线短测验证。
+
+### 13.21 正式渲染构建的 GPUFusion 链接预检
+
+使用已生成的 ParaView 构建树包配置，在 `cancon` 独立目录重放正式 ASTR
+配置，不等 OpenGL 库链接。完整保留 `BUILD_TESTING=ON` 和现有设备探针。
+首次 [CMake 生成日志](../results/dcu_mb9_715ff6f/private-paraview/astr-render-config-preflight.log)
+显示 `insitu_shared_allocation_probe` 引用了只有原生 NVIDIA 配置才提供的
+`CUDA::cudart`，因此整个渲染构建会在生成阶段停止，即使不构建该探针。
+
+仅修订该目标：GPUFusion 设备渲染配置复用适配器已选定的 DTK 头和
+`libcudart.so`；NVIDIA 链接不变。不改变数据路径、数值或测试范围。
+[同缓存复核](../results/dcu_mb9_715ff6f/private-paraview/adapter-link-revision/config-recheck.log)
+退出 0；生成的探针链接命令引用 DTK 实际库而非 `CUDA::cudart`，适配器、
+设备产品和整卡资源观察编译定义保持启用。已将只含该修订的增量包交给原
+适配器等待进程，SHA-256 为
+`cdc1dc12dafa3c8bb2c6ae1eeb7200b4ac27bf6c105413bb75f4b38ff9a3de22`。
+旧包及构建对象保留，未重启构建或申请 GPU；本项只验证配置和目标生成。
+
+### 13.22 正式渲染源码对象预编译
+
+在 `cancon` 的原配置预检目录，以 CMake 已生成的对象规则运行
+[串行预编译脚本](../results/dcu_mb9_715ff6f/private-paraview/precompile_astr_render_objects.sh)
+（`login09`，PID 39972，`render-objects.log`）。不链接尚在构建的 ParaView，
+也不改动原 ASTR 或 Viskores 构建目录。四个 Catalyst 适配器主机对象
+`insitu_host_products`、`insitu_mesh_adapter`、`insitu_resource_observer`
+和 `catalyst_adapter` 均已编译成功，峰值 RSS 最高为 334,032 KiB。
+现进入 GPUFusion 版 `insitu_device_products.cu`，随后编译
+`insitu_plane_products.cu`。脚本逐对象记录编译状态、内存及 SHA-256；
+本项不替代正式可执行文件链接和 DCU 出图验收。
+
+旧 I/O 构建的 `astr_device_state` 有 53 个对象，但生成的 CUDA 规则未指定
+本轮 FP64 Viskores 所用的 GCC 12 宿主工具链；未把旧 CUDA 对象混入新库。
+原分析探针构建树也没有正式求解器设备对象。继续在本节已有适配器／产品对象的
+同一构建缓存中，单独启动 [求解器设备库目标](../results/dcu_mb9_715ff6f/private-paraview/prebuild_render_solver_core.sh)
+（`login01`，PID 16390，`render-solver-core.log`）。已观察到 Fortran 接口
+对象生成；设备库的 CUDA 对象和归档仍在构建。该目标不等 ParaView 链接，
+产物保留在原缓存中供最终求解器链接，不覆盖旧 I/O 二进制或分析探针。
+
+### 13.23 流线主单元通过与原位链接入口
+
+`login03` 拆分后的流线探针主单元以原 GPUFusion 规则编译完成，
+退出 0，耗时 34 分 35.03 秒，峰值 RSS 为 4,121,300 KiB。
+没有降低精度、优化级别或移除探针选项；现已进入笛卡尔积分单元，
+随后仍需曲网格积分单元、链接和 §13.20 的实机短测。
+
+求解器设备库已进入 CUDA 单元编译。在已有渲染对象的同一缓存部署了
+[正式链接入口](../results/dcu_mb9_715ff6f/private-paraview/link_render_solver_in_place.sh)，
+待设备产品、求解器设备库和 ParaView 全部构建成功后执行。入口沿用
+原已验证的图形互操作库，检查 `ldd -r`、实际库路径和可执行文件 SHA-256。
+尚未执行此链接，也未申请新 GPU 作业。
+
+正式渲染还用到 Viskores 的 Flying Edges、曲面裁剪和三角化。已在
+`login01` 启动同缓存的[预构建入口](../results/dcu_mb9_715ff6f/private-paraview/prebuild_render_surface_filters.sh)
+（PID 5468）。它仅在求解器设备库归档成功后串行执行现有两个静态库目标，
+不等待 ParaView，也不和该设备库编译争用内存。最终链接入口等待滤镜成功回执，
+避免同时构建同一目标。Q 组件的已通过结果与原对象不变；不将其隔离链接
+命令当成正式渲染链接规则。
+
+### 13.24 正式求解器设备库与构建接续
+
+渲染配置的 `astr_device_state` 已在同一缓存生成 53 个对象并归档，
+耗时 9 分 19.90 秒，峰值 RSS 138,864 KiB，退出 0。归档 SHA-256 为
+`25f2c4ce5af5053f8f3e06817ee3f9403402c7c718a318cba0bacb32e43d7710`。
+`login01` 的滤镜进程已接续进入 Flying Edges 编译。
+
+`login07` 已用 PID 40327 接替两个只在等待、尚未编译的旧渲染控制器。
+它等同节点的几何组件构建释放资源，再以原规则先生成 `astr` 的 130 个对象，
+无需等待 ParaView 链接；实际链接仍等产品、滤镜和 ParaView 成功。渲染短测脚本
+已指向此缓存的 `build/bin/astr`，要求其正式链接回执。未停止几何、流线或
+ParaView 构建，未提交 GPU 作业或改动冻结夹具。当前尚无正式 ASTR 渲染二进制。
+
+核对正式目标的 `src/CMakeFiles/astr.dir/linkLibs.rsp` 与 ParaView 构建的
+`CMakeFiles/Makefile2`：49 个直接引用的 ParaView／VTK 共享库，均由已启动的
+`RenderingOpenGL2`、`catalyst-paraview`、`pvpythonmodules-wrap` 和
+`vtkpythonmodules-wrap` 的依赖闭包产出。链接命令明确传递 GCC 12.2 的
+GPUFusion 宿主选项。无需追加 ParaView 模块；此检查不替代实际链接与 `ldd -r`。
+
+### 13.25 壁面共享提取与单图计时的区分
+
+壁面压力、摩擦图和 CSV 复用一次 GPU 壁面线供给。GPU 提取在
+`runtime_wall_capture`、`runtime_wall_select_reduce` 阶段，图像窗口开启时
+只剩已有线数据的主机整理和绘图。旧 HIP 归档检查要求所有产品矩阵出现
+设备核，因而会错误拒绝只含壁面图的批次。
+
+现在[离线检查](../tests/gpu_validation/check_cpp_mb9_hip_trace.py)在壁面批次
+按 rank 和时间步报告一份共享提取耗时及实际选线回读字节，不重复计入每张图。
+体积产品仍要求 HIP 核轨迹和 GL 像素证据。两个针对性测试覆盖了双图共享一次
+提取与体积产品缺少 GPU 核轨迹的拒绝；没有更改求解器、冻结输入或平台构建。
+真实 DCU 壁面图和追踪仍待短测。
+
+### 13.26 正式 Flying Edges 归档与首轮渲染接续
+
+正式渲染配置已构建 `libastr_insitu_flying_edges.a`，耗时 13 分 14.40 秒，
+峰值 RSS 为 1,242,040 KiB，退出 0；SHA-256 为
+`4fd16bfe87133b91c67efe2f9d6290d4937973d365be5560d855df9094fe49ba`。
+在同一缓存继续编译 `ClipWithField`，不重复已验收的 Q 组件运行。
+
+[首轮渲染入口](../results/dcu_mb9_715ff6f/private-paraview/run_first_render_pair.sh)
+已在 `cancon` 的 `render-cases` 启动登录节点等待进程（`login09`，PID 13993）。
+只在流线构建、单卡／双卡解析检查及正式求解器链接通过，并核实双卡有轨迹交接后，
+依次运行标准设备管线的 32³ TGV 单卡两步 `off` 和 `on`，分别写入
+`standard-np1-timing-off`、`standard-np1-timing-on`。每次一个节点一张 DCU、
+两核、最长十分钟。当前无运行目录或提交，等待不占卡；本批不替代双卡、
+设备几何直连、墙面及传输追踪验收。
+
+流线旧等待进程 `44938` 自带 90 分钟的登录节点超时，可能先于串行
+编译结束。在确认编译未返回、两组短测都尚未启动后，已于 `login04`
+替换为 [流线短测入口](../results/dcu_mb9_715ff6f/dcu-plane/run_streamline_split_pair.sh)
+（PID 9760，`streamline-dcu-controller-continuous.log`）。新进程只等真实
+构建状态，不重编、不重试；每项仍用 §13.20 的五分钟算例限制和同一
+FP64 数值检查，另将两项合并状态记入 `streamline-pair.exit`。
+
+正式曲面裁剪和三角化的归档 `libastr_insitu_surface_filters.a` 已通过
+GPUFusion 构建，耗时 5 分 58.69 秒，峰值 RSS 439,272 KiB。
+`render-surface-filters.exit=0`，归档 SHA-256
+`ee26958b41828f6c3711341104dd9e704df40d0239d5ef522c2397c0035f682b`。
+此产物留在正式链接目录；不以编译通过代替实际产品渲染验证。
+
+### 13.27 Catalyst 设备数组输入的编译语言
+
+从仍未进入主构建活动依赖链的对象中，在 `login01` 按正式 CMake 规则提前编译
+`vtkmDataArray.cxx` 和 `vtkConduitArrayUtilitiesDevice.cxx`。前者退出 0，耗时
+1 分 32.05 秒，峰值 RSS 733,424 KiB；后者被分配给普通 C++ 编译器，触发
+Viskores 的 CUDA 单元检查和 `DeviceAdapterAlgorithm` 不完整类型错误，退出 2。
+这不是登录节点内存不足。成功对象留在主 ParaView 缓存，未重新构建它。
+
+[DCU 专用补丁](../scripts/insitu/patches/paraview-6.1.1-dcu-conduit-cuda.patch)
+使上游 `classes_cuda` 列表引用实际 `.cxx` 文件，并在 Catalyst 输入模块内
+导入外部 Viskores CUDA 目标和展开 CUDA 包含路径。它只作用于私有 DCU 配置，
+不改转换公式或 NVIDIA 路径。补丁已在平台私有源上以 `--fuzz=0` 通过并应用。
+`login01` 的 PID 26118 正在用 `conduit-cuda-config/` 验证 CMake 规则，
+未重生或中断 `build/` 的 OpenGL 构建。待核对实际语言、GPUFusion flags、
+受影响对象复编和正式链接，不能据补丁应用即判通过。
+
+独立配置首轮退出 1。其 `CMakeConfigureLog.yaml` 表明 expat 的
+`HAVE_SYS_STAT_H` 和 `STDC_HEADERS` 试编分别在创建子进程时报告
+`fork: Cannot allocate memory` 和 `not enough memory`；正式构建缓存中两项
+均为 1。未把这些结果归因于 Conduit 补丁。保留首轮日志，只在独立构建树
+以 `cmake -S ParaView-v6.1.1 -B conduit-cuda-config -U HAVE_SYS_STAT_H -U STDC_HEADERS`
+续跑（`login01`，PID 61110，日志 `conduit-cuda-config-resume.log`）。成功
+生成且核对 CUDA 规则后，同一进程只编译先前失败的设备数组对象。主构建未重启。
+
+两项头文件复测都通过。独立配置用时 195.0 秒，生成用时 157.4 秒。
+两个输入单元均生成 GPUFusion CUDA 规则，CUDA 编译及设备链接包括 `gfx906`
+和 GCC 12.2 宿主工具链，模块链接包含外部 Viskores。单文件复编进入 DTK
+前端后退出 2：`vtkMathConfigure.h` 见到 `__CUDACC__` 和 `__NVCC__`，按原生
+NVCC 逻辑禁用 `std::isfinite`；随后主机内联函数的裸 `isfinite(double)`
+被解析为 GPUFusion 的设备重载。这次不是内存失败。
+
+随后应用[局部数学函数补丁](../scripts/insitu/patches/paraview-6.1.1-dcu-conduit-math.patch)，
+仅在两个 Catalyst CUDA 单元里按原 VTK 特性结果恢复标准 `isfinite`、
+`isinf`、`isnan`。未改变 `vtkMathConfigure.h` 或公共 Core 对象，也未改变
+设备数组的转换定义。两补丁按顺序通过无偏移试应用。`login09` 已按同一独立缓存
+开始验证（PID 58531，`conduit-math-rebuild.log`）；实际编译与链接仍待通过。
+
+新私有头恢复了三项标准函数定义，公共 `vtkMathConfigure.h` 与主构建逐字节
+一致。但首轮使用目标级按语言定义，导致 VTK 为 C++／CUDA 封装器生成同名
+参数文件时内容不同；配置通过、生成失败。已把宏移到这两个 CUDA 源文件的
+`COMPILE_DEFINITIONS` 属性，并验证增量补丁可无偏移应用。`login09` PID 9151
+会先等旧生成退出，再在同一独立缓存生成并检查三份封装参数及两个 CUDA
+编译命令，最后复编受影响对象。主构建不受这一独立验证干扰。
+旧生成退出 1 后，增量修订已应用。平台的模块 CMake 文件、私有头模板及两个
+输入单元的 SHA-256，与干净副本顺序应用两份仓库补丁后完全一致；本项只验证
+源码可复现性，不判封装生成或编译通过。
+
+源文件级宏修订在 `login09` 完成配置（124.7 秒）和生成（248.3 秒）。
+三份封装参数均可生成且不带私有宏，两个 CUDA 编译命令才带该宏。
+GPUFusion 已开始复编设备输入对象，尚未返回。模块链接规则中的
+`-lcudadevrt -lcudart` 用同一栈的 GCC 12.2 进行了最小共享库链接探测，
+无需额外搜索路径即退出 0；DTK 的 `libcudadevrt.so` 指向 `libcudart.so`。
+该探测只确认库搜索，不能代替完整模块设备链接。先前四份独立配置与失败日志已
+复制到本地 `results/dcu_mb9_715ff6f/private-paraview/`。
+
+### 13.28 登录节点中断与对象产物门槛
+
+18:35:29，`login09` 的 Catalyst 设备输入复编与 ASTR `insitu_device_products.cu`
+编译同时报 `make ... Terminated`，相关进程随后不在。节点未重启，发出终止的
+原因未知，不能写成 OOM。这两条脚本均留下退出 0，但现场没有四个应生成的对象，
+日志也未留下对象哈希。已把错误成功回执分别保存为 `terminated.exit` 和
+`render-objects.terminated.exit`，保持原日志和已通过的适配器对象。
+
+Catalyst 维持已验证的封装规则，仅在 `login01` 续编缺失的两个对象
+（PID 59339，`conduit-math-objects-resume.log`）；两个对象均生成并写出 SHA-256
+后才创建成功回执。ASTR 对象脚本同样改为实际产物齐备后才写成功状态。
+耗时超过一小时的 ASTR 主单元不原样盲目重跑，先核对可独立编译的现有产品入口，
+不改数学或两条渲染管线。没有新 Slurm 作业或实机验证结论。
+
+### 13.29 ASTR 产品编译拆分与后续构建
+
+目录流线与壁面流线分别移入 `insitu_device_line_products.cu` 和
+`insitu_device_wall_trace_products.cu`。它们仍共享原初始化状态与逐阶段
+MPI 错误协定；逐行比较确认移出的函数体仅替换初始化变量名称。已有平面
+单元和其他产品入口保留。以原本地 CUDA CMake 缓存构建产品静态库成功，
+`ar t` 确认四个对象，`nm` 确认拆分前后 19 个 `astr_insitu_*` 对外 C
+入口完全一致。源包、单段 CMake 修订和四对象构建脚本已上传暂存，
+尚未应用于正在用的 DCU ASTR 构建树。
+
+`login01` 的两个 Catalyst 输入对象确实生成，均退出 0 并记录哈希，
+峰值 RSS 分别为 446,088 和 193,744 KiB；仍需正式模块链接。另一路流线探针
+的 `login03` 笛卡尔单元被杀，耗时 1:20:59、峰值 4,193,016 KiB、退出 2。
+已部署[只续编缺失流线对象的入口](../results/dcu_mb9_715ff6f/dcu-plane/resume_streamline_split.sh)，
+保留已生成的主对象。此次登录入口未路由到计划使用的 `login09`，续编尚未开始。
+没有新 GPU 作业，不能把本地归档或独立对象验证算作平台渲染验收。
+
+### 13.30 流线续编与正式构建接续
+
+几何组件已构建并生成二进制，原接续进程开始编译正式 `astr` 的 Fortran
+对象。`login07` PID 3744 运行 [拆分配置入口](../results/dcu_mb9_715ff6f/private-paraview/configure_render_product_split.sh)，
+等 `MB9_SOLVER_OBJECTS_READY` 后才应用四个源码文件和单段 CMake 修订，
+保留现有构建对象与缓存。配置成功并核对四条 CUDA 规则后才写回执。
+
+流线旧失败回执和短测等待回执均已原样保存。`login09` PID 33252 已启动
+缺失单元的续编，同节点 PID 33253 等其真实二进制和链接回执，再执行原
+单／双卡短测。尚无短测提交。另核实首轮渲染旧等待进程也在 18:35:29
+被终止，未创建任何算例目录；误报回执另存为 `first-render-pair.terminated.exit`。
+新入口只有在两项算例实际完成并找到各自终态 HDF5 后才写成功回执，尚未再次启动。
+
+### 13.31 Fortran 模块依赖修订与本地运行验证
+
+DCU 正式对象编译停于 `insitu_session.F90` 缺少 `insitu_m12_cpp.mod`。
+提供模块的 `insitu_m12_runtime.F90` 已注册；生成依赖遗漏了 `#elif` 中的
+`USE`。对会话、M12 目录及壁面目录三处 CUDA Fortran／GPU C++ 互斥导入，
+改用两个独立 `#ifdef`。CPU、CUDA Fortran、GPU C++ 三套预处理语句与修订前
+完全一致，重新扫描后生成 `insitu_m12_cpp`、`insitu_wall_runtime_cpp` 及
+`index_slice_cpp` 的实际模块依赖。增量补丁和只对真实链接产物写成功回执的
+构建入口已暂存；本轮未回到原 `login07` 来核对旧进程并续编，平台源码不变。
+
+本地拆分后的完整 CUDA 求解器已链接。原 32³ TGV 单卡、两步的
+`standard-device` 和 `direct-device` 开关对照均通过（2 项，10.84 秒）。
+检查了切片、Q、瞬时流线 JPEG，设备产品发布与零几何／字段回读计数，及
+终态逐值一致。结果在 `results/dcu_mb9_715ff6f/native-render-product-split/`；
+这不是 DCU 验收。没有新平台 GPU 作业。
+
+随后在 `login07` 核实旧等待／编译进程已经退出，原失败日志和回执另存。
+三处 Fortran 源码增量补丁无偏移应用，`link_render_solver_in_place.sh`
+从原缓存续编（PID 63442），拆分配置入口 PID 63451 等对象完成。平台实际
+`depend.make` 已含修订的 `.mod.stamp` 依赖，日志显示先编译
+`insitu_m12_runtime.F90.o`，再通过此前失败的 `insitu_session.F90.o`，
+随后进入 M12 和壁面目录对象。未清理缓存，未开始正式链接或提交新 GPU 作业。
+
+### 13.32 正式对象齐备与产品 GPUFusion 编译
+
+Fortran 对象续编退出 0，已记录 `MB9_SOLVER_OBJECTS_READY`。拆分配置入口
+在同一预检／正式链接缓存应用四源码及 CMake 单段补丁，配置 24.0 秒、
+生成 26.4 秒，核对四条 CUDA 编译规则及源码 SHA-256 后写
+`render-split-config.exit=0`。未清理已有求解器、设备库或适配器对象。
+
+`login01` 本时段所用登录会话未见此前 4 GiB cgroup 上限。已在该节点启动
+原位产品编译（PID 39515，`render-split-objects.log`），先编译目录流线对象，
+随后串行构建壁面流线、平面和原入口的剩余对象。独立流线探针在 `login09`
+继续，不与此编译同节点。当前产品归档、完整求解器链接及 DCU 实机矩阵仍未完成，
+没有新 Slurm 作业。
+
+2026-12-01 19:17，核对[首轮接续脚本](../results/dcu_mb9_715ff6f/private-paraview/run_first_render_pair.sh)
+及单算例脚本的 SHA-256 后，在 `login09` 恢复首轮单卡标准设备管线接续
+（PID 3968，`render-cases/first-render-pair.resume.log`）。仅在独立流线探针
+单／双卡通过、双卡实际跨分区传递且正式 `astr` 链接成功后，才申请 DCU
+执行开关对照。保留旧失败记录；接续启动时尚未申请算力。
+
+### 13.33 私有 OpenGL 渲染库链接
+
+`login04` 于 20:33 链接 `libvtkRenderingOpenGL2-pv6.1.so`，
+`rendering-opengl-login.exit=0`。产物 SHA-256 为
+`d71cdc19ee712ea0647fdbe5ac70bd0b419cbc14142802d966793f856d9d7d8e`。
+按[同一运行栈](../results/dcu_mb9_715ff6f/private-paraview/build_render_deps_cpu.sh)
+执行 `ldd -r`，没有缺失依赖或未定义符号，解析到工作目录内的
+`libastr_insitu_dcu_graphics.so`、EGL、DRM 和 GBM。`readelf -d` 也确认
+该渲染库直接依赖 ASTR 的 DCU 图形提供库。
+
+原构建在同一缓存继续执行 `catalyst-paraview`、`pvpythonmodules-wrap`
+和 `vtkpythonmodules-wrap`，20:39 已完成该轮 CMake 配置。尚未生成
+Catalyst 插件和正式 `astr`；没有启动渲染算例。
+
+### 13.34 接续等待不再限制编译时长
+
+2026-12-02 01:02，正式链接入口等待产品对象满 6 小时后退出 124；
+编译并未被中止，`astr` 尚未进入链接。旧回执保留为
+`render-solver.wait-timeout.exit`。首轮出图的旧等待进程也已退出，
+没有创建算例目录。
+
+[链接入口](../results/dcu_mb9_715ff6f/private-paraview/link_render_solver_in_place.sh)
+及[出图入口](../results/dcu_mb9_715ff6f/private-paraview/run_first_render_pair.sh)
+取消等待前置回执的 6 小时上限；仍要求回执成功，DCU 算例运行时限不变。
+两份脚本经 `bash -n` 和平台 SHA-256 核对，分别在原工作目录以
+`link_render_solver_after_receipts.sh`、`run_first_render_after_receipts.sh`
+接续。登录节点 `login07` 的链接入口 PID 9534 核对原 Fortran 对象耗时
+0.26 秒，日志无编译动作；仍等待产品对象及 ParaView。登录节点
+`login09` 的出图入口 PID 37541 等待原流线探针与正式求解器通过。
+未重启 GPUFusion 编译、未清理构建缓存、未提交新作业。
+
+独立流线探针在 01:37 生成 `insitu_streamlines_probe_cartesian.cu.o`
+（29,011,368 B，编译退出 0，峰值 RSS 17,599,876 KiB），随后进入
+`insitu_streamlines_probe_physical.cu.o`。这只完成了探针的一个编译单元，
+尚无完整探针链接或单／双卡轨迹试验结果。
+
+### 13.35 流线探针单卡数值失败
+
+12 月 2 日 02:02，物理坐标对象和完整探针链接通过，原可执行文件
+SHA-256 为 `b590455b1141cecede6ec03cff38cec98fbb7a4aa4d3d5ab9b478c87140674ec`。
+DCU 作业 `129743985`（`b15r1n00`、NP=1）完成启动，在恒速粒子的
+目标弧长终止检查报 `constant forward trace unfinished`，进程退出 3。
+因此未启动 NP=2 或首轮出图。该项尚不能归因于跨 rank 分区。
+见[原始日志](../results/dcu_mb9_715ff6f/streamline-split-np1.log)。
+
+只在探针该失败分支补记终止码、实际位置、弧长、步长、误差及步长下限分类；
+不改变积分算法或验收。已在 `login09`（PID 1798）启动
+[诊断增量构建](../results/dcu_mb9_715ff6f/build_streamline_status_probe.sh)：
+保留原可执行文件，仅重编探针主文件，核对笛卡尔及物理坐标对象的散列未变。
+尚未进行诊断复跑。
+
+诊断版链接通过，两个复用设备对象 SHA-256 未变。先由调度器分配到
+`b13r1n18`（作业 `129750011`），在输出状态前报 `VMFault` 与 SIGABRT
+（退出 134）；设备运行时定位到 `RK45TraceWorklet`，实际启动
+2048 块 × 128 线程，线程私有段 5536 B。这是观测到的启动配置，
+尚不能据此确定 VMFault 根因。见[新节点日志](../results/dcu_mb9_715ff6f/streamline-status-np1.log)。
+
+同一个二进制指定原节点 `b15r1n00` 后（作业 `129750309`），复现原检查失败：
+粒子 0 从 `(π/2, π/8, π/4)` 出发，`status=1`（Outside），
+`steps=0`、弧长 0，建议步长 `0.098174770424681035`，
+嵌入误差 `1.3624486320346218e-19`，`subminimum=0`。初始点和
+理论第一步均在域内，排除目标弧长末步及跨分区切换。
+见[原节点诊断](../results/dcu_mb9_715ff6f/streamline-status-b15r1n00.log)。
+先区分首次步长增长后的 Cash–Karp 子步与终值插值，不改变积分容差；
+NP=2 及 Catalyst 出图仍未放行。
+
+### 13.36 排除空线程块数量作为必要条件
+
+Viskores 1D 默认调度忽略任务数。对 32 个粒子，用[独立诊断库](../results/dcu_mb9_715ff6f/probe_viskores_1d_launch.c)
+仅在这两次探针进程把一维块数从 2048 改为 1，仍为 128 线程／块。
+未重链接探针，也未修改 Viskores、边界或积分器。
+作业 `129750683`（`b15r1n00`）的首个粒子状态与原复现一致；
+`129750754`（`b13r1n18`）仍报 `RK45TraceWorklet` VMFault，
+运行时包记录实际网格已缩至 128 线程。因此多余空块非任一故障的必要条件，
+本次诊断配置不进入正式路径。原始日志：
+[Outside](../results/dcu_mb9_715ff6f/streamline-launch-control-b15r1n00.log)、
+[VMFault](../results/dcu_mb9_715ff6f/streamline-launch-control-b13r1n18.log)。
+
+[首步细查探针](../results/dcu_mb9_715ff6f/probe_streamline_first_step.cu)
+保留原 32³ 夹具的 39³ 含 halo 恒速分量数组、粒子 0 的种子及 RK45 参数。
+单独计算首步，记录每次采样的位置、时间参数、插值状态和切向量，并
+单列端点插值结果。只回读这份小型诊断记录。该探针不调用 MPI 驱动
+或完整流线 worklet，结果用于定位，不能替代原失效测试。
+[构建入口](../results/dcu_mb9_715ff6f/build_streamline_first_step.sh)
+复用根 CMake 生成的流线探针编译和链接参数，另建对象和可执行文件。
+`login09` PID 53011 已进入设备编译；尚无运行结果。
+
+### 13.37 外部 Viskores 标量表编译修订
+
+私有 Catalyst 依赖构建在 53% 停止（退出 2）。VTK 数组转换单元
+`DataArrayConverters.cxx:222` 引用了外部 Viskores 构建未定义的
+`toviskores::VTKScalarTypes`。按 VTK 内置 Viskores 的
+[DefaultTypesVTK.h.in](https://raw.githubusercontent.com/Kitware/VTK/v9.5.2/ThirdParty/viskores/vtkviskores/viskores/viskores/cont/internal/DefaultTypesVTK.h.in)
+同样的 13 项类型及顺序，在该单元内部定义类型表，保留转换代码及类型覆盖。
+[补丁](../results/dcu_mb9_715ff6f/private-paraview/external-viskores-scalar-types.patch)
+在本地原始源码和平台私有源码均无偏移、无模糊应用。
+
+平台保留 `render-deps-login.scalar-types-failed.{exit,log}`，在同一缓存
+增量续编（`login04` PID 6371），未改公共组件或启动 GPU 作业。
+尚未生成插件或验证 Python 导入。
+
+标量表修订后 `AcceleratorsVTKmCore` 已通过。随后在
+`AcceleratorsVTKmDataModel/vtkmDataSet.cxx` 发现两个新编译错误：
+内置 VTK 的 cell-set 别名未进入外部 Viskores 构建；模块未取得
+`viskores::cuda` 目标，故调用设备算法的源码走了普通 C++ 规则。
+按原 VTK 配置生成此模块所需的类型头，并在模块内显式载入外部
+Viskores 的 CUDA 目标，复用原有 CUDA 分支。
+[DataModel 补丁](../results/dcu_mb9_715ff6f/private-paraview/external-viskores-datamodel.patch)
+无偏移、无模糊应用。旧回执和日志保留为
+`render-deps-login.datamodel-failed.{exit,log}`；原缓存续编入口为
+`login09` PID 47630。尚未验证该模块编译、插件链接或出图。
+
+首次重配发现该模块的 `VTK_SOURCE_DIR` 为空，不能定位类型模板。
+[路径修订](../results/dcu_mb9_715ff6f/private-paraview/external-viskores-datamodel-path.patch)
+以当前模块目录定位私有源码中的同一模板；原重配失败保存在
+`render-deps-login.datamodel-path-failed.{exit,log}`。接续进程
+`login04` PID 64616 完成配置（168.3 s）和规则生成（402.2 s），
+类型头已生成。实际 `vtkmDataSet.cxx` 规则改为 GPUFusion CUDA，
+OpenGL 库 SHA-256 仍与 §13.33 相同。插件和独立首步探针尚未完成。
+
+新 CUDA 规则在 `ArrayConvertersReal.cxx` 遇到 DTK 的 VTK 主机
+`isfinite` 重载问题。沿用已用于 CatalystConduit 的数学预包含头，
+仅加到 DataModel 的 CUDA 编译规则。
+[补丁](../results/dcu_mb9_715ff6f/private-paraview/external-viskores-datamodel-math.patch)
+已应用，旧失败保留为 `render-deps-login.datamodel-math-failed.{exit,log}`，
+在 `login04` PID 64394 接续；尚未重新通过该对象。
+
+随后配置、规则生成通过，`ArrayConvertersReal.cxx.o` 已生成，
+`vtkmDataSet.cxx` 及整个 `AcceleratorsVTKmDataModel` 目标已通过。
+截至 05:56，Catalyst 构建进入 RenderingSceneGraph 客户端／服务端包装；
+最终插件和 Python 导入未验收。
+
+### 13.38 正式目录流线实例分开编译
+
+旧 `insitu_device_line_products.cu.o` 在 GPUFusion 的 `amdgcn-link`
+阶段退出 2，未生成对象。日志显示 `lld` 使用 32 个 LTO 分区，抛出
+`std::system_error: Resource temporarily unavailable`，随后
+`posix_spawn` 报 `Cannot allocate memory`。峰值 RSS 为 19,448,128 KiB，
+总墙钟 9:24:33；未留下可重链的中间设备对象。该构建失败与首步
+流线数值失败分别跟踪。
+
+应用目录流线把笛卡尔和物理坐标两个设备实例移到各自编译单元，
+供给、积分参数、MPI 阶段及接口不变。原 NVIDIA 缓存重建 `astr` 成功；
+32³、NP=1/2、两管线的 Q／截面／流线 JPEG 与观察隔离四组测试通过
+（25.22 s），见 `results/dcu_mb9_715ff6f/native-render-line-instantiations/`。
+这不是 DCU 结果。
+
+[平台续编入口](../results/dcu_mb9_715ff6f/private-paraview/build_render_line_instantiations.sh)
+将修订接入原缓存，保留旧失败日志。平台 `login01` PID 1537
+已启动；未重编已冻结的求解器对象，尚无平台设备链接或渲染结果。
+
+`login01` 的接续在 CMake 的 MPI C 试编中止：试编日志显示
+`gmake` 启动前报 `not enough memory`，并非 MPI 链接符号或接口不匹配。
+源码包已应用，不重复打补丁。[续编入口](../results/dcu_mb9_715ff6f/private-paraview/resume_render_line_instantiations.sh)
+核对此处四份源码的原散列，只清除失败的 MPI C 试编缓存项。
+`login09` PID 61578 用原 MPI 库通过（MPI 3.1），原目录配置 36.1 s、
+规则生成 46.5 s，随后进入新目录流线对象的 GPUFusion 编译。
+原失败回执保留为 `render-{objects,solver}.mpi-memory.exit`。
+`login07` PID 18246 接续最终链接入口，仍须等待所有产品对象和
+Catalyst 依赖，不放行首轮出图。
+
+截至 05:56，拆分后 `insitu_device_line_products.cu.o` 和
+`insitu_device_line_physical.cu.o` 均退出 0 并生成对象，墙钟分别为
+2:18.74 和 25:54.26，峰值 RSS 分别为 326,368 和 4,128,304 KiB。
+已进入笛卡尔实例编译。该进展仅证明上述对象可构建，不改变首步数值验收。
+
+### 13.39 原节点的解析恒速 RK45 对照
+
+独立[控制探针](../results/dcu_mb9_715ff6f/probe_streamline_rk45_control.cu)
+用原 RK45 头、相同种子及积分参数，在设备上直接给出解析恒速切向量，
+不经过 Viskores 插值或 MPI 轨迹驱动。沿用原探针的 GPUFusion
+`gfx906`、`-O3`、`--fmad=false` 及相同后端优化选项。
+[运行入口](../results/dcu_mb9_715ff6f/run_streamline_rk45_control.sh)
+在原失败节点 `b15r1n00` 单卡作业 `129769471` 退出 0。
+主机与设备首步均接受弧长 `0.098174770424681035`，32 个接受步达到
+目标 `π`，终态为 `TraceLength`，流向位置误差
+`1.7763568394002505e-15`。见[原始日志](../results/dcu_mb9_715ff6f/streamline-rk45-control.log)。
+
+该结果说明原配置的核心积分可以在 DCU 完成；仍需定位带真实
+Viskores 插值的路径。原失败记录的嵌入误差约为控制组增大后试探步的
+五分之一，符合仍保留初始试探步误差的现象，尚不能单凭这一比例确认
+具体失败插值调用。
+
+### 13.40 固定子步位置插值诊断
+
+[固定点探针](../results/dcu_mb9_715ff6f/probe_streamline_sample_points.cu)
+在同样的 39³ 含 halo 恒速分量数组上，直接检查初始试探步和上限试探步
+的 12 个解析位置及终点。每个线程只调用一次原 Viskores 网格插值，
+记录状态与速度，仅回读这 13 条诊断记录。与逐调用 RK45 探针分别取证。
+
+06:05 后核实 `login09` 上正式笛卡尔编译和两个诊断进程的原句柄
+已消失；正式对象回执 143，日志记录终止，登录节点没有重启。
+已完成的流线调度和物理坐标对象仍在，终止方未确认。
+保留 `-O3` 固定点构建日志。仅将独立诊断的 GPUFusion 优化级设为
+`-O1`，其余参数保持不变，并使用新的对象、二进制和日志路径。
+[构建入口](../results/dcu_mb9_715ff6f/build_streamline_sample_points.sh)
+在 `login07` PID 8245 启动，通过链接依赖检查后才执行原节点单卡短测。
+未修改正式编译参数，尚无诊断结果。
+
+固定点诊断编译耗时 5:51.96、峰值 RSS 1,820,880 KiB；在原节点
+`b15r1n00` 的作业 `129771608` 退出 0。全部 13 个点返回
+`grid_status=1`，速度逐值为 `(1,0,0)`。仅证明独立 `-O1`
+单次插值路径，不能证明重复调用或原 `-O3` 完整核。
+见[固定点日志](../results/dcu_mb9_715ff6f/streamline-sample-points-o1.log)。
+
+启动两项对照：`login09` PID 2420 的
+[逐调用首步 -O1 构建](../results/dcu_mb9_715ff6f/build_streamline_first_step_o1.sh)
+成功后运行原节点单卡；`login01` PID 1080 的
+[原探针单对象替换](../results/dcu_mb9_715ff6f/build_streamline_cartesian_o1.sh)
+仅把笛卡尔设备对象的 `-O3` 改成 `-O1`，保留主文件、物理对象、
+数学选项、MPI 和原二进制。两项均未改正式构建。
+
+### 13.41 独立续编与本地物理坐标回归
+
+核对正式调度对象和物理坐标对象的 SHA-256 均与成功日志一致。
+[独立续编入口](../results/dcu_mb9_715ff6f/private-paraview/build_render_noncart_objects.sh)
+在 `login09` PID 50428 使用既有 CMake 规则，仅续编平面、壁面和
+公共设备产品，先进入平面对象。单独记录该批回执；正式产品此前的
+143 和最终链接失败回执不覆盖，所有产品齐备前不放行链接。
+
+复用拆分版 NVIDIA `astr` 跑 32³、NP=2、两步的 `y-wavy` 物理坐标
+流线对照。标准设备与设备直连两项均通过（47.27 s）：观察开关终态
+逐值一致，两帧 JPEG 及每 rank 非空几何通过，几何和着色字段回读账本为零，
+CFL 不超过 0.5。证据目录
+`results/dcu_mb9_715ff6f/native-render-line-instantiations-curve/`。
+仅为拆分的本地回归，不替代 DCU 实机验收。
+
+截至 07:17，平台 `insitu_plane_products.cu.o` 和
+`insitu_device_wall_trace_products.cu.o` 均生成、退出 0，
+耗时 3:30.33 和 2:27.34，峰值 RSS 424,296 和 345,708 KiB。
+续编进程已进入公共 `insitu_device_products.cu.o`。
+仍缺正式笛卡尔对象；数值对照没有运行回执，不放行首轮出图。
+
+### 13.42 Catalyst 插件链接及设备镜像注册
+
+2026-12-02 09:19，`libcatalyst-paraview.so` 已生成，SHA-256
+`4345c47c0974a54db20acdf2e208ec663f673b27fda063726e1a2eede2f9b1c9`；
+Python 包装仍在编译。原依赖核查发现 DataModel 的
+`__hip_fatbin` 未定义。CMake 已把 `cmake_device_link.o` 带入共享库，
+但该对象只有 `__dcc_simulate_dlink_...` 符号；最终 `-shared`
+命令没有请求 GPUFusion 设备链接。
+
+[隔离重链](../results/dcu_mb9_715ff6f/private-paraview/link_render_datamodel_rdc_probe.sh)
+复用原 DataModel 对象，只在最终链接加 `--offload-arch=gfx906`、
+`--gcc-toolchain` 和 `-rdc=true`，实际生成 `.hip_fatbin` 与
+`.hipFatBinSegment`，并定义 `__hip_fatbin`。首次依赖检查仍因
+原 `RPATH` 命中旧库；用 glibc loader 的依赖追踪／重定位模式显式
+选中隔离副本后，插件没有缺失库或未定义符号，见平台
+`datamodel-rdc-link/plugin-preloaded.ldd` 和 `preloaded.exit=0`。
+候选 SHA-256 为
+`169c9e06a9a51b8b78e1e78b5aad9f444fa2c7600f10f0e1bcb07af779923d52`。
+这是隔离链接检查，未替换原库、未启动渲染或证明设备运行成功。
+
+[正式链接补丁](../results/dcu_mb9_715ff6f/private-paraview/external-viskores-datamodel-rdc.patch)
+仅把已验证的架构、工具链和 RDC 参数传给 DataModel 的最终共享库链接。
+补丁按既有依赖补丁顺序干跑通过。
+[接续入口](../results/dcu_mb9_715ff6f/private-paraview/resume_render_datamodel_rdc.sh)
+在 `login01` PID 64109 等待原 Python 包装进程退出，保留旧日志和回执，
+随后利用同一构建树增量重链。新回执要求 DataModel 对象散列不变、
+正式库包含设备镜像、插件无需预加载即可解析全部符号，并通过 Python 导入。
+截至 10:49 原包装仍在编译，此次接续尚未修改平台源码。
+
+### 13.43 定型均匀网格定位器首步对照
+
+Viskores 通用定位器对当前三维均匀网格实际选择
+`CellLocatorUniformGrid`，但编译仍实例化其他定位器分支。
+[诊断定位器](../results/dcu_mb9_715ff6f/probe_uniform_trace_grid.h)
+直接调用同一个均匀网格定位器、单元插值辅助类和速度字段求值函数。
+RK45 核心、种子、步长、误差目标和字段未改；只测试无 ghost-cell 标记的
+现有均匀速度 halo，不替代物理坐标、非均匀网格或壁面路径。
+
+在 `b15r1n00` 作业 `129792579`，使用正式 `-O3` 的
+[独立首步探针](../results/dcu_mb9_715ff6f/probe_streamline_first_step.cu)
+通过：13 次求值均有效、速度为 `(1,0,0)`，接受步长
+0.098174770424681035，终点 `x=1.6689710972195777`，退出 0。
+[构建入口](../results/dcu_mb9_715ff6f/build_streamline_uniform_step.sh)
+测得编译墙钟 2:15.84，峰值 RSS 473,180 KiB。
+见[日志](../results/dcu_mb9_715ff6f/streamline-uniform-step.log)。
+当前仅为首步证据，需保留原完整路径结果并验证 NP=1/2 全轨迹，
+尚未接入正式求解器。
+
+### 13.44 完整笛卡尔轨迹与正式接线
+
+[完整探针](../results/dcu_mb9_715ff6f/run_streamline_uniform_cartesian.sh)
+使用原 `-O3` 参数，仅重编笛卡尔实例，原主文件与物理坐标对象散列不变。
+笛卡尔对象构建墙钟 3:16.62，峰值 RSS 372,848 KiB。
+`b15r1n00` 上单／双卡作业 `129794245`、`129794270` 均退出 0；
+最大轨迹误差均为 `1.7763568394002505e-15`。NP=2 有 16 次跨 rank
+交接，两组均为 `source_errors=0`、`input_host_mirror=0`、`resident=1`。
+控制消息回读分别为 1,792 和 3,584 B。见
+[单卡](../results/dcu_mb9_715ff6f/streamline-uniform-cartesian-np1.log)、
+[双卡](../results/dcu_mb9_715ff6f/streamline-uniform-cartesian-np2.log)。
+
+正式 [UniformTraceGrid](../src_gpu/insitu_uniform_trace_grid.h) 接入
+`trace_partition_device` 的笛卡尔分支，仍使用相同插值辅助类和字段求值，
+物理坐标与壁面分支不改。NVCC 启动桩需要可见的设备类型，修正可见性后
+复用原本地构建链接成功。两条管线的单／双卡 TGV 及双卡 `y-wavy`
+共 6 项通过（71.70 s），结果在
+`results/dcu_mb9_715ff6f/native-uniform-trace-regression/`。
+仅探针已通过 DCU；正式渲染还未运行。
+
+[正式对象接续包](../results/dcu_mb9_715ff6f/private-paraview/build_render_uniform_trace.sh)
+已上传私有目录，确认平台旧头文件散列可匹配，保留不受影响的平面对象。
+11:33 在 `login09` 核对旧公共产品 `dcc` 的用户、父进程和源码路径，
+向已被新实现替代的 PID 41667 发出 TERM。接续 PID 60656 等原单对象
+构建退出后才应用补丁。11:34 平台头文件仍为旧散列，未开始新对象编译。
+
+### 13.45 正式对象重编与首次出图排程
+
+旧公共产品编译退出 2；接续入口已将定型定位器补丁应用到原私有构建树。
+正式 `insitu_device_line_cartesian.cu.o` 通过，墙钟 3:06.23，
+峰值 RSS 369,704 KiB。11:44 已进入公共产品对象；未清理原求解器构建。
+
+`login01` 的最终链接进程 PID 55799 已核对求解器对象，等待全部设备
+产品、曲面依赖和 Catalyst 回执。首次出图 PID 55800 使用
+[单卡 TGV 对照入口](../results/dcu_mb9_715ff6f/private-paraview/run_first_uniform_render_pair.sh)，
+核对正式均匀轨迹诊断后等待最终链接。目标为 32³、2 步、
+`standard-device` 的观察关／开配对；截至 11:44 没有申请 DCU、
+没有端到端出图结果。
+
+### 13.46 公共产品有限值重载
+
+公共 `insitu_device_products.cu.o` 设备阶段完成后，GPUFusion 主机
+阶段因 `PhysicalTraceAudit` 中三个未限定的 `isfinite` 调用选到设备
+专用重载而退出 2。将这两行调用改为同类工作函数既有的
+`viskores::IsFinite`，非有限值判据不变。
+[增量入口](../results/dcu_mb9_715ff6f/private-paraview/resume_render_audit_finite.sh)
+已在 `login09` PID 55867 启动，保留平面与已编好的定型笛卡尔对象，
+只编公共和剩余对象；旧失败回执存档。链接／首轮脚本改由
+`login03` PID 18646／18649 等待新回执，未提交出图任务。
+
+本地重新链接 `astr` 成功。旧无产品清单的
+`test_mean_default_off[y-wavy]` 没有进入已退役的隐式渲染，故其帧
+断言失败，不作为有限值检查结果。现行产品清单的单卡 TGV 和双卡
+`y-wavy` 标准设备对照通过（2 项，29.10 s），不替代 DCU 编译及出图验收。
+
+12:47，平台 `render-objects.exit=0`。公共对象墙钟 29:19.75、
+峰值 RSS 4,293,004 KiB；剩余三个对象经 CMake 依赖检查复用，平面和
+定型笛卡尔对象散列不变。求解器链接清单含 `libvtkIOCatalystConduit`，
+其依赖的正式 DataModel 仍待 §13.42 的修订重链。12:52，VTK 的 Python
+包装进入 RenderingCore，仍未有新 Catalyst 回执，未提交出图作业。
+
+### 13.47 将依赖构建和求解器链接移至 CPU 计算节点
+
+2026-12-02 16:05，停止 `login04` 上的 ParaView 单进程构建，旧日志
+末尾为 Python 包装目标的 `Terminated`，不是成功回执。16:06 停止
+`login03` 上提前启动的 ASTR 构建及首次出图等待进程；没有启动渲染作业。
+两棵构建树均保留原 CMake 缓存和对象文件。
+
+`cancon/kshcnormal` 作业 `129823973` 在 `a15r3n04` 获得 16 个 CPU、
+未申请 DCU。使用[依赖续编入口](../results/dcu_mb9_715ff6f/private-paraview/resume_render_datamodel_cpu.sh)，
+在原路径核对 3,158 个已有 Python 包装对象后应用 DataModel 链接补丁。
+16:08 已完成 CMake 配置；依赖验收仍需验证正式库的 `.hip_fatbin`、
+Catalyst 动态符号和 Python 导入。
+
+同分区作业 `129824418` 已受理，声明 `afterok:129823973`，申请 16 个
+CPU、不申请 DCU；依赖成功后，用[求解器续编入口](../results/dcu_mb9_715ff6f/private-paraview/link_render_solver_cpu.sh)
+在含 201 个已有对象的原构建树内增量构建 `astr`，检查动态依赖并记录
+二进制散列。两作业日志分别为 `private-paraview/render-deps-cpu-migration.log`
+和 `private-paraview/astr-render-config-preflight/link-render-solver-cpu.log`。
+
+16:11，已重新接上原首轮 32³ 标准设备观察关／开对照。等待进程使用
+`render-deps-cpu-migration.exit` 和 `link-render-solver-cpu.exit`，
+求解器链接成功才启动原双运行入口；依赖失败不申请 DCU。控制日志为
+`render-cases/first-uniform-render-pair.after-cpu-link.log`。此时依赖作业
+仍在 CMake 生成阶段，求解器作业为 `PENDING (Dependency)`，没有正式
+ASTR 出图结果。
+
+16:15，`catalyst-paraview` 和 `pvpythonmodules-wrap` 已在 `129823973`
+内完成。正式 `libvtkAcceleratorsVTKmDataModel-pv6.1.so.1` 的生成规则包含
+`-rdc=true`、`--offload-arch=gfx906` 和 GCC 12 工具链，`readelf -SW`
+确认有 `.hip_fatbin`。`vtkpythonmodules-wrap` 仍在并行编译，未取得
+最终 Python 导入和求解器链接回执。
+
+### 13.48 正式渲染矩阵的本地数值参考
+
+用[冻结矩阵](../results/dcu_mb9_715ff6f/private-paraview/frozen-render-pairs.json)
+的相对路径选择参考，不需重跑 NVIDIA：四组 TGV 使用
+`results/dcu_mb9_715ff6f/native-uniform-trace-regression/`，两组槽道使用
+`results/mb9_l_20261130/final_catalog_cases/`。离线检查重新核对六组
+观察开关的 15 个终态数据集逐值相同，产品及图像符合其清单。
+四组 TGV 再与 `final_catalog_cases/` 中原 §11 同相位结果比较，
+已发布的物理范围及颜色字段范围最大缩放差为 0，逐步产品计数和
+流线终止分类一致。这是比较基准，不是 DCU 出图结果。
+
+获取 DCU 首轮两目录后，用对应 TGV 观察开参考比较，不比较像素值：
+
+```bash
+python3 tests/gpu_validation/check_cpp_mb9_catalog.py \
+  "$case_root/standard-np1-uniform-off" "$case_root/standard-np1-uniform-on" \
+  --backend gpufusion --ranks 1 --pipeline standard-device \
+  --reference results/dcu_mb9_715ff6f/native-uniform-trace-regression/test_cpp_catalog_device_produc0/gpu_np1_products
+```
+
+### 13.49 补齐 ParaView 构建树中的 Python 包
+
+`129823973` 完成三个编译目标，DataModel 的 11 个 C++ 对象散列不变，
+正式插件 `ldd -r` 无未解析符号。作业在 Python 导入处退出 1，
+依赖链接作业 `129824418` 被调度器取消，未占节点。初始报错中的
+`vtkPVVTKExtensionsCore.so` 存在且可定位；逐层模块加载对照将原因缩小到
+`vtkCommonDataModel` 执行 Python 初始化时缺少 `vtkmodules.util`。
+包装目标生成扩展 `.so`，不依赖三个独立的纯 Python 文件复制目标。
+
+在原目录用[文件复制及导入入口](../results/dcu_mb9_715ff6f/private-paraview/complete_render_python_package.sh)
+执行 `vtk_python_copy`、`vtkmpi4py_python_copy`、`paraview_python_copy`，
+未重新编译。原 `catalyst`、`simple`、`vtkPVProcessWindow` 和
+`vtkOpenGLPolyDataMapper` 导入检查通过；另一次分段导入得到相同结果。
+`render-python-package.exit=0`，插件与 DataModel 散列分别为
+`4345c47c0974a54db20acdf2e208ec663f673b27fda063726e1a2eede2f9b1c9`、
+`3d03115ae784fbfe9f845adb62bd060ca0620f2ede5ed117c54ac123ec4815a6`。
+
+16:24，`129825883` 已受理，仍用 `kshcnormal`、16 个 CPU、原 ASTR
+构建目录。不重跑 ParaView；保留首次构建失败回执。新的同一控制进程
+在链接及动态依赖检查成功后才启动首轮 32³ TGV 对照。日志分别为
+`astr-render-config-preflight/link-render-solver-cpu.after-python.log`
+和 `render-cases/first-uniform-render-pair.after-python.log`。
+
+16:26，`129825883` 已在 CPU 节点 `a01r2n12` 启动，检测到 201 个原对象。
+使用实际部署的 `device_render_pipeline.py` 顶层导入、运行期产品调度及
+壁面绘图模块，在私有 Python 3.9.6 环境复验通过。五个关键 Python
+文件散列均与本地一致，算例记录的 `pipeline.tar.gz` 与实际部署归档一致
+（SHA-256 `d67c3bb704f14a675e012739e0f22060a99f3a183199f1032ca5aec1a89c03bd`）。
+本项不创建 EGL 上下文，不替代首次流场出图。
+
+### 13.50 CPU 计算节点的 HSA 链接路径
+
+`129825883` 完成 ASTR 配置并复用原设备目标，在链接
+`astr_insitu_dcu_graphics` 前退出 2：`a01r2n12` 无法解析缓存中的
+`dtk-26.04/lib/libhsa-runtime64.so`。该路径经由节点的 HSA 符号链接。
+核对登录节点可解析的原库和 DTK 26.04 包内
+`.hyhal/lib/libhsa-runtime64.so.1.5.0`：SHA-256 均为
+`97f10eff629e46500c82a334644872221f189e6dfb4d329d8336d95c3e751737`，
+两者均导出 `hsa_amd_interop_map_buffer` 与 `hsa_amd_interop_unmap_buffer`。
+
+仅为[CPU 构建入口](../results/dcu_mb9_715ff6f/private-paraview/link_render_solver_cpu.sh)
+显式设置 `ASTR_DCU_HSA_LIBRARY` 为包内实体文件，核对散列后在原目录
+重新生成规则。不修改系统、源码、运行环境或 ParaView 构建树。
+`129826349` 于 16:30 在 `a02r1n09` 启动，16 CPU，不占 DCU；识别出
+205 个已有对象。新构建日志为 `link-render-solver-cpu.hsa.log`，
+首次出图仍须等待求解器链接及 `ldd -r` 通过。
+
+16:33，计算节点核对 HSA 散列，通过图形共享库和 Catalyst 适配器链接。
+正式构建的依赖扫描发现 `insitu_device_line_products`、
+`insitu_device_line_physical`、`insitu_device_wall_trace_products` 的
+旧对象早于 11:34 更新的流线头文件，正在并行重编这三项。单对象预编译
+没有重扫这层依赖，不再用其回执代替正式 CMake 产物。设备状态库和
+12:47 的 `insitu_device_products.cu.o` 仍复用，未重编 ParaView。
+
+### 13.51 剩余渲染矩阵入口
+
+冻结清单和[矩阵入口](../results/dcu_mb9_715ff6f/private-paraview/run_render_matrix.sh)
+已上传到原 `render-cases`，核对 12 个输入目录。首轮观察开／关结果
+按 §13.48 验证后，使用 `bash run_render_matrix.sh timing` 顺序完成其余
+五组对照；六组非追踪结果通过后，再用 `bash run_render_matrix.sh trace`
+仅重放观察开组，分离正式计时和 HIP/HSA 追踪。以上两条命令都沿用现有
+单节点短测提交入口，分别启动十次和六次运行。
+本地替身启动器已验证使用冻结的六组标识、正确的 rank 数及不同输出目录，
+未提交这些运行，也未作为任何数值、渲染或性能证据。
+
+在正式构建过程中另核对[原位源码清单](../results/dcu_mb9_715ff6f/private-paraview/formal-render-source.sha256)：
+平台构建目录中的 16 个设备产品、流线、图形接线及统计观察文件与本地
+逐文件 SHA-256 一致。清单只覆盖本次核对的源码，不代替后续可执行文件、
+依赖、管线和输入的运行标识。
+
+非追踪对照的[离线报告](../tests/gpu_validation/check_cpp_mb9_catalog.py)现在
+按产品、完整步和 rank 保留 `native_local_seconds`、`consensus_seconds`、
+`consumer_inclusive_seconds` 及已记录的 Python 绘图耗时。后两类耗时有
+包含关系，不相加；壁面共享取样仍单独计账。解析器以两 rank、两产品
+样例验证，不替代 DCU 的实测数据。
+
+### 13.52 正式求解器的 GPUFusion 最终链接
+
+`129826349` 在原目录完成三个受影响对象及设备产品归档，编译／链接
+墙钟 22:40.92、峰值 RSS 4,143,064 KiB，最终 `astr` 链接退出 2。
+未解析符号为 `__hip_fatbin` 和 `astr_insitu_product_device_health`。
+生成的 `cmake_device_link.o` 只有 GPUFusion 的 `-dlink` 占位符；最终
+规则传了 GCC 工具链，但没有 `-rdc=true` 和 `--offload-arch=gfx906`。
+设备健康检查原本仅在 NVIDIA 设备映射代码中定义。
+
+只在 GPUFusion 设备可视化的 `astr` 最终链接传递 RDC 及已选的 DCU 架构；
+DCU 静态 Catalyst 适配器在已有错误路径调用 `cudaDeviceSynchronize()`，
+不改正常推进、既有错误恢复语义或私有共享图形库。§13.51 的源码清单
+保存修订前身份，此次适配器 SHA-256 为
+`9f0c74249f5d94d687384a5cf693c148c181541633b945623fe71b6853120080`。
+
+`129828818` 已在 CPU 节点 `a01r3n14` 启动（16 CPU，206 个已有对象）。
+记录设备状态及产品归档原散列于 `rdc-reused-archives.sha256`；续编入口
+确认最终规则包含设备链接参数，并在放行出图前检查可执行文件的
+`.hip_fatbin` 和 `ldd -r`。控制日志为 `link-render-solver-cpu.rdc.log`，
+原失败记录保留，尚无 DCU 正式出图结果。
+
+17:03，`129828818` 链接退出 0。设备状态和产品归档散列不变，静态
+适配器定义 `astr_insitu_product_device_health`。正式 `astr` 含自身
+`.hip_fatbin`，`ldd -r` 无未解析符号并解析到已验收的私有图形库；
+可执行文件 SHA-256 为
+`e130d3306632f496c9657390474025daeb3ee9a765f02b00a7872f86139c2565`。
+首轮单卡观察关／开控制进程已进入算例预检；构建退出 0 不代表已出图。
+
+17:04，首轮观察关作业 `129829101` 已受理，状态为
+`PENDING (ReqNodeNotAvail, UnavailableNodes:b13r3n11)`。此前验证过
+图形互操作的节点 `b13r3n11` 被标记为 `MIXED+DRAIN`，尚无该作业的
+求解或渲染进程。已请求确认仅取消这个待调度作业，再由调度器分配
+候选节点重做同一对照；PCI/EGL 身份检查和禁止软件渲染不变。
+
+### 13.53 自动分配节点的单卡直连对照
+
+标准设备待调度作业 `129829101` 不动。用同一正式二进制、冻结的 32³
+直连输入，在 `kshdnormal` 自动分配单卡，输出另存。`129829188` 已在
+`b13r3n12` 启动进程，但原入口未传 `run`，只显示菜单；没有终态。
+`129829275` 在 `b13r2n15` 执行 `run datin/input.case`，读入网格后报
+`existing output root requires its own validated restore source`：实际
+运行目录中没有 `outdat/new`，不是重启文件损坏。输出验证与本地夹具均
+要求预先创建空输出根目录，终止步仍按现行合同保存检查点。
+
+[修订运行入口](../results/dcu_mb9_715ff6f/private-paraview/run_render_case.sh)
+显式传入 `run datin/input.case`（普通与追踪模式一致），在冷启动副本创建
+`outdat/new`，不指定节点、不改求解器。17:09，关组 `129829409` 获得
+`b13r2n15` 一张 DCU；其成功后才启动开组。目录为
+`render-cases/tgv-direct-np1-cold-{off,on}`，旧失败日志未覆盖。
+
+`129829409`（`b13r2n15`）和开组 `129829419`（`b13r2n18`）均退出 0，
+完成两步并写出终态。开组状态表显示三个图像产品全被判为
+`image rendering was not enabled in the startup backend configuration`。
+平台入口没有像本地夹具一样导出 `ASTR_INSITU_CONFIG=datin/input.insitu`；
+有文件但未读取，故该对照只证明求解和检查点成功。已补环境变量，
+不改算例参数或代码；重新启动 `tgv-direct-np1-formal-{off,on}` 对照。
+
+`129829480` 在 `b13r2n14` 实机生成第 0 步切片设备几何：1,089 点、
+2,048 三角形，`field_d2h_bytes=0`、`geometry_host_bytes=0`。Catalyst
+随后在脚本导入阶段因 `outdat/render` 未预建而退出，设备资源日志也因
+同一原因未写入。按本地夹具补建该目录，不改流场、渲染或预算。新对照为
+`tgv-direct-np1-ready-{off,on}`；截至 17:14 关组控制进程仍在预检，
+未取得调度回执或 JPEG。
+
+### 13.54 首个 DCU 直连硬件出图及跨后端差异
+
+`ready` 控制进程在 `login07` 的重复 `ldd -r` 等待超过三分钟，未调用
+Slurm；核对进程组后仅停止该启动进程，回执 `no_srun=1`。复用正式二进制
+的动态依赖检查，在每个算例记录二进制、依赖、管线和输入散列。
+原标准路径 `129829101` 随后查为 `CANCELLED`、未分配节点；本轮未执行其取消。
+
+新直连关组 `129829940`（`b14r2n10`）和开组 `129829959`（`b14r2n14`）
+均完成两步；开组实际写出第 0／2 步的切片、Q 和流线共六张 800×600 JPEG。
+目视核对第 2 步的三图；OpenGL 4.6 是 RadeonSI/vega20，求解和 EGL
+PCI 均为 `0000:26:00.0`。同后端观察关／开 15 个终态数据集逐值相同；
+记录 6 次产品供给、2 次流线供给的字段和 MPI 主机中转均为零，发布回执
+几何回读为零。帧边界显存增量最大采样为 272,105,472 字节，单列记录；
+这不是瞬时峰值或 HIP/HSA 复制追踪证据。
+见[证据与分产品非追踪计时](../results/dcu_mb9_715ff6f/dcu-hardware-direct-np1/dcu-catalog-report.json)。
+
+跨后端仍未通过：五个终态守恒分量最大缩放差 `1.110e-15`，切片点／单元
+计数、几何范围和色标字段范围满足；Q 的三角形数在第 0 步为
+NVIDIA 8,768、DCU 8,774，第 2 步为 8,770／8,771。流线的第 2 步
+点数为 3,657／3,664，线段数为 3,615／3,622，终止分类相同而 z 上界
+相差约 `3.02e-8`。用两个终态的周期节点离线重算六阶 Q，最大绝对差
+`3.97e-15`，最近点距阈值 `2.21e-6`，无节点跨过 `Q=0.25`。
+该重算未执行 Viskores 裁剪，不能据此认定两种几何拓扑一致；下一步
+分别排查 Q 裁剪和 RK45 分段，不放宽门槛，不扩大正式矩阵。
+
+### 13.55 分离提取与裁剪差异
+
+使用现有 `ASTR_INSITU_TIMING` 增加纯元数据 `ASTR_RUNTIME_CLIP_COUNT`：
+`plane=-1` 为进入裁剪的几何，`0..5` 为六个裁剪面，`6` 为最终单元。
+另仅在独立诊断打开既有 `ASTR_INSITU_TEST_RUNTIME_LINE_PREFIX`，取回
+轨迹坐标、着色值与连接索引用于定位，不计入零回读验收。首次硬件出图
+二进制及其依赖检查封存在 `sealed-before-clip-count/`，原证据未覆盖。
+
+本地复用 `build_backend_cpp_insitu64_gcc13_v2`，32³ 单卡直连同配置复放；
+相对冻结参考终态与已发布分析量的最大缩放差均为 0。第 2 步 Q 原始
+计数为 4,576 点／8,768 三角形，前五个面不变，上 z 面后增加 10 点，
+重新三角化后为 8,770 三角形。流线在第 0／2 步裁剪前后均不变，分别为
+3,594／3,657 点和 3,554／3,615 线段。见
+[本地诊断](../results/dcu_mb9_715ff6f/native-runtime-clip-count/gpu_np1_clip-count/)。
+
+同一源文件已部署到原 DCU 构建树，`129830355` 在 CPU 节点 `a03r3n04`
+以 16 CPU 增量构建。通过链接检查后仅自动运行同一个单卡开组
+`tgv-direct-np1-clip-count`，不重跑关组或完整矩阵。
+
+本地 `ASTRLI01` 轨迹连接索引显示第 0／2 步分别有 40／42 个开放链，
+无分叉；此为绘制链数，不是种子或积分粒子数。
+[诊断比较入口](../results/dcu_mb9_715ff6f/private-paraview/compare_clip_replay.py)
+使用实际边索引识别开放链，再用端点配对比较，不把配对当作种子身份。
+另以已保存的第 2 步场重算上 z 面 176 条跨 `Q=0.25` 的网格边；其两个
+端点的 `z` 均精确等于 `2π`。按 Viskores 源码的 `(1-w)*z + w*z` 在
+CPU 重放，4 个插值点高于边界，融合一次乘加时为 7 个，最大偏移 1 ULP。
+此项复现裁剪的舍入敏感性，不替代实际 DCU 各阶段计数。
+
+`129830848` 在 `b13r1n04` 退出 0。新增诊断与原 DCU 出图的 15 个
+终态数据逐值相同。DCU 第 0／2 步 Q 裁剪前均为 4,576 点、8,768 三角形，
+与 NVIDIA 相同；差异仅从上 z 面开始。按严格等坐标及头尾方向拼接
+128 步输出分块后，两后端各有 32 条轨迹，起点完全相同。真实终点最大
+欧氏距离为第 0 步 `9.85e-7`、第 2 步 `5.12e-7`；原按未拼接块端点
+比较的约 `0.1` 只表示分块位置不同，不是物理终点偏差。
+见[逐面和拼接报告](../results/dcu_mb9_715ff6f/dcu-runtime-clip-count/stitched-clip-difference-report.json)。
+
+[RK45 上限分支探针](../results/dcu_mb9_715ff6f/private-paraview/probe_rk45_upper_error.cpp)
+直接调用当前 `rk45_step`。连续单位切向的初始步 `0.02` 的误差估计为
+`1.39e-19`；重算至上限 `0.09817477` 后误差估计为 `3.64e-5`，函数
+仍返回 `StepOk`（目标 `1e-8`）。已复现接受超目标上限步，但尚未证明
+该分支导致此 TGV 的全部跨后端差异。已将两项最小修订提交用户审阅；
+不改生产算法、现有误差目标或验收门槛，未扩大矩阵。
+
+### 13.56 冻结 TGV 的流线着色与已接受步误差
+
+使用第 2 步两套实际轨迹顶点，分别从各自及另一后端的权威终态速度
+做独立三线性插值。图上速度模长与各自同点重算差为 NVIDIA `4.51e-16`、
+DCU `5.55e-16`；在两批相同坐标上，跨后端速度模长差均不超过 `5.56e-16`。
+未通过的色标范围是不同顶点采样产生的差异，不是同点着色量不一致。
+
+[冻结场主机复放](../results/dcu_mb9_715ff6f/private-paraview/probe_rk45_frozen_tgv.cpp)
+读两份实际第 2 步的速度，使用独立三线性插值、原 `line16` 双向种子和
+原 `trace_segment`／RK45 核心。NVIDIA、DCU 输入分别接受 3,617、3,616 步，
+大于最小步长且误差估计超过 `1e-8` 的分别为 156、157 步，其中恰等于
+标称上限的均为 135 步；大于最小步长的最大误差估计约 `2.55e-7`。
+每粒子记录见[复放报告](../results/dcu_mb9_715ff6f/dcu-runtime-clip-count/rk45-frozen-tgv-host-replay.json)。
+这是对实际 TGV 速度场及控制器的主机重放，不是 GPU 逐步记录；它说明
+超差不只出现在构造的解析场，不能认定单个控制器修订即可消除全部端点差。
+
+### 13.57 已批准的 Q 与 RK45 最小修订
+
+全域 Q 仅在源节点包围盒完整包含于请求盒时跳过六面裁剪，仍删除零面积
+单元；真实局部裁剪和 `Q=0.25` 不变。RK45 上限重算超目标时按原公式
+缩步；一旦得到合格步，增长只作为下一步建议。最小步行为、Cash–Karp
+系数及 `1e-8` 目标不变。FP64／FP32 组件复现并验收这一分支。对两份
+冻结 TGV 输入主机复放，各自接受 3,745 步，大于最小步长的超目标步
+均从 156／157 降为 0，见[复放](../results/dcu_mb9_715ff6f/dcu-runtime-clip-count/rk45-frozen-tgv-host-replay-repaired.json)。
+
+本地单卡 32³ 两步：全域两帧均为 4,576 点／8,768 三角形；
+`x<=π/2` 的局部两帧仍经过裁剪，分别为 2,214、2,207 三角形，
+实测右边界为 `π/2`。修订前后的 15 个权威终态数据集逐值一致。
+另以原冻结三产品清单生成[修订 NVIDIA 参考](../results/dcu_mb9_715ff6f/native-approved-postprocess-frozen/gpu_np1_verify/)，
+原报告和二进制未覆盖。平台只上传两份源码，封存修订前二进制，
+CPU 作业 `129831760` 已受理；链接通过后只做同配置单卡直连诊断，
+不提前放行正式矩阵或声称端点误差已达门槛。
+
+本地其余五组复验通过（27.23 s）：标准设备 TGV 单／双卡、设备直连
+TGV 双卡、两条管线的双卡槽道。与此前修订直连单卡参考一起重新匹配
+冻结产品清单、MPI 拓扑和管线，六组各有 15 个观察开关逐值一致的终态
+数据集，槽道统计／壁面图以原夹具核对。新参考文件见
+[矩阵对应表](../results/dcu_mb9_715ff6f/native-approved-postprocess-matrix/reference-manifest.json)。
+这不是 DCU 矩阵结果。
+
+修订后另在原无渲染构建重编 `insitu_device_streamlines_probe`，本地双卡
+恒速 x 向解析对照：16 次跨 rank 交接，最大绝对差 `1.776e-15`，
+`source_errors=0`、`input_host_mirror=0`、`resident=1`。控制数据回读
+1,792 字节；见[组件日志](../results/dcu_mb9_715ff6f/native-repaired-constant-cross-rank.log)。
+截至 17:48，DCU 构建作业仍为 `PENDING (Priority)`。
+
+本地矩阵入口已衔接当前 `run_render_case_live.sh`，不再依赖已取消的
+旧标准设备作业；诊断通过后才启动正式矩阵。计时覆盖六组开／关共 12 次，
+追踪仅重放六组开，使用独立目录，并显式隔离轨迹几何回读诊断选项。
+本地替身核对了 18 个调用的夹具、rank 数、目录和环境，尚未部署或提交
+这版矩阵。17:50，`129831760` 仍为 `PENDING (Priority)`。
+
+17:51，新矩阵脚本已作为 `render-cases/run_render_matrix_repaired.sh`
+上传并核对 SHA-256，不启动矩阵。原构建作业 `129831760` 的 Slurm
+记账为取消且未分配节点；同一个 `srun` 控制日志出现替换编号
+`129832526`。新编号为 `PENDING`、两小时上限，未另起构建控制进程。
+
+`129832526` 随后在 `a07r3n09` 因节点未就绪退出，Slurm `FAILED 1:0`；
+未进入构建脚本。两份源码散列和修订前二进制散列保持一致。释放该失败
+作业后仅重新申请一次；`129832695` 于 17:52 获得纯 CPU 节点
+`a05r1n08`，8 CPU、复用原构建树，同样只在链接成功后运行单卡诊断。
+新日志 `link-render-solver-cpu-postprocess-repair-compute.log`。
+
+### 13.58 DCU 修订复验：全域 Q 对齐，流线端点仍待归因
+
+`129832695` 在纯 CPU 计算节点 `a05r1n08` 增量重编六个对象，
+18:21:05 完成链接。二进制 SHA-256 为
+`be0b3921ac298af41786eeb8d9ae847d8a2d10437c41c1bbdfa0ee04b8e4560b`；
+设备代码段与动态依赖检查通过。单卡直连诊断 `129835014` 在
+`b16r4n08` 完成 32³ TGV 两步，使用 RadeonSI `vega20` 无头渲染。
+修订前后同一 DCU 配置的 15 个权威终态数据集逐值一致。
+
+- 全域 Q 两帧均与 NVIDIA 参考同为 4,576 点、8,768 三角形，坐标包围盒
+  最大差 `8.88e-16`；截面两帧均为 1,089 点、2,048 三角形，包围盒一致。
+  两产品着色范围最大差均为 `4.44e-16`。
+- 流线按分块头尾严格拼接后，两边各有 32 条，初始种子相同；第 0、2 步
+  的最大终点距离分别为 `5.00e-7`、`5.52e-7`，接受的点数仍不同。
+  第 2 步不同轨迹采样得到的着色范围差为 `2.04e-9`，不等于同坐标
+  字段差。诊断启用了轨迹回读，不能作为仅像素回读的证据。
+  见[同相位几何对照](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/geometry-replay-report.json)。
+- 同一主机可执行文件分别读取两套冻结第 2 步速度，以相同生产 RK45
+  核心、种子和 `1e-8` 目标复放；最大终点距离为 `6.52e-7`，
+  32 条中 9 条接受步数不同，终止码均相同。这说明两套速度场的末位差
+  已足以产生同量级的轨迹差，尚不能排除设备算术差异。
+  见[同主机复放](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/same_host_frozen_endpoints.json)。
+
+下一项用逐位相同的冻结速度输入复放 CUDA 和 GPUFusion，单独辨别设备
+插值与步长控制的影响。正式 DCU 矩阵未启动，不改误差目标或验收口径。
+
+### 13.59 同一速度场的 CUDA／DCU RK45 复放
+
+从 NVIDIA 第 2 步权威场恢复 33³ 周期节点速度（FP64，x 最快的 XYZ
+交错存储），CUDA 与 DCU 读取同一文件，SHA-256 为
+`65569710f69250bd6cee8572dff3037c3dc725ccbd0b069802c8ad64819a46be`。
+[探针](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/probe_rk45_same_field.cu)
+调用生产 RK45 头文件，以独立三线性插值及原 `line16` 双向种子复放。
+两端均关闭 FMA 融合，沿用 `1e-8`、原上下限和 `2π` 弧长目标。
+只编译探针，没有重编主程序。首次启动 `129835659` 的外层环境已改写
+`HOME`，计算节点未执行编译；保留该日志，随后显式传递登录主目录。
+`129835683` 在 `b13r4n14` 核对输入散列，编译耗时 23.784 秒，
+退出 0；见[作业日志](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/launch-compute.log)。
+
+32 条轨迹的首个接受点最大距离为 `2.22e-16`，接受弧长相同；
+嵌入误差估计最大相差 `1.04e-18`，而下一步建议长度最大差
+`1.23e-9`。复放终点最大距离为 `7.80e-7`，9 条接受步数不同，
+累计弧长与终止分类均相同。见[逐阶段比较](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/same_device_frozen_endpoints.json)。
+这说明即使节点速度逐位相同，设备计算的末位差也足以经自适应步长产生
+同量级的端点差，不能把正式复验差异只归因于 CFD 速度文件。此探针不含
+生产 Viskores 插值、裁剪、MPI 或渲染，不能代替跨分区解析对照。
+已实际解码 §13.58 的六张 `800×600` JPEG，图像均非空白。
+
+正式矩阵暂不放行。现行比较器对真实 TGV 流线另外要求接受点／线段数
+严格相同，并把独立轨迹各自的极值套入场差门槛；这与恒定场解析轨迹
+和同坐标供给量的验收是不同问题。按原比较器保留未通过的记录。
+
+### 13.60 独立弧长积分对照
+
+[主机参考](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/probe_fixed_arc_reference.cpp)
+用 long double 三线性插值和独立经典 RK4，在两份第 2 步冻结场分别从
+同样的 16 个种子沿正反方向积分到弧长 `2π`。恒速解析检验最大差
+`1.02e-14`。对真实冻结场，均匀弧长分段数为 4,096、16,384、65,536、
+262,144；后两档终点最大差 `2.44e-12`。这衡量当前离散速度场上的积分
+收敛，不是 CFD 网格收敛。最细档两份速度输入所得终点最大差 `1.75e-13`。
+
+两端自适应设备探针以同一输入积分，相对该参考的最大终点差均为
+`6.89e-6`；正式单卡渲染诊断的 32 条轨迹按准确种子配对，相对各自
+参考的最大终点差也均为 `6.89e-6`，RMS 分别为 `2.53e-6` 和
+`2.52e-6`。见[对照报告](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/fixed-arc-reference-report.json)。
+当前证据支持：两份 CFD 速度末位差本身对应的收敛轨迹差很小；粗粒度
+自适应积分的全局离散误差在两端都存在，且大于两端已观察到的端点差。
+`1e-8` 是局部嵌入误差设定，不是 `2π` 后终点的全局误差界。
+
+建议在保留原失败回执的前提下，将跨硬件真实流线比较限定到种子身份、
+连通轨迹、接缝、终止分类及在同一物理坐标重算的着色字段；原始接受
+点数、端点和图中各自极值均继续报告。场量 `2e-10` 与恒速跨 rank
+解析门槛不变。该验收修订尚待用户决定；不据此修改生产积分器或放行
+正式矩阵。
+
+### 13.61 单卡设备直连 Q／截面实测传输
+
+流线比较口径待决，未启动正式矩阵。对原 32³ TGV 单卡直连输入的独立
+副本只保留 Q 及二维截面，沿用 §13.58 二进制，不启用几何诊断回读。
+`129836034` 在 `b13r2n18` 完成 0／2 步的四个产品窗口；四张
+`800×600` JPEG 均可正常解码、非空白，15 个终态数据集与未追踪
+三产品诊断逐值一致。RadeonSI/vega20 与计算设备的 PCI 标识匹配，
+原位字段供给、几何和 MPI 私有主机中转的显式计数均为 0。
+见[运行、原始跟踪及分产品账本](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/tgv-direct-q-plane-traffic-diag/)。
+
+| 产品 | 每帧提取 HIP 设备到主机 | 每帧渲染 HIP 设备到主机 | 每帧 OpenGL 像素 | 第 2 步提取 / 绘图提交 |
+|---|---:|---:|---:|---:|
+| 二维截面 | 80 B（72+8） | 0 B | 1,440,000 B | 9.69 / 41.82 ms |
+| Q 等值面 | 184 B（单次 4–72 B） | 0 B | 1,440,000 B | 22.61 / 48.03 ms |
+
+四个窗口均无跨界 HIP 复制，渲染窗口无 HSA 复制调用。提取阶段的
+固定大小回读对应归约和计数，而非顶点或着色数组。HSA 的 72 B 回读
+与 HIP 活动对应，不重复计账；另有每帧 98,304 B 主机到设备上传，
+由原始 HIP 调用及 `MapDisplayColor` 核定位为固定的 4,096 项 FP64
+RGB 色表，不是随网格增长的流场传输。PCI `0000:26:00.0`
+的整卡基线／峰值采样为 52,645,888／228,356,096 B，差
+175,710,208 B；最大采样间隔约 115 ms，不能据此给出瞬时峰值。
+表中是追踪运行原始时间，不作为正式性能计时。
+
+求解器写完终态后，DTK 26.04 profiler 在
+`hipprof_buffer_ipc_finalize → hipprof_delete_buffer_handle` 报
+`double free or corruption`、SIGABRT。外层脚本仍退出 0，说明不能
+把其返回码当作追踪子进程正常结束的证据。HIP/GL 窗口与结果已保存，
+但完整追踪退出未通过；不将此项宣称为全部产品或两条管线的正式验收。
+
+### 13.62 HIP/HSA 追踪退出对照
+
+[离线检查](../tests/gpu_validation/check_cpp_mb9_hip_trace.py)在正式
+`--catalog` 模式下必须读取相应 rank 的原始 stderr；若 profiler
+明确报告 tracee 被信号终止，即便外层退出 0 且追踪导出，也拒绝正式
+验收。四项组件测试通过，§13.61 原始日志按真实 `signal 6` 被拒绝；
+仍可单独保留已采到的窗口作为诊断证据。没有修改平台运行时或求解器。
+
+- [空产品对照](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/tgv-direct-empty-catalog-traffic-control/)：
+  `129836272`，`b13r1n12`，相同二进制、数值网格及 HIP/HSA 参数。
+  15 个终态数据集与有图运行逐值一致，tracee 无信号终止，
+  `hipprof` 正常导出；无 Catalyst 图形产品窗口。节点网格 HDF5 的
+  容器散列不同，冻结清单已核对其坐标数据集逐值一致。
+- [延长刷盘对照](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/tgv-direct-q-plane-traffic-flush120/)：
+  `129836300`，同一节点。复用 §13.61 的 Q/截面配置及完整运行库清单，
+  仅将 profiler 周期刷盘从默认 5 秒延至 120 秒。四个窗口全部完成，
+  仍在相同 `hipprof_buffer_ipc_finalize` 调用栈触发双重释放／
+  SIGABRT，排除默认短刷盘周期是复现此问题的必要条件。两种有图
+  复现在不同节点均出现，空产品对照没有触发；这不能单凭退出栈
+  进一步判断 HIP 与 HSA 联用、图形互操作或具体库资源的因果关系。
+
+下一项针对同一短测，单独去掉 HSA 采集作定位对照，不因此替代正式
+传输验收。流线比较口径仍待用户决定，正式矩阵未启动。
+
+### 13.63 HIP 单独追踪与 EGL 独立对照
+
+[HIP 单独追踪](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/tgv-direct-q-plane-traffic-hip-only/)
+作业 `129836352` 与 §13.62 两项均在 `b13r1n12`。对 120 秒刷盘的
+有图对照，仅从启动参数中移除 `--hsa-trace`；输入和运行库清单保持
+一致，输出 JSON 确实只含 HIP、HIPOPS、HIPCOPY 等事件而无 HSA 事件。
+四个 Q／截面窗口都完成，tracee 却仍在
+`hipprof_buffer_ipc_finalize → hipprof_delete_buffer_handle`
+失败，本次为 SIGSEGV（11）。正式检查器确实拒绝该日志。HIP/HSA
+联用不是复现此问题的必要条件。
+
+另用已有独立 `probe_graphics_buffer 8m`（不链接 MPI 或 ParaView）在
+同一节点做[双追踪](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/egl-hip-hsa-teardown-control/)、
+[不追踪](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/egl-unprofiled-teardown-control/)，
+作业分别为 `129836386`、`129836545`。两者使用同一个探针和私有
+RadeonSI；均识别到 PCI `0000:43:00.0`，但均在首帧前 SIGSEGV，
+未执行完整的设备写入及 GL 资源释放；双追踪也未导出有效 JSON。
+故该旧探针在此节点不能用于隔离 ASTR 的退出错误，不据此认定两者为
+同一问题，也不把探针故障归因于 profiler。
+
+不修改公共 DTK 或正式求解器，不反复重跑直连追踪变体。下一份独立证据
+应来自标准设备管线的 Q／截面硬件对照与已冻结权威场；真实流线验收
+口径待定，正式矩阵仍不启动。
+
+### 13.64 标准设备管线单卡 Q／截面硬件对照
+
+`129836696` 在 `b13r2n04` 用原二进制完成 `32³` TGV 两步；
+未开启 profiler，只从冻结标准设备目录的诊断副本移除流线。
+计算与 EGL 均绑定 `0000:26:00.0`，OpenGL 4.6 为 RadeonSI/vega20，
+第 0、2 步分别写出截面和 Q 两张 `800×600` JPEG。已目视检查第 2 步
+的 `z=π/4` 有符号速度截面与 `Q=0.25` 速度模长着色等值面。
+
+[子集检查入口](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/check_q_plane_subset.py)
+用未修改的 MB9 判据比较这两个产品。对修订 NVIDIA 标准设备参考，
+各同相位截面均为 1,089 点／2,048 三角形，Q 均为 4,576 点／8,768
+三角形；颜色实测范围与坐标包围盒最大缩放差 `4.44e-16`，终态守恒量
+和缓存最大缩放差 `1.66e-15`。与同求解配置空产品对照的 15 个终态
+数据集逐值一致。不同网格 HDF5 文件的坐标内容由冻结清单核对。
+
+四次原位供给的字段、几何及应用层 MPI 主机中转计数均为 0。
+每帧 OpenGL 截图读回 1,440,000 B；未采 HIP/HSA，不能以应用计数
+替代运行时传输证明。第 2 步截面／Q 的提取与绘图提交时间分别为
+8.69／41.43 ms 和 12.96／43.83 ms；第 0 步首次提交含初始化时间。
+帧边界采样中该设备的最大增量为 173,871,104 B（约 166 MiB），
+不代表瞬时峰值或单产品独占显存。见[输入、图像与报告](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/tgv-standard-q-plane-hardware-diag/)。
+
+两条 DCU 管线的单卡 Q／截面同相位硬件对照至此都有实测证据。
+不覆盖双卡图像合成、壁面或流线验收；未放行正式矩阵。
+
+### 13.65 双卡槽道壁面产品的 Python／TeX 依赖
+
+标准设备 `16³` 槽道开启组 `129836980` 在 `b13r1n17` 完成两步。
+双卡截面 JPEG 和两份壁面压力 CSV 写出，但两张壁面压力图因
+`ModuleNotFoundError: scienceplots` 停用，未启动关闭组。实测 CSV
+每步 17 个全局位置，与 NVIDIA 同相位参考的压力最大缩放差
+`6.59e-16`；各 rank／帧只提取一条 432 B 的折线。这是壁面供给
+证据，不是壁面出图通过。原始结果保存在
+[首次开启组](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/channel-standard-np2-wall-diag-on/)。
+
+在 `private-paraview/python-site` 离线补装固定版 SciencePlots
+`2.2.2`，不覆盖已有依赖。真实 Agg 壁面编码器预检进一步定位到
+系统 LuaTeX 与求解器环境的 zlib 冲突，且平台缺少 `dvipng`。
+系统 TeX 下的 `ptmr7t.tfm`、`type1cm.sty`、`type1ec.sty` 均存在，
+无需更换字体。私有 `wall-tex` 目录验签并解包 CentOS 7 对应的
+`texlive-dvipng-bin`；[启动包装器](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/tex-system-tool)
+只对 `latex/luatex/kpsewhich/dvipng` 子进程去掉求解器的
+`LD_LIBRARY_PATH`。从实际发布脚本调用原 `curve_image_bytes`，
+已在登录节点成功生成并解码 `800×600` JPEG。同一格式、样式和压强
+标签保持不变，未改系统或重新编译任何部件。
+
+复跑采用现有二进制与冻结输入，开启组 `129837719`（`b13r2n14`）、
+关闭组 `129837787`（`b13r1n13`）均正常结束。设备绑定为
+`0000:26:00.0`、`0000:63:00.0`；第 0、2 步各写出两张壁面压力图、
+一张合成截面和一份 CSV。使用原
+[`check_cpp_mb9_catalog.py`](../tests/gpu_validation/check_cpp_mb9_catalog.py)
+与对应 NVIDIA 双卡标准设备参考检查：
+
+- 观察开关的 15 个权威终态数据集和 80 个时间统计数据集逐值一致。
+- 壁面压力最大缩放差 `6.59e-16`，对应的全局节点编号、物理时刻
+  及 CSV 的 17 个位置匹配；终态最大缩放差 `1.74e-15`。
+- 两 rank、两帧各回读一条 432 B 局部折线，总计 1,728 B；
+  两张图和 CSV 共用，不重复提取。两张壁面图调用原主机 Matplotlib
+  折线消费者，不是对截面或体场的主机渲染回退。
+- 截面设备字段、几何及应用层 MPI 主机中转的显式计数均为 0。
+  OpenGL 颜色／深度及截图载荷为每 rank 每帧 9,120,000 B，
+  两帧总计 36,480,000 B。rank 0／1 整卡帧边界显存最大增量
+  分别为 142,884,864／138,420,224 B。第 2 步截面提取／绘图提交
+  最大为 8.68／54.02 ms，两张压力图的消费者时间约 233／213 ms。
+
+本轮是非追踪对照，使用 `device-aware` 原位传输但求解器 halo 仍为
+`pinned`。UCX 日志有 `get pointer info fail (nil)`，本次正常结束
+且场／统计对照通过；尚未由此验证所有运行时复制。见
+[开启组、照片与分账](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/channel-standard-np2-wall-tex-on/)、
+[关闭组](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/channel-standard-np2-wall-tex-off/)。
+未启动直连槽道或正式矩阵。
+
+### 13.66 设备几何直连双卡槽道对照
+
+复用 §13.65 的私有绘图依赖、构建和 `16³` 槽道夹具，
+`2×1×1` 双卡两步开启组 `129837860`（`b13r1n13`）、关闭组
+`129837890`（`b13r2n14`）均正常结束。第 0、2 步各发布两张壁面
+压力图、一张合成截面和一份 CSV；开启组求解／EGL 设备分别对应
+`0000:04:00.0` 和 `0000:63:00.0` 两张卡。
+
+原检查器确认 15 个终态数据集与 80 个时间统计数据集开／关逐值一致；
+与 NVIDIA 直连参考的壁面压力最大缩放差 `6.59e-16`，截面已发布
+范围最大缩放差 `6.59e-16`，终态最大缩放差 `1.74e-15`。
+另外直接比较两条 DCU 管线的开启组，15 个终态数据集、80 个统计
+数据集和对应六张 JPEG 的解码像素均一致；不以像素一致作为跨硬件门槛。
+
+壁面每 rank、每帧仍只回读 432 B 局部折线，两帧共 1,728 B；
+截面供给字段、几何及应用层 MPI 主机中转计数均为 0，每 rank、
+每帧 OpenGL 像素载荷 9,120,000 B。rank 0／1 帧边界整卡显存
+最大增量为 142,884,864／138,420,224 B。第 2 步截面提取／绘图提交
+的分 rank 最大值为 8.73／51.18 ms，两张压力图的消费者时间约
+228／210 ms。不以单次节点对照判定两条管线的相对性能。
+
+见[开启组、图像和账本](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/channel-direct-np2-wall-tex-on/)、
+[关闭组](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/channel-direct-np2-wall-tex-off/)。
+两条管线都有代表壁面供给和双卡截面合成的实机证据；本轮无 profiler，
+不替代 HIP/HSA 运行时传输验收。完整 TGV 矩阵和流线验收仍未放行。
+
+### 13.67 标准设备双卡 TGV 完整产品诊断
+
+`129837960`／`129837974` 在同一节点 `b13r2n04` 完成
+`32³`、`2×1×1` 的产品开／关两步，沿用相同二进制及冻结输入。
+开启组没有启用轨迹诊断几何回读，实际写出第 0、2 步的瞬时流线、
+`Q=0.25` 等值面及速度截面共六张 `800×600` JPEG。原检查器
+核对计算／EGL 设备分别为 `0000:04:00.0`、`0000:26:00.0`；
+开关的 15 个权威终态数据集逐值一致。12 次体产品供给、4 次
+流线速度供给和应用层 MPI 私有主机中转的字段回读计数为 0。
+每 rank／每帧／每产品的 OpenGL 像素载荷为 9,120,000 B，
+两 rank 合计 109,440,000 B。帧边界显存最大增量分别为
+284,119,040／255,807,488 B；没有 HIP/HSA 追踪。
+
+对 NVIDIA 双卡标准设备参考，终态最大缩放差 `1.66e-15`，
+Q 和截面的范围及色标最大缩放差 `4.44e-16`，逐 rank 点／单元数
+一致。真实流线的 16 个种子、32 次双向积分及按弧长终止的分类相同；
+采样后的 rank 0 点数第 0 步为 3,760／3,758、第 2 步为
+3,783／3,794（NVIDIA／DCU）。第 2 步流线包围盒最大缩放差
+`1.10e-8`，着色极值差 `2.04e-9`。原比较器仍退出 1；
+没有修改判据。两套第 0、2 步的 rank 1 都没有实际流线几何，
+这个 TGV 预设不提供跨 x 分区解析接缝证据。
+
+第 2 步截面、Q、流线的提取分 rank 最大值分别为 8.76、13.32、
+121.12 ms，消费者分别为 59.52、59.70、59.26 ms。见
+[产品、严格失败日志及分账](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/tgv-standard-np2-product-diag-on/)、
+[关闭组](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/tgv-standard-np2-product-diag-off/)。
+后续执行修订后 DCU 恒速解析跨 rank 复验；真实流线验收口径仍待决定。
+
+### 13.68 直连双卡 TGV 完整产品诊断
+
+`129838279`／`129838380` 均在 `b13r1n13` 完成两步，
+`32³`、`2×1×1`、相同二进制，几何诊断回读关闭。开启组写出
+六张图，计算及 EGL 设备为 `0000:04:00.0`、`0000:63:00.0`。
+直连开关的 15 个权威终态数据集逐值一致；与 §13.67 标准设备
+开启组比较也逐值一致，且两条管线的 12 份逐 rank、同相位收据
+中的点数、单元数、坐标包围盒和字段极值逐值相同。
+
+使用冻结清单指向的 NVIDIA 双卡直连参考，Q／截面的逐 rank
+计数一致、范围和着色最大缩放差 `4.44e-16`。原比较器仍因
+第 2 步流线范围差 `1.10e-8` 拒绝，错误与标准设备一致。
+无流线几何诊断回读；记录的 12 次产品供给和 4 次流线供给
+均无字段回读或私有 MPI 主机中转。每 rank 六帧像素载荷
+54,720,000 B，帧边界整卡显存最大增量为
+284,110,848／259,465,216 B。第 2 步截面、Q、流线的提取／
+绘图提交分 rank 最大值分别为 8.81／55.93、13.22／57.17、
+120.22／65.15 ms。不用于判定相对性能或替代运行时追踪。
+见[开启组](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/tgv-direct-np2-product-diag-on/)、
+[关闭组](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/tgv-direct-np2-product-diag-off/)。
+
+[解析轨迹探针构建入口](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/build_repaired_crossing.sh)
+已用散列冻结修订 RK45 头文件、原生成构建规则及两个可复用对象；
+仅在独立目录重编笛卡尔对象，不动正式求解器和旧探针。
+纯 CPU 编译作业为 `129838236`，成功链接之后才启动双卡恒速复验。
+
+### 13.69 标准设备单卡 TGV 完整产品诊断
+
+`129838611`／`129838672` 均在 `b13r1n12` 完成两步。
+同一正式二进制，几何诊断回读和 profiler 均关闭。开启组在
+PCI `0000:63:00.0` 实际发布 Q、截面、流线各两帧；
+与关闭组的 15 个终态数据集逐值相同。6 次产品、2 次流线供给
+记录为零字段回读和零私有 MPI 主机中转。每帧每产品 OpenGL 像素
+载荷 1,440,000 B；帧边界整卡显存最大采样增量 263,487,488 B。
+第 2 步提取／绘图提交时间为截面 8.78／40.95 ms、Q 12.99／48.07 ms、
+流线 122.62／58.53 ms。见[开启组及账本](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/tgv-standard-np1-product-diag-on/)、
+[关闭组](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/tgv-standard-np1-product-diag-off/)。
+
+原 NVIDIA 跨硬件比较在第 0 步流线点数处拒绝，未改口径。
+本项补齐单卡标准设备实际流线图和观察开关证据，不把这些结果当作
+解析跨分区轨迹、运行时零大数据回读或正式矩阵通过。
+
+### 13.70 设备直连单卡 TGV 无几何诊断回读
+
+`129838852` 在 `b13r2n04` 完成两步，实际用
+`0000:26:00.0` 发布 Q、截面、流线各两帧。无 profiler，无流线
+几何诊断回读。复用 §13.62 同二进制空产品结果作为观察关闭对照，
+不重复运行；15 个权威终态数据集逐值一致。6 次原位产品和两次
+流线供给均为零显式字段回读及私有 MPI 主机中转；每帧每产品
+OpenGL 像素载荷为 1,440,000 B。帧边界整卡最大采样增量
+259,825,664 B。第 2 步截面、Q、流线的提取／绘图提交分别为
+8.73／41.95、12.81／47.96、117.34／48.48 ms。
+
+使用对应 NVIDIA 修订单卡参考，原比较器在第 0 步流线点数处拒绝，
+与标准设备路径一致。见[产物与失败回执](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/tgv-direct-np1-product-diag-on/)。
+两条管线现均有 NP=1/2 三级产品真实出图和观察隔离的短测证据。
+这不是跨硬件流线一致性或 HIP/HSA 正式追踪验收。
+
+平台另存 `render-cases/run_render_matrix_repaired_walltex.sh`，
+只增加已验证的壁面 Python／TeX 工具散列检查与私有环境配置。
+脚本散列及语法已核对，未执行或放行任何正式矩阵作业。
+
+### 13.71 修订后双卡恒速解析轨迹
+
+`129838236` 在纯 CPU 节点 `a03r4n09` 完成探针增量构建，
+只重编笛卡尔实例，保留原主对象及不执行的物理坐标对象。
+该对象编译墙钟 2:48.07、峰值 RSS 393,780 KiB；二进制动态依赖
+检查通过，SHA-256 为
+`03cde4ac1d22ea4a843bfc0bf0b14038af440cf75de8dd0ac4d7b887f4892c42`。
+实际纳入的 RK45 头文件散列与正式渲染二进制的修订输入一致；
+不替换或重编正式求解器。见[构建及运行回执](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/repaired-crossing/)。
+
+`129839576` 在 `b13r2n14` 用两张 DCU 测试 32³ 恒速 `(1,0,0)`、
+`2×1×1`、16 条正向种子。合计 16 次跨 `x=π` 的粒子交接，
+结束目标为弧长 `π`，解析直线与终点最大误差
+`1.7763568394002505e-15`，通过原 `2e-10` 门槛。544 个输出点、
+512 个局部线段；源错误 0、源输入无主机镜像、几何保持设备驻留，
+小型粒子控制数据累计回读 1,792 B。两 rank 的组件视图直接借用
+设备 SoA，均未复制载荷。作业退出 0，与修订后本地 CUDA 解析对照一致。
+
+该结果覆盖修订后笛卡尔恒速的解析跨分区验证。它不替代实际 TGV
+自适应轨迹的跨硬件判据，或两条 Catalyst 管线的完整运行时传输追踪。
+
+### 13.72 标准设备追踪复现与 rocprofv2 校准
+
+对已通过数值对照的标准设备单卡 Q／截面夹具保留 HIP/HSA 双追踪、
+120 秒刷盘周期，只关闭 API 参数记录。作业 `129839888` 在
+`b13r1n09` 写完两步及四个产品窗口，15 个终态数据集与未追踪
+标准设备运行逐值一致。导出仍有复制方向、字节数及核活动；每帧
+截面／Q 的提取回读为 80／184 B，渲染窗口 HIP 回读为 0，
+OpenGL 像素载荷为 1,440,000 B。但是 tracee 仍在同一
+`hipprof_buffer_ipc_finalize` 栈触发双重释放与 SIGABRT。
+因此这个故障既不限于直连路径，也不要求采集 API 参数。原检查器
+拒绝该作业作为正式追踪；见[原始跟踪与窗口分账](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/tgv-standard-q-plane-traffic-args-off/)。
+
+平台 DTK 26.04 自带 `rocprofiler/bin/rocprofv2`，虽未在默认 PATH。
+`libroctracer64.so` 是 `libgalaxyhip` 别名；v2 profiler 工具库是
+另一个实际文件。用同一已校准的 DRM/HSA 探针在同一节点
+`b13r1n04` 做对照：`129840150` 使用原 CLI 预加载，执行了 16 次
+64 B 回读但输出目录为空；`129840226` 附加显式
+`HSA_TOOLS_LIB=<DTK>/rocprofiler/lib/rocprofiler/librocprofiler_tool.so`，
+记录了 32 次核执行、16 次 `CopyDeviceToHost`，逐次与
+`hipMemcpy` 的 Correlation_ID 一一匹配，工具卸载及作业正常结束。
+文件插件的 HIP 活动 CSV 不提供字节数，且本次没有 HSA CSV；
+不能用已知探针字节数填到真实生产窗口。该路径只通过复制次数、方向、
+核活动和退出校准，不替代目标字节归因。见
+[两组校准日志及 CSV](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/rocprofv2-calibration/)。
+未替换系统库、重编求解器或启动正式矩阵。
+
+### 13.73 ROCTracer 复制活动与 API 字节配对校准
+
+当前 26.04 的 `libgalaxyhip` 确实导出 ROCTracer 活动池和回调所需的
+公开符号。用已有的 16×64 B DRM/HSA 短探针在同一节点
+`b13r1n03` 校准私有记录库。只在计算节点编译小型记录库；
+正式求解器、平台 DTK、原 profiler 文件均不改。
+
+- `129840446` 用公开活动池记录到 16 个 HIP 设备到主机复制；
+  活动记录联合体的 `bytes` 在此实际返回类似指针的值，并非 64 B，
+  因此不能用这个字段作字节账本。
+- `129840516` 用 [API 回调探针](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/roctracer_api_probe.cpp)
+  读取 `hipMemcpy`／`hipMemcpyAsync` 的入参，然后按
+  `correlation_id` 对应活动池中的完成记录。实测的 16 个
+  `hipMemcpy` 各匹配一次 `MemcpyDeviceToHost` 且长度均为 64 B，
+  总计 1,024 B；两个标记核各 16 次，工具完成标记和作业退出 0。
+  本例实际只校准同步复制。
+
+两次都没有 HSA 活动记录；这不证明 HSA 复制为零。另发现库构造时的
+首次 tracer 时钟为 0，退出前时钟有效，尚未得到覆盖正式产品窗口的
+双时钟对齐。下一步需先验证已知异步复制、原生 HSA 调用覆盖及
+初始化后的时钟，再使用同样的数值和传输判据检查正式出图。
+见[原始活动、构建回执和配对报告](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/roctracer-calibration/)。
+本节不解除真实流线或运行时证据的正式门槛。
+
+### 13.74 HIP／HSA 异步复制与时钟校准
+
+[双 API 校准程序](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/probe_hip_hsa_async_copy.cpp)
+先用锁页主机缓冲和 HIP stream 发出 192 B 上行、160 B 下行；
+再用实际 CPU／GPU agent 及 HSA 完成信号发出 128 B 上行、96 B 下行。
+两段均等待完成并检查整个回读范围及范围外哨兵。首次作业
+`129840717` 因诊断脚本续行误写未进入运行，原日志保留。
+
+修正脚本后，`129840794` 在 `b13r1n03` 的四次传输均通过逐字节
+核对。HIP 两条 API 与异步完成记录按相关 ID 一一对应，方向及
+192／160 B 精确匹配；ROCTracer 却未记录任何一个已知原生 HSA
+复制，尽管注册调用未返回错误。该作业正常退出，不将 HSA 空记录
+当作无传输。初始化之后的三个有效 tracer 时间戳均位于同次
+`CLOCK_MONOTONIC` 采样区间，不在 `CLOCK_MONOTONIC_RAW` 区间；
+实时时钟的单次包围宽度最大 2,120 ns。本次仅校准短探针，
+正式出图仍需在实际运行时采集时钟锚点。
+
+[延后注册](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/roctracer_late_hsa_probe.cpp)
+只改变 HSA 注册时机，复用同一校准可执行文件。作业 `129840971`
+在 `b13r1n18` 于运行时初始化后注册 HSA 追踪时仍触发
+`hsa_system_get_info(HSA_SYSTEM_INFO_TIMESTAMP_FREQUENCY)`
+失败（`0x100b`）并中止，退出 134。没有通过重复注册得到 HSA 证据；
+不将差异只归因于注册时机，也不修改平台库或求解器。
+见[日志、两种活动记录及配对报告](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/roctracer-async-calibration/)。
+稳定的 HIP 复制计量和时间轴已获得组件证据，HSA 覆盖及正式产品
+运行时传输验收仍未完成。
+
+### 13.75 HSA 单独追踪的校准及真实渲染对照
+
+`129841139` 在 `b13r1n03` 复用同一双 API 校准可执行文件；
+只加实时时钟标记小库，用 DTK 自带 `hipprof --hsa-trace --trace-args`
+采集，不同时开启 HIP 追踪。两个实时时钟标记间，HSA 记录准确
+覆盖了 HIP 异步复制落到 HSA 后的 192 B 上传、160 B 回读，以及
+显式 HSA 的 128 B 上传、96 B 回读。原生两次的源、目标 agent 与
+校准程序打印的明确 CPU/GPU 身份一致，四段数据均逐字节检查，
+作业及被追踪进程正常退出。见[校准原始记录与报告](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/hipprof-hsa-only-calibration/)。
+
+同一设置用于已通过数值对照的标准设备单卡 Q／截面诊断：
+`129841243` 在 `b13r1n18` 写完四个窗口及两步终态。15 个终态
+数据集与不追踪时逐值一致；每帧截面提取记录一次 72 B、一次
+98,304 B 异步 HSA 请求，Q 提取记录两次 72 B、一次 98,304 B。
+渲染窗内未见复制请求。这里只记录 HSA API 请求和原 agent ID，
+不将其冒称为完成记录、从未标定的 ID 推断方向，或与 HIP 复制
+账重复相加。见[原始窗口与代理记录](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/tgv-standard-q-plane-traffic-hsa-only/)。
+
+真实出图后的 `hipprof` 析构仍触发 SIGABRT，正式检查器拒绝；
+仅关闭 HIP 追踪不能解决故障。校准可用不代表生产出图追踪可用。
+后续应将已校准的 ROCTracer HIP 字节账接至一个真实产品短测，
+HSA 另行解决，不用 HIP 侧无记录推断 HSA 为零。未重编正式
+求解器、未启动正式矩阵，也未改变原流线验收门槛。
+
+### 13.76 标准设备真实出图的独立 HIP 运行时账本
+
+将 §13.73 已校准的 ROCTracer API 字节／完成活动计量接到标准设备
+单卡 `32³` TGV 三产品。首次作业 `129841512` 虽然求解器及活动池
+返回 0，但辅助子进程继承 `LD_PRELOAD`，七次尝试争用同一文件；
+弃用该回执。只修订私有 [rank 记录器](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/roctracer_api_rank_probe.cpp)，
+在加载后清除本诊断的预加载变量，不改变求解器或记录的复制调用。
+`129841614` 重新校准 16×64 B；随后 `129841629` 在
+`b13r1n03` 执行同一正式二进制和冻结输入，两步、三产品、六张
+800×600 JPEG，求解器及记录器均正常退出，无辅助进程争用。
+
+不启用流线几何诊断回读。与同二进制未追踪开启组的 15 个终态数据集
+逐值一致，六份产品的点数、单元数、坐标范围和颜色范围也一致。
+实际进程前后时钟锚点和 tracer 结束锚点合并的对齐区间宽度
+54,650 ns；六个窗口皆有设备核记录，窗口中复制全部匹配 API
+字节数，无跨阶段边界的未决复制。每产品每帧分账如下：
+
+| 产品 | 提取 HIP 设备到主机 | 渲染 HIP 设备到主机 | OpenGL 像素回读 |
+|---|---:|---:|---:|
+| 二维截面 | 80 B | 0 B | 1,440,000 B |
+| Q 等值面 | 184 B | 0 B | 1,440,000 B |
+| 瞬时流线 | 6,132 B | 0 B | 1,440,000 B |
+
+流线中三次 1,792 B 对应发布收据的 5,376 B 粒子控制量；
+其余 756 B 分散于 4／8／40／72 B 的复制。未观察到整场、几何或
+着色数组 HIP 回读；设备到设备的几何整理与 98,304 B 色表上传
+仍单列。PCI `0000:63:00.0` 采样峰值 314,499,072 B，比测量基线
+高 261,693,440 B；最大采样间隔约 26.5 ms，不代表瞬时峰值。
+见[原始活动、产物与窗口报告](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/tgv-standard-np1-roctracer-rank-diag/)。
+
+这是第一组真实三产品的正常退出 HIP 字节证据。它不覆盖原生
+HSA 侧、其余管线／拓扑，也不改变当前真实 TGV 流线的数值比较结论。
+
+### 13.77 两条管线 TGV 单／双卡 HIP 字节账
+
+复用 §13.76 的求解器与 rank 私有记录器，追加三个冻结的
+`32³` TGV 两步诊断：标准设备 NP=2 `129841769`、设备直连
+NP=1 `129841778`、设备直连 NP=2 `129841815`，均正常退出并
+写齐三产品各两帧。每组与对应未追踪组的 15 个终态数据集逐值
+相同，逐 rank 的点数、单元数、坐标范围和着色范围也相同。
+六个实际 rank 共 36 个窗口中的 HIP 复制全部匹配 API 字节数，
+无跨界未决复制。四组统一账本见
+[TGV 汇总报告](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/tgv-roctracer-hip-cross-pipeline-report.json)。
+
+| 每 rank、每产品、每帧 | 截面提取回读 | Q 提取回读 | 流线提取回读 | 渲染 HIP 回读 | OpenGL 像素 |
+|---|---:|---:|---:|---:|---:|
+| NP=1，两条管线 | 80 B | 184 B | 6,132 B | 0 B | 1,440,000 B |
+| NP=2，两条管线 rank 0 | 80 B | 184 B | 6,132 B | 0 B | 9,120,000 B |
+| NP=2，两条管线 rank 1 | 80 B | 184 B | 5,508 B | 0 B | 9,120,000 B |
+
+rank 1 在该实际 TGV 预设没有流线几何，仍参与控制归约和图像合成；
+不能用其低流线量代替跨分区解析试验。新增组合的各卡最高采样增量为
+259,465,216–285,949,952 B；逐帧计时、采样间隔
+及 PCI 身份保留在各自报告，不把追踪耗时作为正式性能。
+此处证据仅覆盖 HIP 层和实际像素，不证明 HSA 侧或真实流线数值门槛通过。
+
+### 13.78 双卡壁面产品 HIP 字节账
+
+标准设备 `129841894`、直连 `129841927` 复用冻结的 `16³`
+槽道与私有 Python／TeX 环境，均在 `b13r2n10` 两步正常结束。
+每组的 15 个终态数据集、80 个统计数据集和两份壁面压力 CSV
+与对应未追踪组逐值一致，产品收据的数量和范围也一致。
+壁面折线采集在两张图共享的渲染窗之前。按实时时间对齐后，每个
+rank、每步恰有一次匹配发布字节账的 432 B HIP 回读；
+两帧两 rank 共 1,728 B，不按两张图和 CSV 重复计入。
+
+两张主机壁面图的提取／渲染窗口无额外 HIP 或 GL 复制。
+每 rank 每帧截面提取 HIP 回读 80 B，渲染 HIP 回读 0 B，
+GL 像素 9,120,000 B。两条槽道管线共 24 个 rank 产品窗均无未配对
+或跨边界复制；卡级采样最大增量为 136,593,408–142,893,056 B。
+见[共享折线报告](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/channel-roctracer-hip-cross-pipeline-report.json)、
+[标准设备原始记录](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/channel-standard-np2-roctracer-rank-diag/)、
+[直连原始记录](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/channel-direct-np2-roctracer-rank-diag/)。
+
+四组 TGV 和两组槽道现都有正常退出的 HIP 运行时账，共 60 个
+rank 产品窗；本结论不包括原生 HSA，或真实 TGV 流线的严格数值门槛。
+已只读核实当前 DTK 容许 HSA 工具入口及 `HsaApiTable` 的复制
+函数表；下一项先用已知复制校准这个接口，不改平台库或求解器。
+
+### 13.79 HSA 复制函数表诊断与首次真实出图
+
+使用 DTK 公布的实际 `HsaApiTable` 头文件，按
+[ROCr 工具加载约定](https://github.com/HSAFoundation/HSA-Runtime-Reference-Source/blob/master/core/runtime/runtime.cpp)
+实现私有 [HSA 复制记录器](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/trace_hsa_copy_table.cpp)。
+只对当前诊断进程加载，记录同步和异步入口的入参、时间与返回状态；
+实际执行仍由原函数完成，不替换公共运行库。首次
+`129842092` 因安装包头文件引用缺失的 `inc/` 路径未进入运行。
+对私有编译启用同一头文件的 `AMD_INTERNAL_BUILD` 路径分支，
+不修改头文件或重定义函数表。
+
+`129842163` 用原双 API 校准可执行文件，在 `b13r1n18` 正常完成
+并写出 `OnUnload` 回执。壁钟标记区间内捕获全部四次异步请求，
+包括 HIP 下沉的 192／160 B 和显式 HSA 的 128／96 B；
+源、目标 agent 及有效长度均匹配，程序检查回读内容和范围外哨兵。
+见[校准记录](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/hsa-copy-table-calibration/)。
+
+`129842288` 在 `b13r1n09` 将同一工具接至标准设备单卡的 Q／
+截面，沿用原求解器和冻结两步输入。求解器正常退出、四张 JPEG
+有效，15 个权威终态数据集及四个几何／着色收据与不追踪时一致。
+整个进程记录了 74 个 HSA 异步请求，返回值均为成功；四个产品窗内
+每帧截面提取 `[72,98304]` B、Q 提取 `[72,72,98304]` B，
+一致判定和渲染窗无此类请求，与 §13.75 中止前的原始请求相符。
+请求不等于完成事件，不与 HIP 账相加。见
+[真实窗口与原始记录](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/tgv-standard-q-plane-hsa-table-diag/)。
+
+真实运行未记录工具的 `OnUnload` 标记，因此当前只有求解器正常
+结束和捕获到的窗口证据，不能声称工具显式卸载或完整验收。后续先
+区分工具卸载和进程正常退出的记录，再覆盖流线、壁面及双卡；
+不改求解器退出逻辑，不改变真实 TGV 流线数值门槛。
+
+### 13.80 HSA 独立退出回执与扩展窗口验证
+
+私有 [rank 启动器](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/run_hsa_table_rank.py)
+记录实际求解器 PID、壁钟起止和子进程原始返回码；不改变求解器和
+HSA 工具退出行为，也不把正常进程退出解释为工具显式卸载。
+[窗口分析](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/report_hsa_table_products.py)
+核对 HSA 记录在进程生存期内，并把完全落入各阶段的请求和跨界
+请求分开报告。
+
+首三组：标准设备 NP=1 `129842489`、NP=2 `129842561`，
+设备直连 NP=1 `129842620`，均有独立正常退出回执。
+终态各 15 个数据集及各自逐 rank 产品收据与未追踪组逐值一致。
+截面、Q 请求分别为 `72+98304`、`72+72+98304` B；
+含流线几何的 rank 记录 `72+3×1792+72+98304` B；
+双卡预设没有流线几何的 rank 记录 `72+3×1792` B。
+渲染与一致判定窗内无两个受测入口的复制请求。
+这些请求的大小及数量在独立 HIP 运行的同阶段均有对应，
+不将不同运行当作同一次事件，也不把 HSA 请求和 HIP 实际完成字节相加。
+
+另核对实际 UCX ROCm 插件的动态符号：它直接引用的唯一 HSA
+复制入口是已记录的 `hsa_amd_memory_async_copy@ROCR_1`。
+这是对软件调用的覆盖佐证，不覆盖驱动内部传输。
+截至 20:27:50，设备直连 NP=2 `129842658` 为 `PENDING (Priority)`，
+无预计启动时间。保留原申请，槽道两组尚未提交。
+
+### 13.81 已显示流线的完整折线偏差
+
+使用 §13.58 已保存的单卡直连轨迹，仅做离线几何诊断。按精确坐标
+拼接输出分块、重建无分支的有向折线；第 0、2 步各有 32 对曲线，
+起始坐标逐值相同，匹配方向一致。对每对分段直线计算对称最近距离
+的最大值（Hausdorff 距离），用距离的一阶 Lipschitz 界及对单个
+目标线段的凸性缩小上下界；诊断区间宽度 `1e-6`，不是验收容差。
+解析直线作独立校准：不同分段的平行直线相距 1，正反向结果均为 1。
+见[分析脚本](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/compare_streamline_polylines.py)
+及[逐轨迹报告](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/streamline-polyline-distance-report.json)。
+
+第 0 步的最大距离位于 `[0.00291487, 0.00291587]`，
+第 2 步位于 `[0.00296975, 0.00297075]`，上界分别为
+网格间距的 1.485%／1.513%；最偏离的两帧曲线同源于
+`(π/2,3π/8,π/4)`。这明显大于相应端点的差，说明只检验终点
+不能代表实际图中间的折线。该量包含独立 RK45 采样间距和分段插值，
+不能直接解读为两条连续轨迹之差，也不是同坐标场量误差。
+原失败记录、`2e-10` 门槛和生产积分器全部不变。
+
+### 13.82 六组现场 HSA 窗口对照完成
+
+原排队作业 `129842658` 在 `b13r1n12` 完成直连双卡 TGV，
+未重提。同一控制流程随后完成标准设备槽道 `129844606`、
+直连槽道 `129844679`，均为原冻结输入及版本。至此四组 TGV、
+两组槽道的十个 rank 均有独立求解器退出码 0；所有产品输出写齐，
+退出回执未被解释成 `OnUnload`，十个 rank 都没有该回调标记。
+
+- 六组各自与对应未追踪运行的 15 个权威终态数据集及产品收据
+  逐值一致；两组槽道另有 80 个统计数据集及壁面压力 CSV 一致。
+- 共 60 个 rank 产品窗。受监测 HSA 入口在渲染和一致判定窗内
+  没有复制请求，未发现跨界请求。提取窗所有 HSA 请求的大小与
+  次数均能在另一次 HIP 运行的同产品、同相位、同 rank 阶段找到对应；
+  不是跨运行的逐事件关联，不重复相加。
+- 槽道的两张主机壁面图窗口中无 HSA 请求；截面提取有
+  `72+98304` B 请求。共享壁面折线 `432` B 由 §13.78 的 HIP
+  完成事件计量，不按图和 CSV 分别收费。两套账的阶段耗时、PCI
+  和卡级显存采样均保存；本组增加显存采样最大值为 285,941,760 B，
+  不代表瞬时峰值。
+
+见[HSA 汇总与原始目录索引](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/mb9-hsa-table-batch-report.json)，
+可从仓库根目录复现汇总：
+
+```bash
+PYTHONPATH=tests/gpu_validation python3 \
+  results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/summarize_mb9_hsa_batch.py
+```
+
+这补齐的是原冻结矩阵的实际软件复制入口证据，不是对驱动内部传输
+的无条件断言。MB9 仍不关闭：两条管线的真实 TGV 自适应流线未通过
+原比较器的点数／范围条件。全链折线距离见 §13.81；同相位场量和
+修订版恒速跨分区证据见 §13.64–13.71。原数值门槛、积分设置、
+失败回执均未改变。
+
+### 13.83 流线参考轨迹与显示折线的误差分解
+
+沿用 §13.60 两份第 2 步冻结速度场、原种子和 long double RK4。
+[密集弧长参考](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/probe_dense_arc_reference.cpp)
+按每条 8,193 个共同弧长位置保存；65,536 和 262,144 积分步的
+终点都与原独立参考记录逐值相同。全曲线步长细化最大变化
+`2.44e-12`；用两份速度输入分别生成的参考，在共同弧长位置的
+最大坐标差为 `1.75e-13`。
+
+对每条实际显示曲线按精确种子和初始方向匹配自身冻结场参考，
+分别计算已输出顶点到参考折线的最近距离，以及参考折线到实际
+显示折线的单向最大距离。两端实际顶点最大偏离均为
+`1.16e-6`；参考到显示折线的最大距离均落在
+`[0.0029852, 0.0029862]`。前者不等于同弧长坐标误差；
+后者计入显示顶点之间的直线段。在这个案例上，两者相差超过三个
+数量级，说明显示采样间距和直线连接是图中间偏差的主要贡献。
+这不证明实际自适应积分误差为零，也不推出其他工况可用同一容差。
+见[逐轨迹分析](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/dense-arc-reference-report.json)
+和[复现脚本](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/compare_dense_arc_reference.py)。
+
+仅复用本地冻结证据，未运行平台或修改积分器、输出和任何验收门槛。
+原严格比较仍不通过；当前需要用户选择是保留原采样判据并审阅
+可复现积分方案，还是区分拓扑、同坐标场量及显示折线的检查。
+
+### 13.84 保留 Cash–Karp 公式的固定弧长敏感性
+
+[独立主机探针](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/probe_fixed_cash_karp.cpp)
+使用现有 `cash_karp_step`、相同三线性速度求值及两份冻结场。
+在探针内用固定弧长步覆盖 `2π`，保留 16 个种子的正反向，共
+32 条轨迹；按共同的 257 个弧长位置对照 §13.83 参考。
+这是用来审阅可复现方案的扫描，不是生产积分器修改。
+
+| 每条步数 | 最大嵌入局部误差估计 | 对独立参考最大坐标误差 | 同主机两份速度输入最大差 |
+|---:|---:|---:|---:|
+| 512 | 2.72e-9 | 2.39e-7 | 2.94e-13 |
+| 2,048 | 5.23e-11 | 6.09e-9 | 2.08e-13 |
+| 8,192 | 3.15e-12 | 3.30e-10 | 5.03e-13 |
+| 16,384 | 7.95e-13 | 6.03e-11 | 7.08e-13 |
+
+扫描中所有共同步长下，两份输入在同一主机的差始终小于 `1e-12`，
+但对独立参考的最大误差是另一项。若另外要求真实轨迹的全程
+参考误差小于 `2e-10`，所测档位首次满足的是 16,384 步，
+步长 `h/512` 小于既有最小步长 `0.01h`，工作步数约为原
+诊断自适应平均的 140 倍。这不是对原门槛的重新定义、最优步长
+结论或耗时预报；共同步序的 CUDA／DCU 舍入行为也尚未由本探针验证。
+见[各档原始误差](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/fixed-cash-karp-scan-report.json)。
+
+不建议将高密度固定积分当成不改变默认行为的跨平台修补。
+待用户选择之后，再决定是保留判据并设计可复现数值／输出，还是按
+拓扑、同坐标场量、显示形状分项验收。未提交平台作业、未改生产代码。
+
+### 13.85 真实流线按出图移植验收
+
+用户确认 MB9 只验收实际流线的可视化移植：JPEG 有有效流线与速度色标，
+目视无明显缺线、异常断裂、跳线或错色。不再以 NVIDIA/DCU 的自适应
+采样点数、坐标范围或着色极值差作为本项放行门槛。§13.67、§13.68
+保留原比较器失败记录，不改写为数值通过；无需再做固定步序跨平台回放。
+同相位 Q／截面场量及恒速跨分区解析检查仍按原门槛执行。
+
+复看现有 `32³` TGV 的第 0、2 步 `800×600` 瞬时流线 JPEG，覆盖
+[标准设备单卡](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/tgv-standard-np1-hsa-table-rank-diag/outdat/new/render_products/instantaneous-lines/)、
+[标准设备双卡](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/tgv-standard-np2-hsa-table-rank-diag/outdat/new/render_products/instantaneous-lines/)、
+[设备几何直连单卡](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/tgv-direct-np1-hsa-table-rank-diag/outdat/new/render_products/instantaneous-lines/)和
+[设备几何直连双卡](../results/dcu_mb9_715ff6f/dcu-approved-postprocess-repair/tgv-direct-np2-hsa-table-rank-diag/outdat/new/render_products/instantaneous-lines/)，
+共 8 张；第 2 步同时对照[本地 NVIDIA 图](../results/dcu_mb9_715ff6f/native-approved-postprocess-matrix/)。
+两条管线和单／双卡的流线整体形状与速度着色一致，未见上述明显异常。
+第 2 步涡心处的深蓝重叠在 NVIDIA 对照中也存在。该 TGV 图不用于
+证明跨分区轨迹；跨分区能力由独立恒速解析用例验证。
+
+以此关闭原定代表性小网格 MB9 移植范围。Q、截面、壁面、观测隔离和
+传输记录复用已完成的真机证据，不外推到生产规模或其他未测工况。
+未改代码、数值设置或输出，未重编译、提交平台任务或重跑算例。
+
+### 13.86 六组冻结产物的离线复核
+
+[离线检查器](../tests/gpu_validation/check_cpp_mb9_catalog.py)新增
+`--visual-streamlines`，只免除跨后端真实流线离散几何及着色极值的
+数值比较。仍检查清单、完整步相位、设备身份、实际非空 JPEG 和几何、
+显式回读计数及观察开关一致性。目视结论单独见 §13.85；工具不代替目视。
+不加此参数时，标准设备双卡仍在第 2 步流线范围差 `1.0986e-8` 处失败。
+
+按[参考矩阵](../results/dcu_mb9_715ff6f/native-approved-postprocess-matrix/reference-manifest.json)
+复核 4 组 TGV 和 2 组槽道，六组开／关观测各有 15 个逐值相同的权威终态
+数据集；两组槽道各另有 80 个逐值相同的统计数据集。同相位 TGV Q／截面
+最大缩放差 `4.44e-16`、槽道壁面压力 `6.59e-16`。双卡 Viskores 设备指针
+与恒速 16 次跨分区日志见 §13.9 和 §13.71；传输及显存采样见 §13.77、
+§13.78 和 §13.82。重新读取原始 HDF5、收据和 HIP/HSA 账本，§13.82 的
+汇总可逐字节重现。
+
+从仓库根目录复核标准设备双卡一组（其余按参考矩阵替换目录、rank 数、管线；
+直连单卡关闭目录为 `tgv-direct-empty-catalog-traffic-control`，槽道用
+对应 `-wall-tex-off/on` 且不需要 `--visual-streamlines`）：
+
+```bash
+base=results/dcu_mb9_715ff6f
+cases=$base/dcu-approved-postprocess-repair
+ref=$(jq -er '.[1].new_reference' "$base/native-approved-postprocess-matrix/reference-manifest.json")
+python3 tests/gpu_validation/check_cpp_mb9_catalog.py \
+  "$cases/tgv-standard-np2-product-diag-off" "$cases/tgv-standard-np2-product-diag-on" \
+  --backend gpufusion --ranks 2 --pipeline standard-device --reference "$ref" --visual-streamlines
+```
+
+本次只更新离线验证工具和记录，不修改生产源码或启动新算例。

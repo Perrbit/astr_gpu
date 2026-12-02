@@ -7,6 +7,7 @@
 #include "insitu_device_array.h"
 #include "insitu_device_geometry.h"
 #include "insitu_device_curve_trace.h"
+#include "insitu_uniform_trace_grid.h"
 #include <viskores/cont/Algorithm.h>
 #include <viskores/cont/ArrayHandleIndex.h>
 #include <viskores/cont/CellSetSingleType.h>
@@ -14,7 +15,6 @@
 #include <viskores/cont/Invoker.h>
 #include <viskores/cont/RuntimeDeviceTracker.h>
 #include <viskores/filter/flow/worklet/Field.h>
-#include <viskores/filter/flow/worklet/GridEvaluators.h>
 #include <mpi.h>
 #include <array>
 #include <vector>
@@ -542,7 +542,7 @@ inline DeviceStreamlines trace_partition_device(
   auto& physical_owner=std::get<3>(prepared);
   viskores::cont::Invoker invoke(viskores::cont::DeviceAdapterTagCuda{});
   using Field=viskores::worklet::flow::VelocityField<FieldArray>;
-  using Grid=std::conditional_t<Physical,PhysicalTraceGrid,viskores::worklet::flow::GridEvaluator<Field>>;
+  using Grid=std::conditional_t<Physical,PhysicalTraceGrid,UniformTraceGrid<Field>>;
   const auto make_grid=[&](const Field& field)->Grid {
     if constexpr(Physical) return Grid(*physical_owner,field);
     else return Grid(grid,field);

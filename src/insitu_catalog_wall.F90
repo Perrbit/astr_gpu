@@ -21,7 +21,8 @@ module insitu_catalog_wall
   use insitu_products_gpu, only: catalog_wall_gpu_supported,begin_catalog_wall_gpu,end_catalog_wall_gpu,catalog_wall_line_gpu
   use insitu_products_gpu, only: catalog_sbli_wall_gpu_supported,capture_catalog_sbli_wall_gpu
   use index_slice_gpu, only: validate_index_slice_transport
-#elif defined(ASTR_GPU_CPP)
+#endif
+#ifdef ASTR_GPU_CPP
   use insitu_wall_runtime_cpp, only: catalog_wall_gpu_supported=>catalog_wall_cpp_supported, &
     begin_catalog_wall_gpu=>begin_catalog_wall_cpp,end_catalog_wall_gpu=>end_catalog_wall_cpp, &
     catalog_wall_line_gpu=>catalog_wall_line_cpp,catalog_sbli_wall_gpu_supported=>catalog_sbli_wall_cpp_supported, &

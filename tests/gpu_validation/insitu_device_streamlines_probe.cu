@@ -1,4 +1,4 @@
-#include "insitu_device_streamlines.h"
+#include "insitu_streamlines_probe_trace.h"
 #include <viskores/cont/Initialize.h>
 #include <viskores/cont/cuda/internal/CudaAllocator.h>
 #include <cstdio>
@@ -180,14 +180,14 @@ __global__ void inspect_resident(const astr_insitu::TraceVertex* points,const vi
   if(!isfinite(worst)) worst=INFINITY;
   atomicMax(error,static_cast<unsigned long long>(__double_as_longlong(worst)));
 }
-template<class V,class C>
-void explicit_traces(const V& vectors,const C* coordinates,const viskores::Id3& extent,
+void explicit_traces(const astr_insitu::SampleVectorComponents& vectors,
+    const astr_insitu::ProbeTraceCoordinates* coordinates,const viskores::Id3& extent,
     const viskores::Id3& offset,int axis,int rank) {
   const double pi=std::acos(-1.),h=2.*pi/32.;
   astr_insitu::TraceConfiguration settings{.1*h,.01*h,.5*h,1e-8,pi,100000,0};
   auto execute=[&](const astr_insitu::TraceConfiguration* parameters) {
-    return astr_insitu::trace_tgv_device(vectors,vectors,extent,offset,MPI_COMM_WORLD,
-      64*1024*1024,true,axis,false,false,32,true,coordinates,1.,"line16",viskores::Id3(32),true,nullptr,parameters);
+    return astr_insitu::trace_probe(vectors,coordinates,extent,offset,
+      {true,axis,false,true,true,"line16",parameters});
   };
   const auto legacy=execute(nullptr),equivalent=execute(&settings);
   if(legacy.final_state.size()!=equivalent.final_state.size())
@@ -281,8 +281,8 @@ int run(int argc,char** argv,int rank,int ranks) {
       throw std::runtime_error("Explicit RK45 diagnostic requires constant resident line16 inputs");
     explicit_traces(vectors,mapping?&physical:nullptr,extent,offset,axis,rank);
   }
-  auto geometry=astr_insitu::trace_tgv_device(vectors,vectors,extent,offset,MPI_COMM_WORLD,
-    64*1024*1024,constant,axis,forward_only,false,32,resident,mapping?&physical:nullptr,1.,seed_layout);
+  auto geometry=astr_insitu::trace_probe(vectors,mapping?&physical:nullptr,extent,offset,
+    {constant,axis,forward_only,resident,false,seed_layout});
   double error=interpolation_error;long long vertices=0,segments=geometry.segments.size();
   std::vector<int> seed_starts(geometry.particles,0);
   if(resident && geometry.resident_geometry.GetNumberOfCoordinateSystems()) {
@@ -332,7 +332,15 @@ int run(int argc,char** argv,int rank,int ranks) {
     const auto& s=geometry.final_state[i];
     for(int d=0;d<6;++d) if(!std::isfinite(s[d])) throw std::runtime_error("nonfinite particle state");
     if(constant && i<16) {
-      if(s.status!=astr_insitu::TraceLength) throw std::runtime_error("constant forward trace unfinished");
+      if(s.status!=astr_insitu::TraceLength) {
+        std::fprintf(stderr,
+          "CONSTANT_TRACE_FAILURE rank=%d particle=%d status=%d steps=%d "
+          "point=(%.17g,%.17g,%.17g) length=%.17g target=%.17g "
+          "suggested=%.17g minimum=%.17g error=%.17g subminimum=%d\n",
+          rank,i,s.status,s.steps,s[0],s[1],s[2],s[4],geometry.maximum_length,
+          s[3],geometry.minimum_step,s[5],int(geometry.subminimum_stop[i]));
+        throw std::runtime_error("constant forward trace unfinished");
+      }
       error=std::max(error,std::abs(s[axis]-3*pi/2.));error=std::max(error,std::abs(s[4]-pi));
     }
   }

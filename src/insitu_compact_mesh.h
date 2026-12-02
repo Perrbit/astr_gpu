@@ -60,9 +60,14 @@ void end_runtime_index_group();
 DeviceMesh build_runtime_physical_mesh(const RuntimeProductView&,std::int64_t,Real,const int*,int,const int*,const int*,
   const int*,Real*,Real*,const Real*,std::int64_t,std::int64_t,int=0);
 viskores::cont::DataSet clip_runtime_device_mesh(viskores::cont::DataSet,const RuntimeProductView&,int=3);
-double runtime_product_clock();
+struct RuntimeProductStamp {
+  double mpi_seconds=-1.;
+  std::int64_t unix_ns=0;
+};
+RuntimeProductStamp runtime_product_clock();
 void prepare_runtime_product_allocations(const RuntimeProductView&,int,std::int64_t);
-int publish_runtime_product(const char*,const char*,const char*,int,std::int64_t,Real,RuntimeProductView&,DeviceMesh,std::string,double);
+int publish_runtime_product(const char*,const char*,const char*,int,std::int64_t,Real,RuntimeProductView&,DeviceMesh,
+  std::string,RuntimeProductStamp);
 void clear_runtime_compatible_geometry();
 std::shared_ptr<CompactMesh> retained_runtime_geometry();
 struct StreamlineView {
