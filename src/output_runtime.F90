@@ -538,7 +538,7 @@ contains
 
   logical function standalone_grid_resource_case()
     standalone_grid_resource_case=lreadgrid.and.trim(flowtype)/='bl'.and. &
-      (trim(flowtype)=='tgv'.or.new_form_physical_boundary_case())
+      (trim(flowtype)=='tgv'.or.trim(flowtype)=='channel'.or.new_form_physical_boundary_case())
   end function
 
   subroutine check_capability()

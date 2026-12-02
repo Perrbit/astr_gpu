@@ -254,10 +254,10 @@ def validate_frame(frame, geometry_path, geometry_fingerprint, segment_fingerpri
     selection = derived_selection(rows[4]) if derived else ()
     step, time = int(rows[1].split()[0]), float(rows[1].split()[1])
     components, units = int(rows[2].split()[0]), rows[2].split()[1]
-    byte_counts = tuple(int(n) for n in rows[3].split())
+    field_bytes, download_bytes = map(int, rows[3].split())
     if (step != int(frame.name[4:]) or not math.isfinite(time) or time < 0 or
             components not in (6, 12) or units not in ("dimensionless", "si") or
-            (components == 12 and units != "si") or min(byte_counts) < 0):
+            (components == 12 and units != "si") or min(field_bytes, download_bytes) < 0):
         raise ValueError("invalid archive FRAME identity")
     fields = tuple(FIELDS if components == 6 else AIR5_FIELDS)+tuple(DERIVED_NAMES[n-1] for n in selection)
     root = ET.Element("Root")
@@ -315,8 +315,9 @@ def validate_frame(frame, geometry_path, geometry_fingerprint, segment_fingerpri
             signature.append((label, int(meta[0]), tuple(int(n) for n in meta[5:])))
             grid_xml(parent, frame.name if volume else label, meta, fields, frame.name,
                      label + "/" if label else "", units)
-        if byte_counts[0] != expected_bytes or byte_counts[1] not in (0, expected_bytes):
-            raise ValueError("FRAME field/download byte counts disagree with layout")
+        # The archive layout defines field bytes; transport may also copy halos.
+        if field_bytes != expected_bytes:
+            raise ValueError("FRAME field byte count disagrees with layout")
     return step, time, (components, units, tuple(signature), selection), root[0], scan_bytes
 
 

@@ -120,16 +120,27 @@ def validate_bundle(batch):
 
 
 def validate_units(input_path, units):
-    records = []
-    for line in small_text(input_path).splitlines():
-        data = line.split("#", 1)[0].split("!", 1)[0].strip()
-        if data:
-            records.append(data)
-        if len(records) == 4:
-            break
-    if len(records) != 4:
-        raise ValueError("cannot identify the frozen input nondimen flag")
-    flag = re.split(r"[,\s]+", records[3], maxsplit=1)[0].lower().strip(".")
+    source = small_text(input_path)
+    unquoted = re.sub(r"""'(?:''|[^'])*'|"(?:[^"]|"")*"|![^\n]*""", " ", source)
+    if unquoted.lstrip().startswith("&"):
+        groups = re.findall(r"&physics\b([^&/]*)(?:/|&end\b)", unquoted, flags=re.I)
+        if len(groups) != 1:
+            raise ValueError("cannot identify the frozen input physics group")
+        values = re.findall(r"(?:^|[\s,])nondimen\s*=\s*([^\s,]+)", groups[0], flags=re.I)
+        if len(values) != 1:
+            raise ValueError("cannot identify the frozen input nondimen flag")
+        flag = values[0].lower().strip(".")
+    else:
+        records = []
+        for line in source.splitlines():
+            data = line.split("#", 1)[0].split("!", 1)[0].strip()
+            if data:
+                records.append(data)
+            if len(records) == 4:
+                break
+        if len(records) != 4:
+            raise ValueError("cannot identify the frozen input nondimen flag")
+        flag = re.split(r"[,\s]+", records[3], maxsplit=1)[0].lower().strip(".")
     if flag not in {"t", "true", "f", "false"}:
         raise ValueError("invalid frozen input nondimen flag")
     if (flag in {"t", "true"}) != (units == "dimensionless"):

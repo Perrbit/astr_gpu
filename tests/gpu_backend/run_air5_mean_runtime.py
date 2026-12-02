@@ -17,7 +17,8 @@ BASE = ['src/astr_precision.F90', 'src/constdef.F90', 'src/mean_statistics_math.
         'src/chemistry_air5_data.F90', 'src/chemistry_core.F90', 'src/chemistry_properties.F90']
 GPU = ['src_gpu/chemistry_core_gpu.cuf', 'src_gpu/chemistry_flow_state_gpu.cuf', 'src_gpu/chemistry_transport_gpu.cuf']
 FILES = BASE + GPU + ['src/chemistry_pure_vt_body.inc', 'src/chemistry_vibrational_difference_body.inc',
-    'src/checkpoint_state_io.F90', 'src_gpu/chemistry_monitor_gpu.cuf', 'src_gpu/chemistry_statistics_runtime.F90',
+    'src/astr_precision_mpi.F90', 'src/parallel_slab_io.F90', 'src/checkpoint_state_io.F90',
+    'src_gpu/chemistry_monitor_gpu.cuf', 'src_gpu/chemistry_statistics_runtime.F90',
     'src_gpu/chemistry_statistics.cu', 'src_gpu/chemistry_statistics.h', 'src_gpu/chemistry_statistics.F90',
     'src_gpu/chemistry_properties_math.cuh', 'src_gpu/chemistry_air5_data.h', 'src_gpu/device_state.h',
     'src_gpu/device_state.F90', 'src_gpu/device_state.cu', 'src_gpu/device_state_internal.cuh',
@@ -42,7 +43,8 @@ def build_reference(output, compiler, hdf5):
     work.mkdir()
     flags = [compiler, '-O2', '-Mpreprocess', '-Mextend', '-cuda', '-gpu=rdc,maxregcount:128',
              '-D_CUDA', '-DASTR_MEAN_RUNTIME_REFERENCE', '-I' + str(source / 'src'), '-I' + str(hdf5 / 'include')]
-    names = BASE + GPU + ['src/checkpoint_state_io.F90', 'tests/gpu_backend/air5_mean_runtime_storage.F90',
+    names = BASE + GPU + ['src/astr_precision_mpi.F90', 'src/parallel_slab_io.F90', 'src/checkpoint_state_io.F90',
+                         'tests/gpu_backend/air5_mean_runtime_storage.F90',
                          'src_gpu/chemistry_monitor_gpu.cuf', 'tests/gpu_backend/air5_mean_runtime_probe.F90']
     commands, objects = [], []
     for n, name in enumerate(names):

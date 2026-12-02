@@ -48,7 +48,8 @@ if(NOT ASTR_NUMERICAL_PRECISION STREQUAL "fp32")
   target_compile_definitions(astr_backend_air5_monitor PRIVATE ASTR_GPU_CPP)
   target_link_libraries(astr_backend_air5_monitor PRIVATE astr_device_state MPI::MPI_Fortran)
   add_executable(astr_backend_air5_mean_runtime EXCLUDE_FROM_ALL air5_mean_runtime_storage.F90
-    ${CMAKE_SOURCE_DIR}/src/checkpoint_state_io.F90 ${CMAKE_SOURCE_DIR}/src_gpu/chemistry_statistics_runtime.F90
+    ${CMAKE_SOURCE_DIR}/src/parallel_slab_io.F90 ${CMAKE_SOURCE_DIR}/src/checkpoint_state_io.F90
+    ${CMAKE_SOURCE_DIR}/src_gpu/chemistry_statistics_runtime.F90
     air5_mean_runtime_probe.F90)
   set_target_properties(astr_backend_air5_mean_runtime PROPERTIES POSITION_INDEPENDENT_CODE YES CUDA_RESOLVE_DEVICE_SYMBOLS ON
     BUILD_RPATH "${CMAKE_Fortran_IMPLICIT_LINK_DIRECTORIES}" LINKER_LANGUAGE CUDA
@@ -56,7 +57,8 @@ if(NOT ASTR_NUMERICAL_PRECISION STREQUAL "fp32")
   target_include_directories(astr_backend_air5_mean_runtime BEFORE PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/air5_mean_runtime_modules" ${HDF5_INCLUDE_DIRS})
   target_link_libraries(astr_backend_air5_mean_runtime PRIVATE astr_device_state astr_backend_precision MPI::MPI_Fortran ${HDF5_Fortran_LIBRARIES})
   add_executable(astr_backend_air5_restart_geometry EXCLUDE_FROM_ALL
-    "${CMAKE_SOURCE_DIR}/src/checkpoint_state_io.F90" air5_restart_geometry_probe.F90)
+    "${CMAKE_SOURCE_DIR}/src/parallel_slab_io.F90" "${CMAKE_SOURCE_DIR}/src/checkpoint_state_io.F90"
+    air5_restart_geometry_probe.F90)
   set_target_properties(astr_backend_air5_restart_geometry PROPERTIES POSITION_INDEPENDENT_CODE YES CUDA_RESOLVE_DEVICE_SYMBOLS ON
     BUILD_RPATH "${CMAKE_Fortran_IMPLICIT_LINK_DIRECTORIES}" LINKER_LANGUAGE Fortran
     Fortran_MODULE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/air5_restart_geometry_modules")

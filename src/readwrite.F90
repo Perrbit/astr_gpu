@@ -1867,16 +1867,22 @@ module readwrite
   !+-------------------------------------------------------------------+
   subroutine writegrid(gridh5file)
     !
-    use commvar,   only : im,jm,km
+    use commvar,   only : im,jm,km,ia,ja,ka
     use commarray, only : x
+    use parallel,  only : ig0,jg0,kg0
     use hdf5io
     !
     character(len=*),intent(in) :: gridh5file
+    integer :: ix,jy,kz
     !
+    ! Let the next rank write the shared face, but retain the global end plane.
+    ix=im-merge(1,0,ig0+im<ia)
+    jy=jm-merge(1,0,jg0+jm<ja)
+    kz=km-merge(1,0,kg0+km<ka)
     call h5io_init(gridh5file,mode='write')
-    call h5write(varname='x',var=x(0:im,0:jm,0:km,1),mode='h5')
-    call h5write(varname='y',var=x(0:im,0:jm,0:km,2),mode='h5')
-    call h5write(varname='z',var=x(0:im,0:jm,0:km,3),mode='h5')
+    call h5write(varname='x',var=x(0:ix,0:jy,0:kz,1),mode='h5')
+    call h5write(varname='y',var=x(0:ix,0:jy,0:kz,2),mode='h5')
+    call h5write(varname='z',var=x(0:ix,0:jy,0:kz,3),mode='h5')
     call h5io_end
     !
   end subroutine writegrid

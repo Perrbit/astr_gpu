@@ -173,6 +173,42 @@ def test_dry_run_and_explicit_repair(segment):
     stable = {name: (segment / name).read_bytes() for name in repair.INDEX_NAMES}
     repair.repair_segment(segment, publish=True)
     assert all((segment / name).read_bytes() == data for name, data in stable.items())
+
+
+def test_repair_volume_with_halo_download(tmp_path):
+    segment = make_segment(tmp_path, 6, [])
+    frame = segment / "step000000000004"
+    declaration = frame / "FRAME"
+    lines = declaration.read_text().splitlines()
+    field_bytes, _ = map(int, lines[-1].split())
+    # Two y slabs, each with five halo cells on both ends of every axis.
+    lines[-1] = f"{field_bytes} {2 * 19 * 14 * 15 * 6 * 8}"
+    declaration.write_text("\n".join(lines) + "\n")
+    reseal(frame)
+
+    before = snapshot(segment.parent)
+    assert repair.repair_segment(segment)["frames"] == 3
+    assert snapshot(segment.parent) == before
+
+
+def test_repair_volume_uses_frozen_physics_namelist(tmp_path):
+    segment = make_segment(tmp_path, 6, [])
+    source = segment / "input.txt"
+    case = """
+! nondimen = .false. is not an assignment.
+&case_options
+  flowtype = 'tgv'
+/
+&physics
+  NONDIMEN = .true., diffterm = .true.
+/
+"""
+    source.write_text(case)
+    assert repair.repair_segment(segment)["frames"] == 3
+
+    source.write_text(case.replace("NONDIMEN = .true.", "NONDIMEN = .false."))
+    with pytest.raises(ValueError, match="unit declaration"):
+        repair.repair_segment(segment)
     assert sum(p.stat().st_size for p in segment.parent.rglob("*") if p.is_file()) < 4 * 1024**2
 
 
@@ -262,6 +298,7 @@ def test_derived_layout_change_not_silently_joined(tmp_path):
 
 
 @pytest.mark.parametrize("defect", ["incomplete", "crc", "resource", "clock", "fp32", "external", "units", "byte_count",
+                                  "negative_download",
                                   "nonscalar_attribute", "vlen_attribute", "virtual"])
 def test_invalid_frame_never_replaces_indexes(segment, defect):
     frame = segment / "step000000000004"
@@ -273,9 +310,10 @@ def test_invalid_frame_never_replaces_indexes(segment, defect):
     elif defect == "resource":
         with (segment.parent / "resources/data.h5").open("ab") as handle:
             handle.write(b"corrupted")
-    elif defect == "byte_count":
+    elif defect in ("byte_count", "negative_download"):
         lines = (frame / "FRAME").read_text().splitlines()
-        lines[-1] = "1 1"
+        field_bytes, _ = lines[-1].split()
+        lines[-1] = "1 1" if defect == "byte_count" else f"{field_bytes} -1"
         (frame / "FRAME").write_text("\n".join(lines) + "\n")
         reseal(frame)
     else:
