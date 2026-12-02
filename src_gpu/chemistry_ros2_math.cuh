@@ -34,17 +34,17 @@ __device__ inline int ros2_fixed_step(double rho,const double momentum[3],double
     if(compensation) for(int v=0;v<6;++v) if(!finite(compensation[v])) return nonfinite;
     if(!finite(step)||step<=0) return invalid_timestep;
     if(mode==frozen) return validate_ros2_candidate(rho,momentum,q5,state);
-    double source[6],jacobian[36],progress[12],matrix[36],lu[36],stage[6],stage_source[6],k1[6],k2[6],rhs[6],carry[6];
+    double source[6],jacobian[36],progress[12],lu[36],stage[6],stage_source[6],k1[6],k2[6],rhs[6],carry[6];
     int pivots[6];
     int status=instantaneous_source<true>(rho,momentum,q5,state,source,jacobian,progress,mode);
     rhs_evaluations=1;jacobian_evaluations=1;
     if(status!=ok) return status;
     retryable=true;
     for(int row=0;row<6;++row) {
-        for(int col=0;col<6;++col) matrix[row+6*col]=-step*ros2_gamma*jacobian[row+6*col];
-        matrix[row+6*row]+=1.;rhs[row]=step*ros2_gamma*source[row];
+        for(int col=0;col<6;++col) lu[row+6*col]=-step*ros2_gamma*jacobian[row+6*col];
+        lu[row+6*row]+=1.;rhs[row]=step*ros2_gamma*source[row];
     }
-    status=lu_factor_6(matrix,lu,pivots);
+    status=lu_factor_6_in_place(lu,pivots);
     if(status!=ok) return status;
     status=lu_solve_6(lu,pivots,rhs,k1);
     if(status!=ok) return status;

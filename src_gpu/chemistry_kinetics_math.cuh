@@ -253,13 +253,13 @@ __device__ inline double activity_index(double rho,const double state[6],double 
     return index;
 }
 
-__device__ inline int lu_factor_6(const double matrix[36],double lu[36],int pivots[6])
+__device__ inline int lu_factor_6_in_place(double lu[36],int pivots[6])
 {
     double scale[6];
     for(int row=0;row<6;++row) {
         pivots[row]=row;double row_max=0;
         for(int col=0;col<6;++col) {
-            const double value=matrix[row+6*col];lu[row+6*col]=value;
+            const double value=lu[row+6*col];
             if(!finite(value)) return nonfinite;
             row_max=fmax(row_max,fabs(value));
         }

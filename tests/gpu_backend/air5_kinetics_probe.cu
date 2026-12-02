@@ -33,7 +33,8 @@ __global__ void evaluate(int n,const double *input,int mode,double *output,int *
     for(int j=0;j<2;++j) { out[76+j]=d.energy[j];out[78+j]=d.temperatures[j]; }
     if(st[2]==0) out[89]=activity_index(x[0],x+5,1.e-10,d,out+80);
     int pivots[6]={-1,-1,-1,-1,-1,-1};
-    st[3]=lu_factor_6(x+11,out+90,pivots);
+    for(int j=0;j<36;++j) out[90+j]=x[11+j];
+    st[3]=lu_factor_6_in_place(out+90,pivots);
     for(int j=0;j<6;++j) st[5+j]=pivots[j]+1;
     if(st[3]==0) st[4]=lu_solve_6(out+90,pivots,x+47,out+126);
 }
