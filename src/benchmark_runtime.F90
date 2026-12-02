@@ -29,10 +29,8 @@ contains
     if(status==0.and.len_trim(value)>0) then
       read(value,*,iostat=status) options
       if(status/=0.or.options(1)<0.or.options(2)<=0) options=-1
-#ifdef ASTR_GPU_CPP
-      if(.not.use_gpu) options=-1
-#else
-      options=-1
+#ifndef ASTR_GPU_CPP
+      if(use_gpu) options=-1
 #endif
     elseif(status/=0.and.status/=1) then
       options=-1
@@ -42,7 +40,7 @@ contains
     call MPI_Allreduce(options,high,2,MPI_INTEGER,MPI_MAX,MPI_COMM_WORLD,ierr)
     if(ierr/=MPI_SUCCESS) call MPI_Abort(MPI_COMM_WORLD,ierr,ignored)
     if(any(low<0).or.any(low/=high)) then
-      print *, 'ASTR_BENCHMARK_WALL_WINDOW requires matching warmup,timed steps and C++ GPU execution'
+      print *, 'ASTR_BENCHMARK_WALL_WINDOW requires matching warmup,timed steps and CPU or C++ GPU execution'
       call MPI_Abort(MPI_COMM_WORLD,1,ignored)
     endif
     window_steps=low

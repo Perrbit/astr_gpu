@@ -113,8 +113,16 @@ def word_real(word,width):
     return float(struct.unpack('<f' if width==4 else '<d',raw[:width])[0])
 
 
-def read_checkpoint(case,step):
-    source=case/'outdat/output/checkpoints'/f'step{step:012d}'/'state.h5'
+def check_periodic_axes(coordinates, shape, source):
+    for axis,line in enumerate(coordinates):
+        tolerance=32*np.finfo(line.dtype).eps*max(1,float(np.max(np.abs(line))))
+        expected=np.linspace(0,2*np.pi,shape[axis]+1)
+        if line.shape!=expected.shape or not np.allclose(line,expected,rtol=0,atol=tolerance):
+            raise ValueError(f'Not the admitted uniform 2pi grid, axis {axis}: {source}')
+
+
+def read_periodic_checkpoint(output,step):
+    source=output/'checkpoints'/f'step{step:012d}'/'state.h5'
     with h5py.File(source) as f:
         identity=f['identity'][:]
         width=int(f['numerical_kind_bytes'][0])
@@ -129,21 +137,22 @@ def read_checkpoint(case,step):
             velocity[component]=momentum/density
         total_energy=np.asarray(f['q0005'][selection],dtype=np.float64)
         info=dict(source=str(source),source_bytes=source.stat().st_size,precision_bytes=width,
-            step=step,native_time=word_real(identity[9],width),nominal_time=step*.00025,
+            step=step,native_time=word_real(identity[9],width),
             native_dt=word_real(identity[10],width),shape_xyz=list(density.shape),
             rho_min=float(density.min()),rho_mean=float(density.mean()),
             total_energy_mean=float(total_energy.mean()),
             velocity_means=np.mean(velocity,axis=(1,2,3)).tolist())
     if not np.isfinite(density).all() or np.any(density<=0) or not np.isfinite(velocity).all():
         raise ValueError(f'Invalid stored state: {source}')
-    with h5py.File(case/'outdat/output/resources/geometry.h5') as f:
+    with h5py.File(output/'resources/geometry.h5') as f:
         coordinates=(f['q0001'][0,0,:],f['q0002'][0,:,0],f['q0003'][:,0,0])
-        for axis,line in enumerate(coordinates):
-            tolerance=32*np.finfo(line.dtype).eps*max(1,float(np.max(np.abs(line))))
-            expected=np.linspace(0,2*np.pi,len(line))
-            if not np.allclose(line,expected,rtol=0,atol=tolerance):
-                raise ValueError(f'Not the admitted uniform 2pi grid, axis {axis}: {source}')
+        check_periodic_axes(coordinates,density.shape,source)
     return density,velocity,info
+
+
+def read_checkpoint(case,step):
+    density,velocity,info=read_periodic_checkpoint(case/'outdat/output',step)
+    return density,velocity,dict(info,nominal_time=step*.00025)
 
 
 def band_summary(energy,n):

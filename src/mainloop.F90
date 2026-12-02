@@ -77,10 +77,7 @@ module mainloop
     use commarray,only: x
     use userdefine, only: udf_setup_before_comp
     use benchmark_runtime, only: begin_complete_step_timing,end_complete_step_timing, &
-                                insitu_clock,report_insitu_timing
-#ifdef ASTR_GPU_CPP
-    use benchmark_runtime, only: benchmark_window_due,benchmark_mark_window
-#endif
+                                insitu_clock,report_insitu_timing,benchmark_window_due,benchmark_mark_window
     use insitu_session, only: sample_insitu_step,finish_insitu,begin_insitu
     use insitu_catalog_m12, only: finish_catalog_m12_diagnostics
 #ifdef COMB
@@ -94,7 +91,7 @@ module mainloop
     ! local data
     real(clock_kind) :: time_beg,time_next_step
     real(real_kind) :: crange,completed_step_dt,next_dt,step_start_time
-    integer :: hours,minus,secod,n,i,ios,j,k
+    integer :: hours,minus,secod,n,i,ios,j,k,tgv_diagnostic_interval,channel_diagnostic_interval
     logical,save :: firstcall = .true.
     logical :: lfex,control_ok,control_changed,mean_write_due
     character(512) :: control_message
@@ -165,11 +162,12 @@ module mainloop
     call begin_insitu(nstep,time)
     call report_insitu_timing('insitu_initialization_inclusive',phase_started,nstep)
     call initial_output_runtime(loop_counter,rkfirst_pending)
+    call configure_completed_diagnostics(tgv_diagnostic_interval,channel_diagnostic_interval)
+    if(tgv_diagnostic_interval>0) call sample_completed_tgv(tgv_diagnostic_interval)
+    if(channel_diagnostic_interval>0) call sample_completed_channel(channel_diagnostic_interval)
 
     window_started=insitu_clock()
-#ifdef ASTR_GPU_CPP
     if(benchmark_window_due(0_int64)) call mark_wall_window(0_int64)
-#endif
     do while(.not.run_is_finished(int(nstep,int64),time))
 
       iteration_started=insitu_clock()
@@ -334,10 +332,10 @@ module mainloop
       phase_started=insitu_clock()
       call completed_output_runtime(completed_step_dt,loop_counter,rkfirst_pending)
       call report_insitu_timing('completed_output_inclusive',phase_started,nstep)
+      if(tgv_diagnostic_interval>0) call sample_completed_tgv(tgv_diagnostic_interval)
+      if(channel_diagnostic_interval>0) call sample_completed_channel(channel_diagnostic_interval)
       call report_insitu_timing('completed_step_inclusive',iteration_started,nstep)
-#ifdef ASTR_GPU_CPP
       if(benchmark_window_due(int(nstep,int64)-nstep0)) call mark_wall_window(int(nstep,int64)-nstep0)
-#endif
       !
     enddo
     call report_insitu_timing('completed_window',window_started,nstep)
@@ -372,15 +370,17 @@ module mainloop
     ! call errest
     !
   contains
-#ifdef ASTR_GPU_CPP
     subroutine mark_wall_window(step)
       integer(int64),intent(in) :: step
+#ifdef ASTR_GPU_CPP
       integer :: status,ignored
-      status=device_state_synchronize(cpp_device_context())
-      if(status/=0) call MPI_Abort(MPI_COMM_WORLD,status,ignored)
+      if(use_gpu) then
+        status=device_state_synchronize(cpp_device_context())
+        if(status/=0) call MPI_Abort(MPI_COMM_WORLD,status,ignored)
+      endif
+#endif
       call benchmark_mark_window(step)
     end subroutine
-#endif
     subroutine select_next_dt()
 #ifdef ASTR_GPU_CPP
       if(use_gpu) then
@@ -406,6 +406,124 @@ module mainloop
       deltat=next_dt
     end subroutine
   end subroutine steploop
+
+  subroutine configure_completed_diagnostics(tgv,channel)
+    use mpi, only: MPI_COMM_WORLD,MPI_INTEGER,MPI_Bcast,MPI_Abort
+    use commvar, only: flowtype,ndims,nondimen,lreadgrid,numq,use_gpu
+    use bc, only: bctype
+    integer,intent(out) :: tgv,channel
+    integer :: intervals(2),ierr,ignored
+    if(lio) then
+      intervals(1)=diagnostic_interval('ASTR_TGV_COMPLETE_STATS_INTERVAL')
+      intervals(2)=diagnostic_interval('ASTR_CHANNEL_COMPLETE_STATS_INTERVAL')
+      if(intervals(1)>0) then
+        if(flowtype/='tgv'.or.ndims/=3.or.numq/=5.or..not.nondimen.or.lreadgrid.or.any(bctype/=1)) intervals(1)=-1
+      endif
+      if(intervals(2)>0) then
+        if(flowtype/='channel'.or.ndims/=3.or.numq/=5.or..not.nondimen.or. &
+          any(bctype/=[1,1,41,41,1,1])) intervals(2)=-1
+      endif
+#ifndef ASTR_GPU_CPP
+      if(use_gpu) then
+        where(intervals>0) intervals=-1
+      endif
+#endif
+      if(intervals(1)<0) write(*,'(A)') &
+        'ASTR_TGV_COMPLETE_STATS_INTERVAL requires a nonnegative interval and generated periodic 3-D CPU/C++ GPU TGV'
+      if(intervals(2)<0) write(*,'(A)') &
+        'ASTR_CHANNEL_COMPLETE_STATS_INTERVAL requires a nonnegative interval and nondimensional bc41 CPU/C++ GPU channel'
+    endif
+    call MPI_Bcast(intervals,2,MPI_INTEGER,0,MPI_COMM_WORLD,ierr)
+    if(ierr/=0) call MPI_Abort(MPI_COMM_WORLD,ierr,ignored)
+    if(any(intervals<0)) call MPI_Abort(MPI_COMM_WORLD,1,ignored)
+    tgv=intervals(1)
+    channel=intervals(2)
+  contains
+    integer function diagnostic_interval(name) result(interval)
+      character(*),intent(in) :: name
+      character(32) :: value
+      integer :: status
+      interval=0
+      call get_environment_variable(name,value,status=status)
+      if(status==0.and.len_trim(value)>0) then
+        read(value,*,iostat=status) interval
+        if(status/=0) interval=-1
+      elseif(status/=0.and.status/=1) then
+        interval=-1
+      endif
+    end function
+  end subroutine
+
+  subroutine sample_completed_channel(interval)
+    use mpi, only: MPI_COMM_WORLD,MPI_Allreduce,MPI_SUM,MPI_Abort
+    use astr_precision_mpi, only: mpi_real_type
+    use commvar, only: time,use_gpu
+    use parallel, only: jg0
+    use statistic, only: channel_wall_moments_cpu
+#ifdef ASTR_GPU_CPP
+    use fluid_runtime, only: cpp_channel_wall_moments
+#endif
+    integer,intent(in) :: interval
+    integer :: side,ierr,ignored
+    real(real_kind) :: local(11,0:1),total(11,0:1)
+    if(mod(nstep,int(interval,int64))/=0) return
+    local=0.e0_real_kind
+    do side=0,1
+      if(side==0.and.jg0/=0) cycle
+      if(side==1.and.jg0+jm/=ja) cycle
+      if(jm<5) then
+        write(*,'(A,I0)') 'Completed channel diagnostics need five inner nodes on wall rank ',mpirank
+        call MPI_Abort(MPI_COMM_WORLD,1,ignored)
+      endif
+#ifdef ASTR_GPU_CPP
+      if(use_gpu) then
+        call cpp_channel_wall_moments(side,local(:,side))
+      else
+#endif
+        call channel_wall_moments_cpu(side,local(:,side))
+#ifdef ASTR_GPU_CPP
+      endif
+#endif
+    enddo
+    call MPI_Allreduce(local,total,22,mpi_real_type,MPI_SUM,MPI_COMM_WORLD,ierr)
+    if(ierr/=0) call MPI_Abort(MPI_COMM_WORLD,ierr,ignored)
+    total=total/(real(ia,real_kind)*real(ka,real_kind))
+    if(lio) then
+      do side=0,1
+        write(*,'(A,1X,I0,1X,ES24.16E3,1X,I0,11(1X,ES24.16E3))') &
+          'ASTR_CHANNEL_COMPLETE_STATS',nstep,time,side,total(:,side)
+      enddo
+    endif
+  end subroutine
+
+  subroutine sample_completed_tgv(interval)
+    use commvar, only: time,use_gpu
+    use commarray, only: vel,tmp
+    use comsolver, only: gradcal
+    use parallel, only: dataswap
+    use statistic, only: kenergycal,enstophycal,diss_rate_cal
+#ifdef ASTR_GPU_CPP
+    use fluid_runtime, only: cpp_completed_tgv_statistics
+#endif
+    integer,intent(in) :: interval
+    real(real_kind) :: values(3)
+    if(mod(nstep,int(interval,int64))/=0) return
+#ifdef ASTR_GPU_CPP
+    if(use_gpu) then
+      call cpp_completed_tgv_statistics(values)
+    else
+#endif
+      call dataswap(vel)
+      call dataswap(tmp)
+      call gradcal()
+      values(1)=kenergycal()
+      values(2)=enstophycal()
+      values(3)=diss_rate_cal()
+#ifdef ASTR_GPU_CPP
+    endif
+#endif
+    if(lio) write(*,'(A,1X,I0,4(1X,ES24.16E3))') 'ASTR_TGV_COMPLETE_STATS',nstep,time,values
+  end subroutine
 
   subroutine sample_completed_mean_statistics(dt_used,writing_pending)
     use iso_fortran_env, only: int64

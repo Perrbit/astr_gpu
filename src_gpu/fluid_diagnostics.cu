@@ -237,6 +237,47 @@ void flat_finish(const Real *partial,size_t blocks,Real *result)
     return;
 }
 
+__global__ __launch_bounds__(adaptive_threads)
+void channel_wall_partial(AstrDeviceView q,AstrDeviceView y,int im,int km,int wall,int inward,
+    Real re,Real tc,Real tc1,Real temperature_scale,Real heat_scale,Real *partial)
+{
+    __shared__ Real scratch[11][adaptive_threads];
+    const int lane=threadIdx.x;
+    const size_t node=static_cast<size_t>(blockIdx.x)*blockDim.x+lane;
+    Real values[11]={};
+    if(node<static_cast<size_t>(im)*km) {
+        const int i=node%im,k=node/im;
+        Real rho[3],u[3],t[3],v1=0;
+        for(int n=0;n<3;++n) {
+            const int j=wall+inward*n;
+            rho[n]=at(q,i,j,k,1);
+            u[n]=at(q,i,j,k,2)/rho[n];
+            const Real v=at(q,i,j,k,3)/rho[n], w=at(q,i,j,k,4)/rho[n];
+            t[n]=temperature_scale*(at(q,i,j,k,5)/rho[n]-Real(.5)*(u[n]*u[n]+v*v+w*w));
+            if(n==1) v1=v;
+        }
+        const Real y0=at(y,i,wall,k);
+        const Real d1=inward*(at(y,i,wall+inward,k)-y0);
+        const Real d2=inward*(at(y,i,wall+2*inward,k)-y0);
+        const Real d5=inward*(at(y,i,wall+5*inward,k)-y0);
+        const Real c1=d2/(d1*(d2-d1)),c2=-d1/(d2*(d2-d1));
+        const Real mu=t[0]*sqrt(t[0])*tc1/(t[0]+tc)/re;
+        values[0]=mu*(c1*(u[1]-u[0])+c2*(u[2]-u[0]));
+        values[1]=heat_scale*mu*(c1*(t[1]-t[0])+c2*(t[2]-t[0]));
+        values[2]=rho[0];values[3]=mu;
+        values[4]=v1;values[5]=v1*v1;values[6]=rho[1];
+        values[7]=rho[1]*v1;values[8]=rho[1]*v1*v1;
+        values[9]=d1;values[10]=d5;
+    }
+    for(int n=0;n<11;++n) scratch[n][lane]=values[n];
+    __syncthreads();
+    for(int s=adaptive_threads/2;s>0;s/=2) {
+        if(lane<s) for(int n=0;n<11;++n) scratch[n][lane]+=scratch[n][lane+s];
+        __syncthreads();
+    }
+    if(lane==0) for(int n=0;n<11;++n) partial[13*blockIdx.x+n]=scratch[n][0];
+}
+
 __device__ void rates_at(AstrDeviceView vel,AstrDeviceView tmp,AstrDeviceView metric,AstrDeviceView q,
                         bool reacting,int i,int j,int k,int nondim,Real mach,Real gamma,Real gas,Real values[4],int *failure)
 {
@@ -408,6 +449,32 @@ extern "C" int astr_device_fluid_channel_statistics(void *handle,Real re,Real tc
     status=astr::finish_launch(s);
     if(status!=0) return status;
     const cudaError_t copied=cudaMemcpyAsync(values,s.statistics_values,3*sizeof(Real),cudaMemcpyDeviceToHost,s.stream);
+    return copied==cudaSuccess ? astr_device_fluid_check(handle) : static_cast<int>(copied);
+}
+
+extern "C" int astr_device_channel_wall_moments(void *handle,Real re,Real tc,Real tc1,
+    Real temperature_scale,Real heat_scale,int side,Real values[11])
+{
+    auto &s=*static_cast<astr::State *>(handle);
+    const int im=s.upper[0],jm=s.upper[1],km=s.upper[2];
+    const auto y=s.fields[ASTR_DEVICE_COORDINATE_Y].view;
+    if(jm<5 || !y.data) return ASTR_DEVICE_INVALID_ARGUMENT;
+    if(!s.statistics_partial) {
+        const size_t blocks=(s.fields[ASTR_DEVICE_RHS].view.stride[3]+threads-1)/threads;
+        auto err=cudaMalloc(&s.statistics_partial,13*blocks*sizeof(Real));
+        if(err!=cudaSuccess) return static_cast<int>(err);
+        err=cudaMalloc(&s.statistics_values,13*sizeof(Real));
+        if(err!=cudaSuccess) return static_cast<int>(err);
+    }
+    const size_t blocks=(static_cast<size_t>(im)*km+adaptive_threads-1)/adaptive_threads;
+    channel_wall_partial<<<blocks,adaptive_threads,0,s.stream>>>(s.fields[ASTR_DEVICE_Q].view,y,im,km,
+        side==0?0:jm,side==0?1:-1,re,tc,tc1,temperature_scale,heat_scale,s.statistics_partial);
+    int status=astr::finish_launch(s);
+    if(status!=0) return status;
+    flat_finish<<<11,threads,0,s.stream>>>(s.statistics_partial,blocks,s.statistics_values);
+    status=astr::finish_launch(s);
+    if(status!=0) return status;
+    const auto copied=cudaMemcpyAsync(values,s.statistics_values,11*sizeof(Real),cudaMemcpyDeviceToHost,s.stream);
     return copied==cudaSuccess ? astr_device_fluid_check(handle) : static_cast<int>(copied);
 }
 

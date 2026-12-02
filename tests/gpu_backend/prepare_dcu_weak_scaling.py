@@ -5,7 +5,7 @@ import json
 from math import isclose, isfinite, prod
 from pathlib import Path
 import re
-from statistics import median
+from statistics import fmean
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -162,7 +162,7 @@ def reduce_run(log, config):
     for step in range(config['warmup'],steps):
         rank = max(range(ranks),key=lambda r: rows[step,r])
         samples.append(dict(step=step+1,slowest_rank=rank,seconds=rows[step,rank]))
-    return dict(samples=samples,median_seconds=median(s['seconds'] for s in samples))
+    return dict(samples=samples,mean_seconds=fmean(s['seconds'] for s in samples))
 
 
 def normalized_enstrophy(value, tiles):
@@ -181,7 +181,7 @@ def summarize_campaign(campaign, runs):
                 continue
             repetitions.append(reduce_run(path.read_text(),config))
         if len(repetitions) == config['repetitions']:
-            seconds = median(r['median_seconds'] for r in repetitions)
+            seconds = fmean(r['mean_seconds'] for r in repetitions)
             groups[name] = dict(seconds_per_step=seconds,repetitions=repetitions,
                                 intervals_per_second=prod(config['grid'])/seconds)
     for name,data in groups.items():

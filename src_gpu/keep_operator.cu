@@ -1,3 +1,4 @@
+#include <memory>
 #include <new>
 #include "keep_operator.h"
 #include "compact_line_solver.h"
@@ -8,8 +9,9 @@ using Real=astr::numerical_real;
 
 namespace astr {
 struct KeepPlan {
-    int terms=0,bases=0;
+    int term_words=0;
     int *left=nullptr,*right=nullptr,*component=nullptr,*basis=nullptr;
+    unsigned *basis_prefix=nullptr;
     Real *weight=nullptr;
 };
 
@@ -17,7 +19,7 @@ int release_keep(KeepPlan *plan)
 {
     if(!plan) return 0;
     int status=0;
-    void *buffers[]={plan->left,plan->right,plan->component,plan->basis,plan->weight};
+    void *buffers[]={plan->left,plan->right,plan->component,plan->basis,plan->basis_prefix,plan->weight};
     for(void *buffer:buffers) if(buffer) {
         const int freed=static_cast<int>(cudaFree(buffer));
         if(status==0) status=freed;
@@ -47,13 +49,6 @@ __device__ void variables(Fields f,int i,int j,int k,int axis,Real gamma,Real *v
     }
     v[4]=at(f.prs,i,j,k)/v[0]/(gamma-Real(1.0));
     v[5]=at(f.prs,i,j,k);
-}
-
-__device__ Real monomial(const Real *v,const int *powers)
-{
-    Real value=1;
-    for(int c=0;c<9;++c) for(int p=0;p<powers[c];++p) value*=v[c];
-    return value;
 }
 
 __device__ void pair(Fields f,const int *node,const int *other,int axis,Real gamma,Real *flux)
@@ -154,14 +149,27 @@ __device__ void point(int axis,int position,int line,int nx,int ny,int *node)
     else { node[0]=line%nx;node[1]=line/nx;node[2]=position; }
 }
 
-__device__ Real basis_value(Fields f,astr::KeepPlan plan,AstrCompactStencil s,int row,int column,
-                              int nx,int ny,int lines,Real gamma)
+__device__ Real basis_value(Fields f,int axis,int row,int line,int nx,int ny,
+                            const int *powers,Real gamma)
 {
-    const int index=s.start+column;
-    int node[3];Real v[9];
-    point(s.axis,row,index%lines,nx,ny,node);
-    variables(f,node[0],node[1],node[2],s.axis,gamma,v);
-    return monomial(v,plan.right+9*(index/lines));
+    int node[3];
+    point(axis,row,line,nx,ny,node);
+    const int i=node[0],j=node[1],k=node[2];
+    Real value=1;
+    // Keep the original factor order, but do not load zero-power operands.
+    #pragma unroll
+    for(int c=0;c<9;++c) {
+        const int power=powers[c];
+        if(power==0) continue;
+        Real factor;
+        if(c==0) factor=at(f.rho,i,j,k);
+        else if(c<4) factor=at(f.vel,i,j,k,c);
+        else if(c==4) factor=at(f.prs,i,j,k)/at(f.rho,i,j,k)/(gamma-Real(1.0));
+        else if(c==5) factor=at(f.prs,i,j,k);
+        else factor=at(f.jac,i,j,k)*at(f.metric,i,j,k,axis+1,c-5);
+        for(int p=0;p<power;++p) value*=factor;
+    }
+    return value;
 }
 
 __global__ void compact_rhs_kernel(Fields f,astr::KeepPlan plan,AstrCompactStencil s,int n,int nx,int ny,int lines,
@@ -169,15 +177,21 @@ __global__ void compact_rhs_kernel(Fields f,astr::KeepPlan plan,AstrCompactStenc
 {
     const int row=blockIdx.x*blockDim.x+threadIdx.x,column=blockIdx.y;
     if(row>=n) return;
-    const int g=s.first+row;
+    const int g=s.first+row,index=s.start+column,line=index%lines;
+    const int *powers=plan.right+9*(index/lines);
     Real value;
-    if(!s.periodic && g==0) value=2*(basis_value(f,plan,s,row+1,column,nx,ny,lines,gamma)-basis_value(f,plan,s,row,column,nx,ny,lines,gamma))
-        +Real(.5)*(basis_value(f,plan,s,row+2,column,nx,ny,lines,gamma)-basis_value(f,plan,s,row,column,nx,ny,lines,gamma));
-    else if(!s.periodic && g==s.total) value=2*(basis_value(f,plan,s,row,column,nx,ny,lines,gamma)-basis_value(f,plan,s,row-1,column,nx,ny,lines,gamma))
-        +Real(.5)*(basis_value(f,plan,s,row,column,nx,ny,lines,gamma)-basis_value(f,plan,s,row-2,column,nx,ny,lines,gamma));
-    else if(!s.periodic && (g==1 || g==s.total-1)) value=Real(.75)*(basis_value(f,plan,s,row+1,column,nx,ny,lines,gamma)-basis_value(f,plan,s,row-1,column,nx,ny,lines,gamma));
-    else value=(Real(7.0)/Real(9.0))*(basis_value(f,plan,s,row+1,column,nx,ny,lines,gamma)-basis_value(f,plan,s,row-1,column,nx,ny,lines,gamma))
-        +(Real(1.0)/Real(36.0))*(basis_value(f,plan,s,row+2,column,nx,ny,lines,gamma)-basis_value(f,plan,s,row-2,column,nx,ny,lines,gamma));
+    if(!s.periodic && g==0) {
+        const Real center=basis_value(f,s.axis,row,line,nx,ny,powers,gamma);
+        value=2*(basis_value(f,s.axis,row+1,line,nx,ny,powers,gamma)-center)
+            +Real(.5)*(basis_value(f,s.axis,row+2,line,nx,ny,powers,gamma)-center);
+    } else if(!s.periodic && g==s.total) {
+        const Real center=basis_value(f,s.axis,row,line,nx,ny,powers,gamma);
+        value=2*(center-basis_value(f,s.axis,row-1,line,nx,ny,powers,gamma))
+            +Real(.5)*(center-basis_value(f,s.axis,row-2,line,nx,ny,powers,gamma));
+    } else if(!s.periodic && (g==1 || g==s.total-1))
+        value=Real(.75)*(basis_value(f,s.axis,row+1,line,nx,ny,powers,gamma)-basis_value(f,s.axis,row-1,line,nx,ny,powers,gamma));
+    else value=(Real(7.0)/Real(9.0))*(basis_value(f,s.axis,row+1,line,nx,ny,powers,gamma)-basis_value(f,s.axis,row-1,line,nx,ny,powers,gamma))
+        +(Real(1.0)/Real(36.0))*(basis_value(f,s.axis,row+2,line,nx,ny,powers,gamma)-basis_value(f,s.axis,row-2,line,nx,ny,powers,gamma));
     rhs[row+static_cast<size_t>(n)*column]=value;
 }
 
@@ -189,16 +203,27 @@ __global__ void compact_commit_kernel(Fields f,astr::KeepPlan plan,AstrCompactSt
     const int i=id%nx,j=(id/nx)%ny,k=id/(static_cast<size_t>(nx)*ny),node[3]={i,j,k};
     for(int a=0;a<3;++a) if(node[a]<s.active_first[a] || node[a]>s.active_last[a]) return;
     const int line=s.axis==0 ? j+ny*k : (s.axis==1 ? i+nx*k : i+nx*j);
+    // Columns are basis-major. Convert this line's batch bounds to a half-open basis range.
+    const int first=(s.start+lines-1-line)/lines;
+    const int last=(s.start+nrhs+lines-1-line)/lines;
+    if(first==last) return;
+    const unsigned *low=plan.basis_prefix+first*plan.term_words;
+    const unsigned *high=plan.basis_prefix+last*plan.term_words;
     Real v[9],result[5];
     variables(f,i,j,k,s.axis,gamma,v);
     for(int c=0;c<5;++c) result[c]=at(rhs,i,j,k,c+1);
-    for(int t=0;t<plan.terms;++t) {
-        const int column=(plan.basis[t]-1)*lines+line-s.start;
-        if(column<0 || column>=nrhs) continue;
-        Real factor=plan.weight[t];
-        for(int c=0;c<9;++c) for(int p=0;p<plan.left[c+9*t];++p) factor*=v[c];
-        const Real df=static_cast<const astr::numerical_real *>(nodes.data)[node[s.axis]+nodes.stride[1]*column];
-        result[plan.component[t]-1]-=factor*df;
+    for(int w=0;w<plan.term_words;++w) {
+        unsigned mask=high[w]^low[w];
+        while(mask) {
+            // Visit set bits in the original term order.
+            const int t=32*w+__ffs(static_cast<int>(mask))-1;
+            const int column=(plan.basis[t]-1)*lines+line-s.start;
+            Real factor=plan.weight[t];
+            for(int c=0;c<9;++c) for(int p=0;p<plan.left[c+9*t];++p) factor*=v[c];
+            const Real df=static_cast<const astr::numerical_real *>(nodes.data)[node[s.axis]+nodes.stride[1]*column];
+            result[plan.component[t]-1]-=factor*df;
+            mask&=mask-1;
+        }
     }
     for(int c=0;c<5;++c) at(rhs,i,j,k,c+1)=result[c];
 }
@@ -238,11 +263,18 @@ extern "C" int astr_device_keep_prepare(void *parent,int terms,int bases,const i
     if(s.keep) return ASTR_DEVICE_INVALID_ARGUMENT;
     astr::KeepPlan *p=new(std::nothrow) astr::KeepPlan{};
     if(!p) return static_cast<int>(cudaErrorMemoryAllocation);
-    p->terms=terms;p->bases=bases;
+    const int words=(terms+31)/32;
+    const size_t mask_count=(static_cast<size_t>(bases)+1)*words;
+    const std::unique_ptr<unsigned[]> prefix(new(std::nothrow) unsigned[mask_count]{});
+    if(!prefix) { delete p;return static_cast<int>(cudaErrorMemoryAllocation); }
+    for(int t=0;t<terms;++t) prefix[basis[t]*words+t/32]|=1u<<(t%32);
+    for(int b=1;b<=bases;++b) for(int w=0;w<words;++w) prefix[b*words+w]|=prefix[(b-1)*words+w];
+    p->term_words=words;
     int status=copy_table(s,p->left,left,9*static_cast<size_t>(terms));
     if(status==0) status=copy_table(s,p->right,right,9*static_cast<size_t>(bases));
     if(status==0) status=copy_table(s,p->component,component,terms);
     if(status==0) status=copy_table(s,p->basis,basis,terms);
+    if(status==0) status=copy_table(s,p->basis_prefix,prefix.get(),mask_count);
     if(status==0) status=copy_table(s,p->weight,weight,terms);
     const int synced=static_cast<int>(cudaStreamSynchronize(s.stream));
     if(status==0) status=synced;

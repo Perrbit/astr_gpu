@@ -14,7 +14,9 @@ from prepare_dcu_weak_scaling import (CASES, NODE_BLOCK, TILES, case_configurati
 
 WARMUP, TIMED = 5, 100
 STRONG_GRID = {"explicit": 512, "compact": 448}
-STRONG_TILES = [(1, 1, 1), (1, 1, 2), (1, 1, 4), (1, 2, 4), (2, 2, 4)]
+STRONG_TILES = [(1, 1, 1), (1, 1, 2), (1, 1, 4), (1, 2, 4), (2, 2, 4), (2, 2, 8)]
+WALL_LIMITS = {1: "04:30:00", 2: "02:00:00", 4: "01:30:00", 8: "01:30:00",
+               16: "01:30:00", 32: "01:40:00"}
 INPUTS = ("input.case", "input.run", "input.output")
 
 
@@ -36,7 +38,7 @@ def make_config(scaling, kind, placement):
 def prepare(root):
     root.mkdir(parents=True, exist_ok=False)
     configs = {}
-    for scaling, placements in (("strong", STRONG_TILES), ("weak", TILES)):
+    for scaling, placements in (("strong", STRONG_TILES), ("weak", [p for p in TILES if prod(p) in WALL_LIMITS])):
         for kind in STRONG_GRID:
             for placement in placements:
                 cfg = make_config(scaling, kind, placement)
@@ -44,6 +46,23 @@ def prepare(root):
                 write_inputs(root / "cases" / name, cfg)
                 configs[name] = cfg
     (root / "campaign.json").write_text(json.dumps(configs, indent=2) + "\n")
+    jobs = root / "jobs"
+    jobs.mkdir()
+    for nodes, limit in WALL_LIMITS.items():
+        (jobs / f"scale_{nodes:03d}.slurm").write_text(f"""#!/bin/bash
+#SBATCH --job-name=astr-wall-{nodes:03d}
+#SBATCH --partition=kshdnormal
+#SBATCH --nodes={nodes}
+#SBATCH --ntasks={nodes*4}
+#SBATCH --ntasks-per-node=4
+#SBATCH --cpus-per-task=8
+#SBATCH --gres=dcu:Hygon:4
+#SBATCH --mem=110G
+#SBATCH --time={limit}
+#SBATCH --output=wall-{nodes:03d}-%j.log
+
+exec bash "$SLURM_SUBMIT_DIR/dcu_wall_scaling_job.sh" {nodes}
+""")
     print(f"Prepared {len(configs)} nonreacting cases: {WARMUP} warmup + {TIMED} timed steps per run.")
 
 

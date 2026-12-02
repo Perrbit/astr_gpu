@@ -14,6 +14,7 @@ module fluid_explicit
   public :: fluid_keep_accumulate_basic
   public :: fluid_rhs_clear,fluid_flux_divergence_basic,fluid_refresh_primitives_boundary
   public :: fluid_channel_geometry_prepare,fluid_uniform_force,fluid_channel_statistics
+  public :: channel_wall_moments
   public :: fluid_rti_source
   public :: fluid_flat_geometry_prepare,fluid_flat_statistics
   public :: fluid_filter_axis_basic,fluid_filter_component_axis_basic
@@ -197,6 +198,14 @@ module fluid_explicit
       real(c_device_real_kind),value :: reynolds,tc,tc1
       integer(c_int),value :: lower,upper
       real(c_device_real_kind),intent(out) :: values(3)
+    end function
+    integer(c_int) function channel_wall_moments(handle,reynolds,tc,tc1,temperature_scale,heat_scale,side,values) &
+        bind(C,name='astr_device_channel_wall_moments')
+      import c_int,c_ptr,c_device_real_kind
+      type(c_ptr),value :: handle
+      real(c_device_real_kind),value :: reynolds,tc,tc1,temperature_scale,heat_scale
+      integer(c_int),value :: side
+      real(c_device_real_kind),intent(out) :: values(11)
     end function
     integer(c_int) function fluid_keep_convection(handle,gamma) bind(C,name='astr_device_keep_explicit')
       import c_int,c_ptr,c_device_real_kind

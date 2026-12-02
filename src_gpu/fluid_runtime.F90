@@ -45,7 +45,7 @@ module fluid_runtime
   public :: cpp_prepare_preview_state
   public :: collect_timestep_rates_cpp,collect_cfl_cpp
   public :: cpp_crashfix_supported
-  public :: cpp_adaptive_energy_sum
+  public :: cpp_adaptive_energy_sum,cpp_completed_tgv_statistics,cpp_channel_wall_moments
   type(c_ptr),save :: context=c_null_ptr
   logical,save :: host_primitives_current=.false.
   integer(c_int),save :: physical_low(3)=0,physical_high(3)=0,axis_types(3)=3,body_first(3)=0,body_last(3)=0
@@ -1644,6 +1644,26 @@ contains
     call check(gradient_selected(context),'completed-step mean gradient')
     if(mixed_derivative) call check(fluid_diagnostic_gradient(context,physical_low,physical_high), &
       'completed-step separate diagnostic mean gradients')
+  end subroutine
+  subroutine cpp_completed_tgv_statistics(values)
+    real(real_kind),intent(out) :: values(3)
+    real(real_kind) :: local(13),total(3),nodes,length
+    integer :: ierr
+    call cpp_refresh_mean_fields()
+    call check(fluid_statistics(context,reynolds,tempconst,tempconst1,local),'completed TGV statistics')
+    call MPI_Allreduce(local(1:3),total,3,mpi_real_type,MPI_SUM,MPI_COMM_WORLD,ierr)
+    call check(ierr,'completed TGV statistics sums')
+    nodes=real(ia,real_kind)*real(ja,real_kind)*real(ka,real_kind)
+    length=xmax/(2.e0_real_kind*acos(-1.e0_real_kind))
+    values(1)=.5e0_real_kind*total(1)/nodes/(roinf*uinf*uinf)
+    values(2)=.5e0_real_kind*total(2)/nodes/(roinf*(uinf/length)**2)
+    values(3)=total(3)/nodes
+  end subroutine
+  subroutine cpp_channel_wall_moments(side,values)
+    integer,intent(in) :: side
+    real(real_kind),intent(out) :: values(11)
+    call check(channel_wall_moments(context,reynolds,tempconst,tempconst1,const2/const6, &
+      1.e0_real_kind/(prandtl*const5),int(side,c_int),values),'completed channel wall moments')
   end subroutine
   integer(c_int) function gradient_selected(handle) result(status)
     type(c_ptr),value :: handle

@@ -113,6 +113,9 @@ int astr_device_fluid_adaptive_energy_sum(void *handle,astr_numerical_real value
 /* Unnormalized local mass-flux integral, wall-shear difference and sum(w*w). */
 int astr_device_fluid_channel_statistics(void *handle, astr_numerical_real reynolds, astr_numerical_real tc, astr_numerical_real tc1,
                                          int lower_wall, int upper_wall, astr_numerical_real values[3]);
+int astr_device_channel_wall_moments(void *handle, astr_numerical_real reynolds, astr_numerical_real tc,
+    astr_numerical_real tc1, astr_numerical_real temperature_scale, astr_numerical_real heat_scale, int side,
+    astr_numerical_real values[11]);
 int astr_device_fluid_cfl_diagnostics(void *handle, int nondimensional, astr_numerical_real mach, astr_numerical_real gamma,
     astr_numerical_real rgas, const int global_upper[3], const int origin[3], int ny,
     astr_numerical_real values[4], int64_t keys[4], astr_numerical_real *profile);

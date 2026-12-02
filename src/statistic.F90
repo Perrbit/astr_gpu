@@ -77,6 +77,38 @@ module statistic
     if(status==0.and.len_trim(fixed)>0) read(fixed,*) force(1)
   end subroutine initialize_channel_driver
 
+  subroutine channel_wall_moments_cpu(side,values)
+    use commvar, only: const2,const5,const6,reynolds,prandtl
+    use commarray, only: q,x
+    use fludyna, only: miucal
+    integer,intent(in) :: side
+    real(real_kind),intent(out) :: values(11)
+    integer :: i,j,k,m,wall,inward
+    real(real_kind) :: r(0:2),v(3,0:2),t(0:2),c1,c2,y0,d1,d2,d5,mu,v1,heat_scale
+    wall=merge(0,jm,side==0); inward=merge(1,-1,side==0)
+    heat_scale=1.e0_real_kind/(prandtl*const5)
+    values=0.e0_real_kind
+    do k=0,km-1
+    do i=0,im-1
+      do m=0,2
+        j=wall+inward*m
+        r(m)=q(i,j,k,1)
+        v(:,m)=q(i,j,k,2:4)/r(m)
+        t(m)=(const2/const6)*(q(i,j,k,5)/r(m)-.5e0_real_kind*sum(v(:,m)**2))
+      enddo
+      y0=x(i,wall,k,2)
+      d1=inward*(x(i,wall+inward,k,2)-y0)
+      d2=inward*(x(i,wall+2*inward,k,2)-y0)
+      d5=inward*(x(i,wall+5*inward,k,2)-y0)
+      c1=d2/(d1*(d2-d1)); c2=-d1/(d2*(d2-d1))
+      mu=miucal(t(0))/reynolds
+      v1=v(2,1)
+      values=values+[mu*(c1*(v(1,1)-v(1,0))+c2*(v(1,2)-v(1,0))), &
+        heat_scale*mu*(c1*(t(1)-t(0))+c2*(t(2)-t(0))),r(0),mu,v1,v1*v1,r(1),r(1)*v1,r(1)*v1*v1,d1,d5]
+    enddo
+    enddo
+  end subroutine channel_wall_moments_cpu
+
   real(real_kind) function mean_last_sample_identity() result(t)
     t=mean_last_sample_time
   end function
