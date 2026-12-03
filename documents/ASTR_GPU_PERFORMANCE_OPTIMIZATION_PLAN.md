@@ -1,5 +1,7 @@
 # ASTR GPU 性能优化推进计划
 
+紧致 KEEP 的右端裁剪、批次重排与回填优化按[独立专项](ASTR_COMPACT_KEEP_PERFORMANCE_PLAN.md)推进。
+
 ## DCU 系统级剖析与热点核调优（DCU-PROF）
 
 承接单节点 [CPP-P0–P6](#cpp-后端专项优化cpp-p) 和

@@ -73,11 +73,11 @@ module compact_line_cpp
       type(compact_stencil_cpp),intent(in) :: stencil
       integer(c_int),value :: nrhs
     end function
-    integer(c_int) function compact_keep_prepare_cpp(parent,terms,bases,left,right,component,basis,weight) &
+    integer(c_int) function compact_keep_prepare_cpp(parent,axis,terms,bases,left,right,component,basis,weight) &
         bind(C,name='astr_device_keep_prepare')
       import c_ptr,c_int,c_device_real_kind
       type(c_ptr),value :: parent
-      integer(c_int),value :: terms,bases
+      integer(c_int),value :: axis,terms,bases
       integer(c_int),intent(in) :: left(*),right(*),component(*),basis(*)
       real(c_device_real_kind),intent(in) :: weight(*)
     end function

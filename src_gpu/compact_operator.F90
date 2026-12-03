@@ -1,11 +1,12 @@
 module compact_flow_cpp
   use iso_c_binding, only: c_ptr,c_double,c_int,c_int64_t,c_size_t,c_associated
+  use iso_fortran_env, only: real64
   use astr_precision, only: real_kind
   use mpi
   use commvar, only: im,jm,km,conschm,difschm,lfilter,alfa_filter,gamma
   use compact_runtime, only: configure_global_compact,compact_partitions,compact_line_comms, &
     wall5_filter_plan,make_wall5_filter_plan,wall5_filter_layout
-  use compact_operator, only: compact_derivative_core,compact_filter_core
+  use compact_operator, only: compact_derivative_core,compact_filter_core,compact_keep_zero_areas
   use compact_line_solver, only: compact_matrix
   use numerical_forms, only: compact_filter_axis_selected,filter_scope
   use compact_line_cpp
@@ -16,9 +17,11 @@ module compact_flow_cpp
   public :: compact_keep_convection_cpp
   public :: report_compact_phases_cpp
   public :: cpp_compact_derivative,cpp_compact_filter
+  integer,save,protected,public :: cpp_keep_pruned_mask=0
   logical,save :: cpp_compact_derivative=.false.,cpp_compact_filter=.false.
   integer,save :: filter_components=1
-  integer,save :: keep_bases=0
+  integer,save :: keep_bases(3)=0
+  integer,save :: keep_batch_columns(3)=0
   logical,save :: phase_timing=.false.
   type(compact_distributed_cpp_plan),save :: derivatives(2,3),filters(2,3)
   type(compact_stencil_cpp),save :: stencils(3)
@@ -43,18 +46,20 @@ module compact_flow_cpp
   end interface
 contains
   subroutine prepare_compact_flow_cpp(parent,components)
-    use commvar, only: is,ie,js,je,ks,ke
+    use commvar, only: hm,is,ie,js,je,ks,ke,flowtype,ndims,numq
+    use commarray, only: jacob,dxi
     use bc, only: bctype
     use numerical_forms, only: compact_filter_selected,convection_form,viscous_form
-    use keep_operator, only: keep_split_plan,build_keep_split_plan
+    use keep_operator, only: keep_split_plan,build_keep_split_plan,prune_keep_split_plan
     use filter, only: coef6i,coef8i,coef10i,coefb
     use parallel, only: lio
     type(c_ptr),intent(in) :: parent
     integer,intent(in) :: components
     type(compact_matrix) :: matrix
-    type(keep_split_plan) :: split
+    type(keep_split_plan) :: split,reduced
     real(real_kind) :: edge(2)
     integer :: axis,lines,dims(3),batch,choice(5),lo(5),hi(5),ierr,status,ios
+    logical :: zero_area(3,3)
     character(32) :: value
     cpp_compact_derivative=conschm=='643c'.or.difschm=='643c'
     cpp_compact_filter=lfilter.and.compact_filter_selected(conschm,difschm)
@@ -152,10 +157,32 @@ contains
     enddo
     if(convection_form=='keep'.and.conschm=='643c') then
       call build_keep_split_plan(split)
-      status=compact_keep_prepare_cpp(parent,int(split%terms,c_int),int(split%bases,c_int),split%left,split%right, &
-        split%component,split%derivative,split%weight)
-      if(status/=0) error stop 'C++ KEEP constant split table preparation'
-      keep_bases=split%bases
+      cpp_keep_pruned_mask=0
+      if(real_kind==real64.and.ndims==3.and.numq==5.and.difschm=='643e'.and.viscous_form=='standard'.and. &
+         ((flowtype=='tgv'.and.all(bctype==1)).or. &
+          (flowtype=='channel'.and.all(bctype==[1,1,41,41,1,1])))) then
+        call compact_keep_zero_areas(dims,hm,compact_partitions,jacob,dxi,MPI_COMM_WORLD,zero_area)
+        if(count(zero_area)==6) then
+          do axis=1,3
+            call prune_keep_split_plan(split,zero_area(:,axis),reduced)
+            call upload_keep_table(parent,axis-1,reduced)
+            keep_bases(axis)=reduced%bases
+            cpp_keep_pruned_mask=ior(cpp_keep_pruned_mask,shiftl(sum(merge([1,2,4],0,zero_area(:,axis))),3*(axis-1)))
+            if(lio) write(*,'(A,3(1X,I0))') 'ASTR_CPP_KEEP_PRUNED axis/terms/bases=',axis,reduced%terms,reduced%bases
+          enddo
+        endif
+      endif
+      if(cpp_keep_pruned_mask==0) then
+        call upload_keep_table(parent,-1,split)
+        keep_bases=split%bases
+      endif
+      do axis=1,3
+        batch=derivatives(1,axis)%capacity
+        if(cpp_keep_pruned_mask/=0.and.batch>=keep_bases(axis)) batch=batch-mod(batch,keep_bases(axis))
+        keep_batch_columns(axis)=batch
+      enddo
+      if(lio.and.cpp_keep_pruned_mask/=0) write(*,'(A,3(1X,I0))') &
+        'ASTR_CPP_KEEP_LINE_TILES columns=',keep_batch_columns
     endif
     if(lio) then
       write(*,'(a,3(i0,1x))') 'ASTR_CPP_COMPACT transport/batch/explicit=',choice(1:3)
@@ -163,6 +190,17 @@ contains
         ' derivative_axes=',count([(c_associated(derivatives(2,axis)%handle),axis=1,3)]), &
         ' filter_axes=',count([(c_associated(filters(2,axis)%handle),axis=1,3)])
     endif
+  end subroutine
+
+  subroutine upload_keep_table(parent,axis,split)
+    use keep_operator, only: keep_split_plan
+    type(c_ptr),intent(in) :: parent
+    integer,intent(in) :: axis
+    type(keep_split_plan),intent(in) :: split
+    integer :: status
+    status=compact_keep_prepare_cpp(parent,int(axis,c_int),int(split%terms,c_int),int(split%bases,c_int), &
+      split%left,split%right,split%component,split%derivative,split%weight)
+    if(status/=0) error stop 'C++ KEEP constant split table preparation'
   end subroutine
 
   subroutine enable_axis_phases(plans)
@@ -319,8 +357,8 @@ contains
     do axis=1,3
       lines=product(dims+1)/(dims(axis)+1);stencil=stencils(axis)
       stencil%kind=2;stencil%component_offset=1
-      do start=0,lines*keep_bases-1,derivatives(1,axis)%capacity
-        nrhs=min(derivatives(1,axis)%capacity,lines*keep_bases-start);stencil%start=start
+      do start=0,lines*keep_bases(axis)-1,keep_batch_columns(axis)
+        nrhs=min(keep_batch_columns(axis),lines*keep_bases(axis)-start);stencil%start=start
         status=compact_keep_rhs_cpp(parent,derivatives(1,axis)%handle,stencil,int(nrhs,c_int),gamma)
         if(status/=0) return
         call solve_distributed_compact_cpp(derivatives(1,axis),nrhs)
@@ -328,6 +366,10 @@ contains
         status=compact_keep_commit_cpp(parent,derivatives(1,axis)%handle,stencil,int(nrhs,c_int),gamma)
         if(status/=0) return
       enddo
+#ifdef ASTR_BUILD_TESTING
+      if(cpp_keep_pruned_mask/=0) status=snapshot_keep_rhs(parent,axis)
+      if(status/=0) return
+#endif
     enddo
   end function
 
@@ -364,6 +406,22 @@ contains
   end function
 
 #ifdef ASTR_BUILD_TESTING
+  integer(c_int) function snapshot_keep_rhs(parent,axis) result(status)
+    use device_state, only: device_rhs,device_state_download
+    use validation_io, only: rhs_validation_requested,write_rhs_validation_snapshot
+    type(c_ptr),value :: parent
+    integer,intent(in) :: axis
+    real(real_kind),allocatable :: values(:,:,:,:)
+    character(13) :: label
+    status=0
+    if(.not.rhs_validation_requested()) return
+    allocate(values(0:im,0:jm,0:km,5))
+    status=device_state_download(parent,device_rhs,values, &
+      size(values,kind=c_size_t)*int(storage_size(0.e0_real_kind)/8,c_size_t))
+    write(label,'(A,I1)') 'keep_through',axis
+    if(status==0) call write_rhs_validation_snapshot(label,values=values)
+  end function
+
   integer(c_int) function snapshot_filter_state(parent,label) result(status)
     use commarray, only: q
     use device_state, only: device_q,device_state_download
@@ -388,5 +446,7 @@ contains
     cpp_compact_derivative=.false.;cpp_compact_filter=.false.
     phase_timing=.false.
     keep_bases=0
+    keep_batch_columns=0
+    cpp_keep_pruned_mask=0
   end subroutine
 end module

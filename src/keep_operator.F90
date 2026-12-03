@@ -4,6 +4,7 @@ module keep_operator
   private
   public :: keep_two_point_flux5,keep_explicit_line,keep_explicit_volume
   public :: keep_split_plan,build_keep_split_plan,keep_split_variables,keep_monomial,keep_split_accumulate
+  public :: prune_keep_split_plan
   integer,parameter :: variables_count=9,max_split_terms=294
   ! Variables: density, u/v/w, internal energy, pressure, mapped area x/y/z.
   type :: keep_split_plan
@@ -96,6 +97,37 @@ contains
       plan%derivative(j)=b
       plan%weight(j)=weight
     end subroutine
+  end subroutine
+
+  pure subroutine prune_keep_split_plan(original,zero_area,plan)
+    type(keep_split_plan),intent(in) :: original
+    logical,intent(in) :: zero_area(3)
+    type(keep_split_plan),intent(inout) :: plan
+    integer :: remap(max_split_terms),t,b,p
+    remap=0
+    plan%terms=0
+    plan%bases=0
+    do t=1,original%terms
+      b=original%derivative(t)
+      if(any(zero_area.and.(original%left(7:9,t)>0.or.original%right(7:9,b)>0))) cycle
+      p=plan%terms+1
+      plan%terms=p
+      plan%left(:,p)=original%left(:,t)
+      plan%component(p)=original%component(t)
+      plan%weight(p)=original%weight(t)
+      plan%derivative(p)=b
+      remap(b)=1
+    enddo
+    do b=1,original%bases
+      if(remap(b)==0) cycle
+      p=plan%bases+1
+      plan%bases=p
+      plan%right(:,p)=original%right(:,b)
+      remap(b)=p
+    enddo
+    do t=1,plan%terms
+      plan%derivative(t)=remap(plan%derivative(t))
+    enddo
   end subroutine
 
   pure subroutine keep_split_variables(rho,velocity,pressure,metric,gamma,variables)

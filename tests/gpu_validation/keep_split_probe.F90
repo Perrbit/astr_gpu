@@ -15,11 +15,17 @@ program keep_split_probe
   character(32) :: mode
   call MPI_Init(ierr)
   call get_command_argument(1,mode)
+  if(trim(mode)=='--zero-mask') then
+    call check_collective_mask()
+    call MPI_Finalize(ierr)
+    stop
+  endif
   periodic=trim(mode)/='--wall'
   call build_keep_split_plan(split)
   write(*,'(A,I0,A,I0)') 'KEEP split terms=',split%terms,' derivative_bases=',split%bases
   if(periodic) call check_pair_equivalence(.false.,.true.)
   call check_pair_equivalence(.true.,periodic)
+  call check_pruned_split(periodic)
   do level=1,3
     n=16*2**level
     if(.not.periodic) n=n+1
@@ -39,6 +45,37 @@ program keep_split_probe
     print '(A)', 'KEEP_SPLIT_WALL_PASS physical_core pair_equivalence reference_LU local_endpoint_closure'
   endif
 contains
+  subroutine check_collective_mask()
+    integer,parameter :: local_n=8,halo=2
+    type(compact_line_partition) :: parts(3)
+    real(real_kind) :: jac(-halo:local_n+halo,-halo:local_n+halo,-halo:local_n+halo)
+    real(real_kind) :: metric(-halo:local_n+halo,-halo:local_n+halo,-halo:local_n+halo,3,3)
+    logical :: mask(3,3)
+    integer :: rank,ranks,a,status
+    call MPI_Comm_rank(MPI_COMM_WORLD,rank,status)
+    call MPI_Comm_size(MPI_COMM_WORLD,ranks,status)
+    if(ranks/=2) error stop 'KEEP collective mask test requires two ranks'
+    parts(1)=compact_line_partition(intervals=2*local_n,global_n=2*local_n,first=rank*local_n, &
+      local_intervals=local_n,owned=local_n,rank=rank,ranks=ranks,periodic=.true.)
+    parts(2)=compact_line_partition(intervals=local_n,global_n=local_n+1,local_intervals=local_n,owned=local_n+1)
+    parts(3)=compact_line_partition(intervals=local_n,global_n=local_n,local_intervals=local_n,owned=local_n,periodic=.true.)
+    jac=1.e0_real_kind
+    metric=0.e0_real_kind
+    do a=1,3
+      metric(:,:,:,a,a)=1.e0_real_kind
+    enddo
+    if(rank==0) then
+      metric(-1,-1,0,1,2)=1.e0_real_kind
+      metric(0,-1,0,2,3)=1.e0_real_kind
+    endif
+    call compact_keep_zero_areas([local_n,local_n,local_n],halo,parts,jac,metric,MPI_COMM_WORLD,mask)
+    if(count(mask)/=6) error stop 'KEEP mask inspected unused corner or physical exterior'
+    if(rank==0) metric(-1,0,0,1,2)=1.e0_real_kind
+    call compact_keep_zero_areas([local_n,local_n,local_n],halo,parts,jac,metric,MPI_COMM_WORLD,mask)
+    if(count(mask)/=5.or.mask(2,1)) error stop 'KEEP mask omitted a rank-local nonzero axial halo'
+    if(rank==0) print '(A)', 'KEEP_ZERO_MASK_PASS collective axial halo and unused corner/wall exterior'
+  end subroutine
+
   subroutine fill_state(n,varying_metric,periodic,rho,velocity,p,metric,variables)
     integer,intent(in) :: n
     logical,intent(in) :: varying_metric,periodic
@@ -115,22 +152,56 @@ contains
     call release_compact_cpu(plan)
   end subroutine
 
-  subroutine split_apply(n,d,variables,result)
+  subroutine split_apply(plan,n,d,variables,result)
+    type(keep_split_plan),intent(in) :: plan
     integer,intent(in) :: n
     real(real_kind),intent(in) :: d(n,n),variables(n,9)
     real(real_kind),intent(out) :: result(n,5)
-    real(real_kind) :: products(n,split%bases),derivatives(n,split%bases)
+    real(real_kind) :: products(n,plan%bases),derivatives(n,plan%bases)
     integer :: i,b
-    do b=1,split%bases
+    do b=1,plan%bases
       do i=1,n
-        products(i,b)=keep_monomial(variables(i,:),split%right(:,b))
+        products(i,b)=keep_monomial(variables(i,:),plan%right(:,b))
       enddo
     enddo
     derivatives=matmul(d,products)
     do i=1,n
-      call keep_split_accumulate(split,variables(i,:),derivatives(i,:),result(i,:))
+      call keep_split_accumulate(plan,variables(i,:),derivatives(i,:),result(i,:))
     enddo
     if(.not.all(ieee_is_finite(result))) error stop 'nonfinite compact split result'
+  end subroutine
+
+  subroutine check_pruned_split(periodic)
+    logical,intent(in) :: periodic
+    integer,parameter :: n=33
+    type(keep_split_plan) :: pruned
+    real(real_kind) :: rho(n),velocity(n,3),p(n),metric(n,3),variables(n,9),d(n,n)
+    real(real_kind) :: result(n,5),reference(n,5),area(n),difference
+    logical :: zero_area(3)
+    integer :: axis,i
+    call fill_state(n,.true.,periodic,rho,velocity,p,metric,variables)
+    call derivative_matrix(n,.true.,periodic,d)
+    area=metric(:,1)
+    do axis=1,3
+      metric=0.e0_real_kind
+      metric(:,axis)=area
+      zero_area=.true.
+      zero_area(axis)=.false.
+      call prune_keep_split_plan(split,zero_area,pruned)
+      if(pruned%terms/=98.or.pruned%bases/=37) error stop 'unexpected axis-aligned KEEP split size'
+      if(any(pruned%derivative(:pruned%terms)<1.or.pruned%derivative(:pruned%terms)>pruned%bases)) &
+        error stop 'invalid pruned KEEP basis indices'
+      do i=1,n
+        call keep_split_variables(rho(i),velocity(i,:),p(i),metric(i,:),gamma,variables(i,:))
+      enddo
+      call split_apply(split,n,d,variables,reference)
+      call split_apply(pruned,n,d,variables,result)
+      difference=maxval(maxval(abs(result-reference),dim=1)/ &
+        max(1.e0_real_kind,maxval(abs(reference),dim=1)))
+      if(difference>2.e-10_real_kind) error stop 'pruned KEEP split differs from full split'
+      write(*,'(A,I0,A,I0,A,I0,A,ES16.7)') 'KEEP_PRUNED axis=',axis,' terms=',pruned%terms, &
+        ' bases=',pruned%bases,' scaled_difference=',difference
+    enddo
   end subroutine
 
   subroutine check_pair_equivalence(compact,periodic)
@@ -141,7 +212,7 @@ contains
     integer :: i,j
     call fill_state(n,.true.,periodic,rho,velocity,p,metric,variables)
     call derivative_matrix(n,compact,periodic,d)
-    call split_apply(n,d,variables,result)
+    call split_apply(split,n,d,variables,result)
     reference=0.e0_real_kind
     do i=1,n
       do j=1,n
@@ -166,7 +237,7 @@ contains
     integer :: i
     call fill_state(n,.false.,periodic,rho,velocity,p,metric,variables)
     call derivative_matrix(n,.true.,periodic,d)
-    call split_apply(n,d,variables,result)
+    call split_apply(split,n,d,variables,result)
     kinetic=sum(velocity*result(:,2:4),dim=2)-0.5e0_real_kind*sum(velocity**2,dim=2)*result(:,1)
     pressure_gradient=matmul(d,p)
     balance=sum(kinetic-velocity(:,1)*pressure_gradient)*2.e0_real_kind*pi/real(merge(n,n-1,periodic),real_kind)

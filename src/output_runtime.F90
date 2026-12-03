@@ -2005,6 +2005,9 @@ contains
 
   subroutine compact_control_file(unit,writing,status,source_bytes)
     use keep_sbp63_runtime, only: keep_sbp63_enabled,keep_w1_enabled
+#ifdef ASTR_GPU_CPP
+    use compact_flow_cpp, only: cpp_keep_pruned_mask
+#endif
 #ifdef ASTR_BUILD_TESTING
     use keep_sbp63_runtime, only: keep_sbp63_mms_enabled
 #endif
@@ -2078,6 +2081,13 @@ contains
     ! Keep the existing xyz identity; bits 8 and 9 identify the first directional versions.
     if(lfilter.and.filter_scope=='y') settings(1)=ibset(settings(1),8)
     if(lfilter.and.filter_scope=='y-wall5') settings(1)=ibset(settings(1),9)
+#ifdef ASTR_GPU_CPP
+    ! Identify the effective device tables without growing the fixed-width record.
+    if(use_gpu.and.cpp_keep_pruned_mask/=0) then
+      settings(1)=ior(settings(1),shiftl(int(cpp_keep_pruned_mask,int64),16))
+      settings(1)=ibset(settings(1),25)
+    endif
+#endif
     parameters=0.e0_real_kind
     if(lfilter) parameters(1)=alfa_filter
     if(recon_schem==5) parameters(2)=bfacmpld

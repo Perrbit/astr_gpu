@@ -1,5 +1,6 @@
 module compact_operator
   use mpi
+  use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
   use astr_precision, only: real_kind
   use astr_precision_mpi, only: mpi_real_type
   use compact_line_solver, only: compact_matrix,compact_reference_factor, &
@@ -9,6 +10,7 @@ module compact_operator
   public :: compact_line_partition,partition_compact_line,compact_direction_communicator
   public :: periodic_compact_core,compact_cpu_plan,prepare_compact_cpu,solve_compact_cpu,release_compact_cpu
   public :: compact_derivative_core,compact_derivative_rhs
+  public :: compact_keep_zero_areas
   public :: compact_filter_core,compact_filter_rhs_global
 
   type :: compact_line_partition
@@ -40,6 +42,45 @@ contains
       edge(2)=0.e0_real_kind
       matrix%lower(n)=0.98e0_real_kind
     endif
+  end subroutine
+
+  subroutine compact_keep_zero_areas(dims,halo,partitions,jacob,dxi,comm,global_zero)
+    integer,intent(in) :: dims(3),halo,comm
+    type(compact_line_partition),intent(in) :: partitions(3)
+    real(real_kind),intent(in) :: jacob(-halo:,-halo:,-halo:),dxi(-halo:,-halo:,-halo:,:,:)
+    logical,intent(out) :: global_zero(3,3)
+    type(compact_line_partition) :: part
+    logical :: local_zero(3,3)
+    integer :: axis,component,row,g,low,high,lo(3),hi(3),ierr,ignored
+
+    local_zero=.false.
+    do axis=1,3
+      part=partitions(axis)
+      lo=0
+      hi=dims
+      ! Include all commit nodes and extend only along the sampled stencil axis.
+      do row=0,part%owned-1
+        g=part%first+row
+        low=row-2;high=row+2
+        if(.not.part%periodic) then
+          if(g==0) low=row
+          if(g==part%intervals) high=row
+          if(g==1.or.g==part%intervals-1) then
+            low=row-1;high=row+1
+          endif
+        endif
+        lo(axis)=min(lo(axis),low)
+        hi(axis)=max(hi(axis),high)
+      enddo
+      if(.not.all(ieee_is_finite(jacob(lo(1):hi(1),lo(2):hi(2),lo(3):hi(3))))) cycle
+      do component=1,3
+        if(component==axis) cycle
+        ! Require an exact zero operand, not an underflowed product.
+        local_zero(component,axis)=all(dxi(lo(1):hi(1),lo(2):hi(2),lo(3):hi(3),axis,component)==0.e0_real_kind)
+      enddo
+    enddo
+    call MPI_Allreduce(local_zero,global_zero,9,MPI_LOGICAL,MPI_LAND,comm,ierr)
+    if(ierr/=MPI_SUCCESS) call MPI_Abort(comm,ierr,ignored)
   end subroutine
 
   subroutine compact_filter_rhs_global(partition,dim,halo,f,c6,c8,c10,boundary,rhs)

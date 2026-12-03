@@ -8,20 +8,36 @@
 using Real=astr::numerical_real;
 
 namespace astr {
-struct KeepPlan {
-    int term_words=0;
+struct KeepTable {
+    int term_words=0,bases=0;
     int *left=nullptr,*right=nullptr,*component=nullptr,*basis=nullptr;
     unsigned *basis_prefix=nullptr;
     Real *weight=nullptr;
 };
 
+struct KeepPlan {
+    KeepTable table[3];
+    bool common=false;
+};
+
+static int release_keep_table(KeepTable &p)
+{
+    int status=0;
+    void *buffers[]={p.left,p.right,p.component,p.basis,p.basis_prefix,p.weight};
+    for(void *buffer:buffers) if(buffer) {
+        const int freed=static_cast<int>(cudaFree(buffer));
+        if(status==0) status=freed;
+    }
+    p=KeepTable{};
+    return status;
+}
+
 int release_keep(KeepPlan *plan)
 {
     if(!plan) return 0;
     int status=0;
-    void *buffers[]={plan->left,plan->right,plan->component,plan->basis,plan->basis_prefix,plan->weight};
-    for(void *buffer:buffers) if(buffer) {
-        const int freed=static_cast<int>(cudaFree(buffer));
+    for(KeepTable &table:plan->table) {
+        const int freed=release_keep_table(table);
         if(status==0) status=freed;
     }
     delete plan;
@@ -172,13 +188,16 @@ __device__ Real basis_value(Fields f,int axis,int row,int line,int nx,int ny,
     return value;
 }
 
-__global__ void compact_rhs_kernel(Fields f,astr::KeepPlan plan,AstrCompactStencil s,int n,int nx,int ny,int lines,
+template<bool Tiled>
+__global__ void compact_rhs_kernel(Fields f,astr::KeepTable plan,AstrCompactStencil s,int n,int nx,int ny,int lines,
                                    Real gamma,astr::numerical_real *rhs)
 {
     const int row=blockIdx.x*blockDim.x+threadIdx.x,column=blockIdx.y;
     if(row>=n) return;
-    const int g=s.first+row,index=s.start+column,line=index%lines;
-    const int *powers=plan.right+9*(index/lines);
+    const int g=s.first+row,index=s.start+column;
+    const int line=Tiled ? index/plan.bases : index%lines;
+    const int basis=Tiled ? index%plan.bases : index/lines;
+    const int *powers=plan.right+9*basis;
     Real value;
     if(!s.periodic && g==0) {
         const Real center=basis_value(f,s.axis,row,line,nx,ny,powers,gamma);
@@ -195,18 +214,30 @@ __global__ void compact_rhs_kernel(Fields f,astr::KeepPlan plan,AstrCompactStenc
     rhs[row+static_cast<size_t>(n)*column]=value;
 }
 
-__global__ void compact_commit_kernel(Fields f,astr::KeepPlan plan,AstrCompactStencil s,AstrDeviceView nodes,
+template<bool Tiled>
+__global__ void compact_commit_kernel(Fields f,astr::KeepTable plan,AstrCompactStencil s,AstrDeviceView nodes,
                                       AstrDeviceView rhs,int nx,int ny,size_t count,int lines,int nrhs,Real gamma)
 {
     const size_t id=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;
     if(id>=count) return;
-    const int i=id%nx,j=(id/nx)%ny,k=id/(static_cast<size_t>(nx)*ny),node[3]={i,j,k};
+    int node[3],line,first,last;
+    if(Tiled) {
+        const int rows=nodes.extent[0];
+        line=s.start/plan.bases+id/rows;
+        point(s.axis,id%rows,line,nx,ny,node);
+        first=max(0,s.start-line*plan.bases);
+        last=min(plan.bases,s.start+nrhs-line*plan.bases);
+    } else {
+        node[0]=id%nx;
+        node[1]=(id/nx)%ny;
+        node[2]=id/(static_cast<size_t>(nx)*ny);
+        line=s.axis==0 ? node[1]+ny*node[2] : (s.axis==1 ? node[0]+nx*node[2] : node[0]+nx*node[1]);
+        first=(s.start+lines-1-line)/lines;
+        last=(s.start+nrhs+lines-1-line)/lines;
+    }
     for(int a=0;a<3;++a) if(node[a]<s.active_first[a] || node[a]>s.active_last[a]) return;
-    const int line=s.axis==0 ? j+ny*k : (s.axis==1 ? i+nx*k : i+nx*j);
-    // Columns are basis-major. Convert this line's batch bounds to a half-open basis range.
-    const int first=(s.start+lines-1-line)/lines;
-    const int last=(s.start+nrhs+lines-1-line)/lines;
     if(first==last) return;
+    const int i=node[0],j=node[1],k=node[2];
     const unsigned *low=plan.basis_prefix+first*plan.term_words;
     const unsigned *high=plan.basis_prefix+last*plan.term_words;
     Real v[9],result[5];
@@ -217,7 +248,8 @@ __global__ void compact_commit_kernel(Fields f,astr::KeepPlan plan,AstrCompactSt
         while(mask) {
             // Visit set bits in the original term order.
             const int t=32*w+__ffs(static_cast<int>(mask))-1;
-            const int column=(plan.basis[t]-1)*lines+line-s.start;
+            const int basis=plan.basis[t]-1;
+            const int column=(Tiled ? line*plan.bases+basis : basis*lines+line)-s.start;
             Real factor=plan.weight[t];
             for(int c=0;c<9;++c) for(int p=0;p<plan.left[c+9*t];++p) factor*=v[c];
             const Real df=static_cast<const astr::numerical_real *>(nodes.data)[node[s.axis]+nodes.stride[1]*column];
@@ -255,31 +287,36 @@ extern "C" int astr_device_keep_sbp63_convection(void *parent,int total,int star
     return astr::finish_launch(s);
 }
 
-extern "C" int astr_device_keep_prepare(void *parent,int terms,int bases,const int *left,const int *right,
+extern "C" int astr_device_keep_prepare(void *parent,int axis,int terms,int bases,const int *left,const int *right,
                                         const int *component,const int *basis,const Real *weight)
 {
-    if(!parent || terms<1 || bases<1) return ASTR_DEVICE_INVALID_ARGUMENT;
+    if(!parent || axis< -1 || axis>2 || terms<1 || bases<1) return ASTR_DEVICE_INVALID_ARGUMENT;
     astr::State &s=*static_cast<astr::State *>(parent);
-    if(s.keep) return ASTR_DEVICE_INVALID_ARGUMENT;
-    astr::KeepPlan *p=new(std::nothrow) astr::KeepPlan{};
-    if(!p) return static_cast<int>(cudaErrorMemoryAllocation);
+    if(!s.keep) {
+        s.keep=new(std::nothrow) astr::KeepPlan{};
+        if(!s.keep) return static_cast<int>(cudaErrorMemoryAllocation);
+        s.keep->common=axis<0;
+    }
+    if(s.keep->common!=(axis<0)) return ASTR_DEVICE_INVALID_ARGUMENT;
+    astr::KeepTable &p=s.keep->table[axis<0 ? 0 : axis];
+    if(p.left) return ASTR_DEVICE_INVALID_ARGUMENT;
     const int words=(terms+31)/32;
     const size_t mask_count=(static_cast<size_t>(bases)+1)*words;
     const std::unique_ptr<unsigned[]> prefix(new(std::nothrow) unsigned[mask_count]{});
-    if(!prefix) { delete p;return static_cast<int>(cudaErrorMemoryAllocation); }
+    if(!prefix) return static_cast<int>(cudaErrorMemoryAllocation);
     for(int t=0;t<terms;++t) prefix[basis[t]*words+t/32]|=1u<<(t%32);
     for(int b=1;b<=bases;++b) for(int w=0;w<words;++w) prefix[b*words+w]|=prefix[(b-1)*words+w];
-    p->term_words=words;
-    int status=copy_table(s,p->left,left,9*static_cast<size_t>(terms));
-    if(status==0) status=copy_table(s,p->right,right,9*static_cast<size_t>(bases));
-    if(status==0) status=copy_table(s,p->component,component,terms);
-    if(status==0) status=copy_table(s,p->basis,basis,terms);
-    if(status==0) status=copy_table(s,p->basis_prefix,prefix.get(),mask_count);
-    if(status==0) status=copy_table(s,p->weight,weight,terms);
+    p.term_words=words;
+    p.bases=bases;
+    int status=copy_table(s,p.left,left,9*static_cast<size_t>(terms));
+    if(status==0) status=copy_table(s,p.right,right,9*static_cast<size_t>(bases));
+    if(status==0) status=copy_table(s,p.component,component,terms);
+    if(status==0) status=copy_table(s,p.basis,basis,terms);
+    if(status==0) status=copy_table(s,p.basis_prefix,prefix.get(),mask_count);
+    if(status==0) status=copy_table(s,p.weight,weight,terms);
     const int synced=static_cast<int>(cudaStreamSynchronize(s.stream));
     if(status==0) status=synced;
-    if(status!=0) { astr::release_keep(p);return status; }
-    s.keep=p;
+    if(status!=0) { astr::release_keep_table(p);return status; }
     return 0;
 }
 
@@ -334,8 +371,14 @@ extern "C" int astr_device_keep_compact_rhs(void *parent,void *line,const AstrCo
     if(status!=0) return status;
     if(nrhs<1 || nrhs>rhs.extent[1]) return ASTR_DEVICE_INVALID_ARGUMENT;
     const int lines=(s.upper[0]+1)*(s.upper[1]+1)*(s.upper[2]+1)/(s.upper[stencil->axis]+1);
-    compact_rhs_kernel<<<dim3((rhs.extent[0]+127)/128,nrhs),128,0,s.stream>>>(fields(s),*s.keep,*stencil,
-        rhs.extent[0],s.upper[0]+1,s.upper[1]+1,lines,gamma,static_cast<astr::numerical_real *>(rhs.data));
+    const astr::KeepTable &table=s.keep->table[s.keep->common ? 0 : stencil->axis];
+    const dim3 grid((rhs.extent[0]+127)/128,nrhs);
+    if(s.keep->common)
+        compact_rhs_kernel<false><<<grid,128,0,s.stream>>>(fields(s),table,*stencil,
+            rhs.extent[0],s.upper[0]+1,s.upper[1]+1,lines,gamma,static_cast<Real *>(rhs.data));
+    else
+        compact_rhs_kernel<true><<<grid,128,0,s.stream>>>(fields(s),table,*stencil,
+            rhs.extent[0],s.upper[0]+1,s.upper[1]+1,lines,gamma,static_cast<Real *>(rhs.data));
     return finish_compact(s);
 }
 
@@ -348,9 +391,17 @@ extern "C" int astr_device_keep_compact_commit(void *parent,void *line,const Ast
     int status=astr_compact_distributed_views(line,&rhs,&solution,&nodes);
     if(status!=0) return status;
     if(nrhs<1 || nrhs>rhs.extent[1]) return ASTR_DEVICE_INVALID_ARGUMENT;
-    const size_t count=s.fields[ASTR_DEVICE_RHS].view.stride[3];
     const int lines=(s.upper[0]+1)*(s.upper[1]+1)*(s.upper[2]+1)/(s.upper[stencil->axis]+1);
-    compact_commit_kernel<<<(count+255)/256,256,0,s.stream>>>(fields(s),*s.keep,*stencil,nodes,
-        s.fields[ASTR_DEVICE_RHS].view,s.upper[0]+1,s.upper[1]+1,count,lines,nrhs,gamma);
+    const astr::KeepTable &table=s.keep->table[s.keep->common ? 0 : stencil->axis];
+    if(s.keep->common) {
+        const size_t count=s.fields[ASTR_DEVICE_RHS].view.stride[3];
+        compact_commit_kernel<false><<<(count+255)/256,256,0,s.stream>>>(fields(s),table,*stencil,nodes,
+            s.fields[ASTR_DEVICE_RHS].view,s.upper[0]+1,s.upper[1]+1,count,lines,nrhs,gamma);
+    } else {
+        const int tile_lines=(stencil->start+nrhs-1)/table.bases-stencil->start/table.bases+1;
+        const size_t count=static_cast<size_t>(nodes.extent[0])*tile_lines;
+        compact_commit_kernel<true><<<(count+255)/256,256,0,s.stream>>>(fields(s),table,*stencil,nodes,
+            s.fields[ASTR_DEVICE_RHS].view,s.upper[0]+1,s.upper[1]+1,count,lines,nrhs,gamma);
+    }
     return finish_compact(s);
 }
