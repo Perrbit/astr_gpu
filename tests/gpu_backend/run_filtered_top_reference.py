@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import subprocess
 
+import h5py
 import numpy as np
 
 from prepare_upwind_components import prepare_flat
@@ -25,26 +26,53 @@ def read_phase(path,kind):
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    for name in ('reference','mpiexec','output'):parser.add_argument('--'+name,type=Path,required=True)
+    for name in ('mpiexec','output'):parser.add_argument('--'+name,type=Path,required=True)
+    parser.add_argument('--reference',type=Path,help='frozen CPU and CUDA Fortran executable directory')
     parser.add_argument('--policy',choices=('compatibility','incoming_only','sbli_shock','nonreflecting'),default='compatibility')
     parser.add_argument('--joint-family',choices=('keep','me6','mp7ld_compact'))
     parser.add_argument('--compact',action='store_true')
     parser.add_argument('--filter',choices=('off','explicit10','compact10'),default='off')
     parser.add_argument('--mpi-axes',nargs='*',choices=tuple('xyz'),default=['y','z'])
-    args=parser.parse_args();out=args.output.resolve();out.mkdir(parents=True,exist_ok=False)
+    parser.add_argument('--weno',type=int,choices=(1,2),help='CPU reference for WENO7 or WENO7-Z')
+    parser.add_argument('--weno-joint',action='store_true',help='WENO incoming_only with x+ characteristic outlet')
+    parser.add_argument('--cpu-binary',type=Path,help='current CPU-capable build for the WENO reference')
+    parser.add_argument('--curved-top',action='store_true',help='warp the top of the static WENO plate grid')
+    parser.add_argument('--characteristic',action='store_true',help='use the WENO sensor and selective Roe reconstruction')
+    args=parser.parse_args()
+    if args.weno and (args.joint_family or args.compact):parser.error('WENO reference requires the explicit y+ NSCBC path')
+    if args.weno_joint and (not args.weno or args.policy not in ('incoming_only','nonreflecting')):
+        parser.error('--weno-joint requires --weno and incoming_only or nonreflecting')
+    if args.cpu_binary and not args.weno:parser.error('--cpu-binary is only used for the WENO reference')
+    if args.curved_top and not args.weno:parser.error('--curved-top requires --weno')
+    if args.characteristic and not args.weno:parser.error('--characteristic requires --weno')
+    if not (args.reference or args.cpu_binary):parser.error('--reference or --cpu-binary is required')
+    out=args.output.resolve();out.mkdir(parents=True,exist_ok=False)
     env=os.environ|dict(OMPI_MCA_pml='ob1',OMPI_MCA_btl='self,vader,tcp',OMPI_MCA_osc='pt2pt',
         OMPI_MCA_coll='^cuda,hcoll,ucc',OMPI_MCA_opal_cuda_support='0',ASTR_GPU_SYNC_MODE='explicit',
         ASTR_VALIDATION_RHS_PREFIX='outdat/rhs',ASTR_VALIDATION_RHS_STEP='0',ASTR_VALIDATION_RHS_STEP_END='3')
-    report=dict(policy=args.policy,joint_family=args.joint_family,compact=args.compact,filter=args.filter,cases={})
+    report=dict(policy=args.policy,joint_family=args.joint_family,compact=args.compact,filter=args.filter,
+        reconstruction=args.weno or 3,weno_joint=args.weno_joint,curved_top=args.curved_top,
+        characteristic=args.characteristic,cases={})
     previous=None
     cases=[('cpu_np1',False,1,0),('gpu_np1',True,1,0)]
-    cases += [(f'gpu_np2_{axis}',True,2,'xyz'.index(axis)) for axis in args.mpi_axes]
+    if args.weno:
+        cases=cases[:1]
+        if args.weno_joint or args.curved_top:
+            cases += [(f'cpu_np2_{a}',False,2,'xyz'.index(a)) for a in args.mpi_axes]
+    else:cases += [(f'gpu_np2_{axis}',True,2,'xyz'.index(axis)) for axis in args.mpi_axes]
     for name,gpu,ranks,axis in cases:
         case=out/name;prepare_flat(case,gpu);(case/'outdat/new').mkdir()
+        if args.curved_top:
+            with h5py.File(case/'datin/grid.flatplate.h5','r+') as grid:
+                x,y,z=(grid[c][...] for c in 'xyz')
+                # Both x boundary profiles keep their original y coordinates.
+                grid['y'][...]=y*(1.+.06*np.sin(2.*np.pi*x/10.)*np.cos(2.*np.pi*z/.25))
         groups=convert_case((case/'datin/input.flatplate').read_text())
-        groups['numerics'].update(conschm='543e',difschm='643e',recon_schem=3,lchardecomp=False,lfilter=False,
+        groups['numerics'].update(conschm='543e',difschm='643e',recon_schem=args.weno or 3,
+            lchardecomp=args.characteristic,lfilter=False,
             convection_form='standard',viscous_form='standard',filter_scheme='explicit10')
         groups['boundary']['bctype']=[11,21,41,52,1,1]
+        if args.weno_joint:groups['boundary']['bctype'][1]=22
         if args.joint_family:
             groups['boundary']['bctype'][1]=22
             if args.joint_family=='mp7ld_compact':
@@ -66,7 +94,8 @@ def main():
             host_budget_bytes=-1,device_budget_bytes=-1,device_reserve_bytes=0),checkpoint=dict(enabled=False),
             volume=dict(enabled=False),slices=dict(enabled=False))))
         topology=[1,1,1];topology[axis]=ranks
-        binary=args.reference.resolve()/'bin'/('astr_cuda_fortran' if gpu else 'astr_cpu')
+        binary=(args.cpu_binary.resolve() if args.cpu_binary else
+                args.reference.resolve()/'bin'/('astr_cuda_fortran' if gpu else 'astr_cpu'))
         with (case/'run.log').open('w') as log:
             subprocess.run([str(args.mpiexec.resolve()),'--bind-to','none','-n',str(ranks),str(binary),'run'],
                 cwd=case,env=env|dict(ASTR_FORCE_MPI_TOPOLOGY=','.join(map(str,topology))),stdin=subprocess.DEVNULL,
@@ -75,7 +104,9 @@ def main():
             previous=case
             report['cases'][name]=dict(binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest());continue
         errors={}
-        for phase in ('pre_rhs','pre_rhs_primitives','post_source','post_update'):
+        phases=('pre_rhs','pre_rhs_primitives','post_source','post_update')
+        if args.weno_joint:phases=('boundary',)+phases
+        for phase in phases:
             paths=sorted((previous/'outdat').glob(f'rhs.{phase}.*.bin'))
             if len(paths)!=12:raise AssertionError(('missing phase',phase,len(paths)))
             maximum=0.

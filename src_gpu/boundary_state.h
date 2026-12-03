@@ -40,7 +40,7 @@ int astr_device_nscbc_top_outlet_corner(void *parent,astr_numerical_real gamma,a
 /* Six-order transverse outlet filter. Only the owner prepares its plane;
  * the caller exchanges q halos before and after, then rebuilds primitives. */
 int astr_device_nscbc_outlet_prepare(void *parent);
-int astr_device_nscbc_outlet_filter(void *parent,int npdcj);
+int astr_device_nscbc_outlet_filter(void *parent,int npdcj,int preserve_lower);
 /* Five-variable low-order boundary commands, without blowing or chemistry.
  * Wall states preserve RHS; extrapolation/symmetry reset their selected face. */
 int astr_device_wall41_basic_state(void *parent,int axis,int side,astr_numerical_real tw,astr_numerical_real c2,astr_numerical_real c6);

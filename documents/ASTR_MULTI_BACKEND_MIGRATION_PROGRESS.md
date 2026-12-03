@@ -17812,3 +17812,652 @@ python3 tests/gpu_validation/check_cpp_mb9_catalog.py \
 ```
 
 本次只更新离线验证工具和记录，不修改生产源码或启动新算例。
+
+## 14. MB7 一阶 Steger--Warming 与 WENO7 接替
+
+以 `bf0ca55` 为基点，补接旧 CUDA Fortran 的周期物理空间
+`543e/recon_schem=-1`、`543e/recon_schem=1`。一阶界面通量直接取左右
+两个分裂通量；WENO7 复用旧七点的四组光滑指标、线性权重及 `1e-6` 正则项，
+沿用当前分裂、三方向 halo 和 RK3。混合通量工作区保留原先舍入正通量、
+再舍入和的顺序。既有 MP 分派、默认精度、格式及边界不变。无 WENO5
+物理端、Roe-WENO 或新检查点合同。
+
+本地复用 `build_backend_cpp_native` 的根 CMake 构建。用保留的 CPU
+及旧 CUDA Fortran 静态参考二进制重跑同输入；原新后端的失败日志保留在
+`results/legacy_upwind_mb7_20261202/baseline-first`，其在已读入新配置后
+明确拒绝 `recon_schem=-1`。更新后，以
+[`run_cpp_legacy_upwind_gate.py`](../tests/gpu_backend/run_cpp_legacy_upwind_gate.py)
+比较第一完整步三子步及终步守恒状态、完整步时钟与日志标量：
+
+| 本地代表 | 完整步 | 最大权威场差 | 比较口径 |
+| --- | ---: | ---: | --- |
+| 周期一阶 Sod，`200x8x8`，单卡 | 20 | `9.99e-16` | FP64 缩放差 |
+| 周期 WENO7 Sod，同网格单卡 | 20 | `1.55e-15` | FP64 缩放差 |
+| `16^3` WENO7 TGV，单／双卡 x 分解 | 4 | `8.88e-16` | FP64 缩放差，含完整步 HDF5 |
+| `16^3` WENO7 TGV，双卡混合通量 | 4 | `1.12e-7` 对 CPU；`1.42e-13` 对旧混合 GPU | 绝对差，原门槛 `2e-6` |
+
+混合标量对 CPU 的最大绝对差为 `3.29e-11`，沿用原 `5e-11` 门槛；
+五组时钟与参考一致，并核对已比较的密度和内能为正。
+另以 [`run_cpp_upwind_gate.py`](../tests/gpu_backend/run_cpp_upwind_gate.py)
+的 `--reconstruction 1 --variant me6_filter` 验证周期 WENO7＋ME6
+及显式滤波：新 C++ 双卡对 CPU/旧 GPU 较大阶段差为 `7.40e-13`，
+同拓扑 4 步与 2+2 的权威状态及控制文件逐值/逐字节一致，输出开关不改变推进。
+见[本地结果目录](../results/legacy_upwind_mb7_20261202/)及每组 `report.json`。
+
+本地 `16^3` 双卡 WENO7 的设备缓冲 MPI 对照也通过。原 MP7 的双卡
+推进、开关输出及 2+2 精确恢复重复验证，终态相对参考最大缩放差
+`8.88e-16`，未改其默认计算配置。
+
+DCU 构建复用已完成的小网格并行 I/O 验收缓存副本（FP64、gfx906、
+DTK 26.04、无 Catalyst），源和构建目录独立，不改写旧二进制。
+同步前后按内容散列核对。保留本地源码 mtime 会使已经变更的文件早于
+原缓存对象，导致本次首轮链接准备阶段读到旧 Fortran 模块；
+只将内容变更的 69 个文件更新时间戳，1858 个同内容文件保留原缓存
+时间。后续复用此部署命令时用 `rsync -rc`，不要加 `-t`。
+
+本地单卡 WENO7 在 pinned、`osc=pt2pt` 下完成 Memcheck，0 个错误。
+未显式指定 OSC 的首次观测在 MPI 初始化的 UCX `cuCtxSetFlags`
+处报一个工具错误；它不经过重构核，保留原始日志。
+
+DCU 增量编译和 `ldd -r` 已通过，通用设备状态对象仍保留旧缓存时标；
+候选 SHA-256 为
+`201bb18dfe06390df4e1adf16f31f2099ebbd61dee00f675cc3581aa91537a26`。
+`cancon` 已受理 [作业 129849686](../results/legacy_upwind_mb7_20261202/dcu-submission.txt)：
+单节点 2 卡，两种 Sod 单 rank，以及 WENO7 TGV 双 rank pinned、
+device、device 混合通量，沿用本地冻结输入。计划只回收首步和末步
+匹配证据。位置 `~/weiph/legacy_upwind_mb7_20261202/`。
+
+作业的五组实际运行均正常结束，退出回执为 0；逐 rank 日志确认
+GPUFusion 设备绑定和选择的通信路径。与相同输入的 CPU/旧 GPU
+对照，Sod 一阶及 WENO7 最大 FP64 缩放差分别为 `1.71e-15`、
+`2.46e-15`；双卡 WENO7 TGV 的 pinned/device 均为 `1.11e-15`
+（含第 4 步检查点）。双卡 device 混合通量对 CPU 的场量／标量最大
+绝对差分别为 `1.12e-7`／`3.29e-11`，对旧混合 GPU 场差
+`3.13e-13`，满足原混合门槛。全部比较时钟的不一致为 0。
+见 [报告](../results/legacy_upwind_mb7_20261202/dcu-report.json)、
+[批日志](../results/legacy_upwind_mb7_20261202/slurm-129849686.log)
+及[增量构建](../results/legacy_upwind_mb7_20261202/build-incremental.log)。
+
+从仓库根目录运行以下命令可复核已归档的真机输出，不占用 GPU：
+
+```bash
+PYTHONPATH=tests/gpu_backend python3 results/legacy_upwind_mb7_20261202/verify_dcu.py
+```
+
+至此关闭上述已验证的一阶和 WENO7 接替范围；不认领跨节点、WENO
+物理端／特征空间或强激波生产验证。
+
+## 15. WENO-Z 与 WENO 系列边界
+
+按主计划 WENO-B0--B4 推进，保留 §14 的 WENO7 基线。周期阶段
+接通 C++ `543e/recon_schem=2`：候选通量及四个光滑度指标与原
+WENO7 共用，Z 权重沿用 `src/flux.F90::WENO7Z` 的
+`tau=abs(beta4-beta1)`、`d+d*(tau/(beta+1e-6)^2)` 和逐权重归一化。
+没有变更 CPU 或 WENO7 原权重。该初始验证仅覆盖周期物理空间；
+WENO-Z 混合工作区未开启，后续物理边界见本节后续记录。
+
+周期 Sod 的 CPU 旧参考推进 20 步、修改前 C++ 明确拒绝该格式。
+更新后复用 `build_backend_cpp_native` 增量构建并比较同阶段守恒量：
+
+| 本地 FP64 对照 | 完整步 | CPU/C++ 最大缩放场差 |
+| --- | ---: | ---: |
+| 周期 WENO7-Z Sod，200×8×8，单卡 | 20 | `1.64e-14` |
+| 周期 WENO7-Z TGV，16³，单卡 | 4 | `7.33e-15` |
+| 周期 WENO7-Z TGV，16³，双卡 x 分解、设备 MPI | 4 | `7.33e-15` |
+
+首步三个 RK 子步和最后一个 RK3 子步的密度、内能为正；TGV 的
+最后完整步检查点也纳入场对照，全部时钟一致。原 WENO7 双卡混合
+工作区的场和统计误差与 §14 记录一致。冻结输出和二进制身份见
+[`report.json` 所在目录](../results/weno_boundary_mb7_20261202/)；
+复现入口为 `tests/gpu_backend/run_cpp_legacy_upwind_gate.py`，选
+`--case sod-wenoz` 或 `--case tgv-wenoz --ranks 2 --transport device`。
+
+下一步先冻结物理端 Shu--Osher 的 CPU 参考，分别核对 WENO5/5-Z、
+三阶和端点行，以及反向通量的镜像和 MPI 内部接缝；随后接常规壁面及
+开放边界。特征边界和 MP7-LD 专用 H1 不由本次周期结果放行。
+未提交、查询或运行 DCU 作业。
+
+### 15.1 WENO-B1 常规物理端
+
+WENO7 和 WENO7-Z 使用相同的物理端选择：分别复用 CPU 原有端点
+平均、三阶公式和 WENO5/5-Z，离开端部后用七点模板。正、负分裂
+通量仍按相反次序取样；实际物理端由全局网格位置判定，内部 MPI
+接缝保持七点模板，不对其套用物理端索引。
+
+Shu--Osher 两端 `50`、64×8×8、4 步、`dt=1e-5` 的四组本地
+单/双卡试验中，对流 RHS 最大缩放差 `8.85e-16`，守恒场最大差
+`7.11e-16`。WENO-Z 双卡使用设备 MPI。另有 21 组 FP64 常规
+边界代表试验，覆盖 `31y`、`41x/y/z`、`42x/y`、`411y/421y`、
+`50y/z`、`60x/y/z`、两种 MPI 方向的 LDC、`11/21` 与
+`11/21/41/51`。包括拉伸槽道/入口、y-wavy 等温曲壁和
+双卡设备 MPI 平板。最大阶段对流/全 RHS 缩放差 `2.09e-13`，
+阶段和末步守恒场最大差 `3.55e-15`。检查均未更改已有边界状态公式。
+
+证据见 [B1 和周期结果目录](../results/weno_boundary_mb7_20261202/)。
+复现仍用 `run_cpp_legacy_upwind_gate.py`，例如
+`--case shu-wenoz --ranks 2 --transport device`、
+`--case box-wenoz --boundary 41y --curved --ranks 2`、
+`--case profile-wenoz --ranks 2 --axis y --transport device`。
+是代表性普通边界数值对照，不外推到检查点、NSCBC 专用装配或 DCU。
+
+### 15.2 WENO-B2 选择性 Roe
+
+两种 WENO 复用 C++ 已有的传感器、其 MPI 交换及 Roe 矩阵：标记界面
+在特征空间重构，未标记界面保持物理空间；MP、传感器公式及阈值不变。
+在 Shu--Osher `50/50` 四组（两种重构、各单/双卡）及
+`11/21/41/51` 平板两组（单卡 WENO7，y 双卡 WENO-Z）对照 CPU。
+首步三阶段传感器标记掩码逐点相同，所有夹具实际包含标记/未标记区域，
+最大阶段对流 RHS 缩放差 `6.64e-16`、权威场差 `1.43e-15`；
+未以原始传感器逐位相等替代标记和 RHS 检查。Shu--Osher 双卡
+WENO-Z 使用设备 MPI；双卡平板的 y 向共享面在三个 RK 阶段均有
+187 个标记节点，两侧标记一致。周期 WENO-Z device MPI 和一阶
+Sod 分别复查，缩放场差保持 `7.33e-15`、`9.99e-16`。
+复现参数在 B1 相应测试命令中增加
+`--characteristic`，原始阶段和报告统一保存在上述结果目录。
+
+### 15.3 WENO-B4 续算身份缺口（待决策）
+
+从 B0 未开主滤波的周期 WENO7-Z 第 4 步批次，以相同拓扑、固定
+步长和输出调度，目标改用 `recon_schem=1` 且显式
+`exact_restart=t`。只把最大步数设为 4，因此不推进新轨迹。
+实际退出 0 并从 `step=4,time=4e-4` 进入主循环，证明错误地接受了
+跨格式精确恢复。[零推进日志](../results/weno_boundary_mb7_20261202/probe-cross-weno-restart/run.log)。
+
+`output_runtime::compact_control_file` 的现有 `ASTRCM01` 已包含
+重构编号、特征选择、阈值及边界身份；但标准非紧致、未开主滤波的
+WENO 起点没有标记为需要该记录。建议使新 WENO7/WENO-Z 批次始终
+写现有记录并在精确恢复时匹配；旧 WENO 批次缺少该记录时仅允许
+显式非精确迁移。程序对所有新 WENO 批次和精确恢复进入 WENO
+的方向可执行此限制；旧无标记源恢复到非 WENO 的判别限制与
+实测反例见 15.16。准入修订待批准，尚未修改输出逻辑。
+
+### 15.4 WENO-B3：`12/22` x 向特征入口、出口
+
+两种 `543e` WENO 接入现有 `[12,22,1,1,1,1]` 无黏路径：
+`difschm=643e`、`lchardecomp=f`、`lfilter=f`，保留 `22` 专用
+横向滤波和阶段 RHS 装配。只改变体内重构；边界仍使用已有 NSCBC
+算子。`12` 的旧 CPU 处理与现有 GPU 合同不等价，本轮未改动，也
+未用 CPU 整场差冒充该边界验收。
+
+Mach 3 OpenShock，`64×8×8` 网格区间，`dt=1e-5`，4 完整步。
+测试将出口目标压力提高 1% 以实际激活松弛。单卡 pinned 与双卡
+`2×1×1` device MPI 的首级输入场均与同拓扑 MP7 逐值相同；两类
+WENO 的 `12/22` 面 RHS 与 MP7 逐值一致，超声速均匀入口 RHS 为零，
+出口松弛增量最大 `1.0654e-5`，体内 RHS 与 MP7 最大差 `2.0144e-4`。
+两种 WENO 的 12 个已更新 RK 状态各自跨拓扑逐值相同，密度、内能为正；
+关闭阶段观测不改变终态完整 q。独立的原 CUDA Fortran MP7 基准复查：
+双卡 C++ 的 `post_source` 与 `post_update` 最大缩放差分别
+`6.25e-17`、`6.12e-16`。这次未验证亚声速入口、带黏 x-NSCBC、
+`52` 或交线，不涉及正式输出、续算或 DCU。
+
+复现：`tests/gpu_backend/run_cpp_open_shock_gate.py` 加 `--weno-nscbc`，
+双卡另加 `--ranks 2 --transport device --reference-results <NP1结果>`。
+证据：[NP1](../results/weno_boundary_mb7_20261202/b3_x_nscbc_np1/report.json)、
+[NP2](../results/weno_boundary_mb7_20261202/b3_x_nscbc_np2_device/report.json)、
+[MP7 原参考复查](../results/weno_boundary_mb7_20261202/b3_mp7_regression/report.json)。
+
+### 15.5 WENO-B3：`21/52` 平板顶面
+
+C++ 两种 WENO 复用已有 y+ 特征准备和 RHS，不改边界公式或阶段
+顺序。静态剖面平板配置 `[11,21,41,52,1,1]`、`543e/643e`、
+有黏、主滤波关闭、`lchardecomp=f`，16³ 网格区间，固定
+`dt=1e-6`，4 完整步。非反射、`incoming_only`、旧 `sbli_shock`
+各做 WENO7 单卡 pinned 和 WENO7-Z y 双卡 device；两个松弛模式
+再做 WENO7-Z x 双卡 device，覆盖顶面横向滤波的 MPI 接缝。
+
+对照用独立 CPU 同重构及同边界选项。八组的阶段守恒量/原始变量、
+装配后 RHS、末步守恒量最大缩放差分别为 `3.08e-15`、`4.69e-17`、
+`1.43e-15`（守恒量和原始变量合并报告）；时钟一致，关闭诊断
+不改变终态完整 q。所有已更新 RK 状态的最小密度约 `0.9167`、
+最小内能密度约 `0.4092`。CPU 的 `sbli_shock` 和 `incoming_only`
+首级输入场逐值相同，最大 RHS 差 `4.15e-5` 且只在顶面出现，
+表明实际覆盖了激波参考目标，而不是仅验证输入准入。
+
+`sbli_shock` 是既有目标松弛，不是 `sbli_grcbc` 的外部波前/波后
+与总 RHS 耦合。`22/52` 交线亦不由 `21/52` 外推：CPU 的 WENO
+普通 `boucon` 先做 `22` 再做 `41/52`；C++ 的 MP7-LD/H1 等
+专用路径有自己的出口/底壁和顶面装配顺序，KEEP 非反射交线还有
+专用投影。两类待接项不能只通过移除入口检查放行。
+
+复现：`run_filtered_top_reference.py --weno 1|2 --policy <模式>`
+生成 CPU 对照，再用 `run_cpp_filtered_top_gate.py --weno 1|2`
+选择同模式和参考，双卡另加 `--ranks 2 --axis y|x --transport device`。
+证据：[nonreflecting NP2-y](../results/weno_boundary_mb7_20261202/b3_52_nonreflecting_w2_cpp/report.json)、
+[incoming_only NP2-x](../results/weno_boundary_mb7_20261202/b3_52_incoming_only_w2_cpp_x/report.json)、
+[sbli_shock NP2-x](../results/weno_boundary_mb7_20261202/b3_52_sbli_shock_w2_cpp_x/report.json)。
+
+### 15.6 WENO-B3：`22/52` 联合 CPU 路径的两个独立问题
+
+沿用 15.5 平板夹具，将 x+ 由 `21` 换为 `22`；比较 CPU 单 rank、
+x 和 y 向双 rank 的首级。同一初场，两种 WENO、两种顶面模式
+`incoming_only` 和 `nonreflecting` 均有相同定位：
+
+- **出口滤波后 halo 未刷新。** y 向双 rank 的首级准备守恒场与
+  单 rank 逐值相同，但 `boundary` 和 `post_source` 的 x 动量 RHS
+  在出口与 MPI 接缝交点（全局零基 `(16,8,4)`）最大绝对差
+  `6.17856e-10`。该分量最大绝对参考值小于 1，缩放差同值；
+  x 分解的边界 RHS 差小于 `1e-18`。`outflow_nscbc` 在 y 向滤波后
+  先更新本地面原始量，只有 `compact_plate_outlet` 才在切向差分前
+  `qswap`，而 WENO 未被此判据覆盖。建议仅补 WENO `22/52`
+  联合路径此处的交换，保留滤波公式、目标及物理面次序，先修 CPU
+  并复验，再接 C++ 的 `incoming_only`；其后获批并完成，见 15.9。
+- **`nonreflecting` 交线重复装配 x 通量。** 专用 KEEP 交线关闭
+  `52` 在 x+ 上的 x 切向导数；一般 WENO 没有这个分支，`52` 又对
+  x+ 求一遍 x 单边通量导数，而 `22` 已求 x 法向导数。另做一组
+  单 rank WENO-Z 首级制造状态：`rho=1+0.01*x`、`T=1/rho`、
+  `u=1`、`v=w=0`、`pout=1`、无黏。此处 x/y 度量正交，无 y/z
+  质量输运，x 方向的线性变化使两种单边差分给出同一贡献。
+  x+/y+ 的质量 `boundary` RHS 在 `incoming_only` 为 `8.85990e-6`，
+  在 `nonreflecting` 为 `1.77198e-5`，比值 `2.00000000000038`；
+  下一行（非交线）逐值相同。建议复用经验证的 KEEP 交线所有权：
+  `22` 给 x 法向和交线 z 项，`52` 给原始 y 法向项，只在总对流
+  RHS 上做一次 y 传入特征投影；需单独审批，不能跟 halo 修复混用。
+
+保留原输入和阶段数据：[WENO-Z incoming_only MPI 对照](../results/weno_boundary_mb7_20261202/b3_joint22_cpu_incoming_only_w2_comparison.json)、
+[非反射交线制造状态](../results/weno_boundary_mb7_20261202/b3_corner_entropy_comparison.json)。
+复跑各目录 `datin/input.*` 与资源，使用 15.5 同一 CPU 参考二进制，
+设置 `ASTR_VALIDATION_RHS_PREFIX=outdat/rhs`、`ASTR_VALIDATION_RHS_STEP=0`，
+按目录名设置 `ASTR_FORCE_MPI_TOPOLOGY=1,1,1|2,1,1|1,2,1`；对齐
+`step00000000.rk01` 的物理节点，`boundary` 是 CPU 通量散度号。
+`sbli_grcbc` 的现有入口参数和阶段谓词仍限定原 KEEP/ME6、MP 或
+H1 路径。它不是旧 `sbli_shock`，不能因 `52` 可运行就宣称已接入。
+
+### 15.7 WENO-B4：已有格式身份的周期精确续算
+
+周期 16³ TGV、`543e/643e`、`explicit10` 主滤波、无黏、固定
+`dt=1e-4`。WENO7 单卡 pinned 与 WENO7-Z x 双卡 device 分别
+做连续 4 步、独立 2 步保存后续算 2 步，以及关闭正式场和检查点的
+4 步。两组的终态各 rank 完整 q（含 halo）、时钟、标量统计、
+15 个检查点数据集和 8 个末步三维场数据集逐字一致。把另一种 WENO
+用于零推进精确恢复，现有 `ASTRCM01` 均正确拒绝。没有修改任何
+检查点代码；该证据仅覆盖启用主滤波而已写入该身份的批次，不能抵消
+15.3 未开主滤波的错误接受。
+
+复现：`tests/gpu_backend/run_cpp_weno_restart_gate.py --weno 1|2`，
+双卡用 `--ranks 2 --transport device`。证据：[WENO7 NP1](../results/weno_boundary_mb7_20261202/b4_weno_exact_np1/report.json)、
+[WENO7-Z NP2-x](../results/weno_boundary_mb7_20261202/b4_weno_z_exact_np2/report.json)。
+
+### 15.8 WENO-B0：周期熵波解析对照
+
+三维周期无黏 Euler，区域各向 `2π`，x 网格 24/48/96 区间、y/z
+各 8 区间。取 `rho=1+0.1*sin(2*x+0.371)`、`u=1,v=w=0`，
+`T=1/rho` 令压力恒定；解析解沿 x 以 `u=1` 平移。主滤波、Roe、
+修复及正式输出关闭，固定 `dt=1e-4`，20 步至 `t=0.002`。
+用独立解析解比较首级 `conv/J` 和末步守恒场；另对照 CPU 同格式。
+
+| 格式 | 首级空间 RHS 最大绝对误差（24/48/96） | 末场最大绝对误差（24/48/96） | 实测空间阶 |
+| --- | --- | --- | --- |
+| WENO7 | `2.390e-4 / 4.837e-6 / 7.281e-8` | `4.797e-7 / 9.634e-9 / 1.481e-10` | `5.63 / 6.05` |
+| WENO7-Z | `2.381e-4 / 4.832e-6 / 7.275e-8` | `4.779e-7 / 9.622e-9 / 1.480e-10` | `5.62 / 6.05` |
+
+去掉三个周期重复端点后的守恒均值最大漂移 `1.34e-15`，密度和
+压力为正；粗网格压力波动最大 `6.51e-10`，细网格降至
+`1.53e-11`，CPU 也可见。解析误差不套用 CPU/C++ 等价门槛：
+两者最大同相位 RHS、末场缩放差分别 `1.38e-14`、`1.82e-15`。
+这三档不支持宣称已测得严格七阶，也不把本平滑夹具的两种格式差异
+用于推断激波分辨率。复现：`tests/gpu_backend/run_cpp_weno_entropy_wave_gate.py`；
+[原始误差和二进制身份](../results/weno_boundary_mb7_20261202/b0_entropy_wave_r3/report.json)。
+
+### 15.9 WENO-B3：`22/52 incoming_only` 时序修复与接入
+
+按批准方案限制在 `11/22/41/52/1/1` 静态剖面、五变量、
+`543e/643e` WENO 联合边界。CPU 在出口 y 向滤波后、计算出口
+法向/切向 RHS 前刷新 halo，不改 CPU 滤波行、状态目标或边界顺序。
+两种 WENO 的 y 双 rank 对照 CPU 单 rank，原 `6.18e-10` 出口
+边界 RHS 差修复后为 `4.88e-19`；WENO-Z x 双 rank 亦通过。
+
+C++ 复用现有出口、顶面阶段核。首次对照突出底壁与出口的旧核
+语义差：旧 kernel 保持下边缘滤波行不变，而 WENO CPU 在施加
+`41` 前先滤此行，最大首级 RHS 差 `1.27e-5` 落在 `(16,0,4)`。
+新路径独立选择 CPU 原下端滤波系数、出口 RHS 后施加底壁，且
+沿用 CPU 在出口底角不装配 z 切向项的范围。其他格式仍保持
+原出口滤波、底壁顺序与切向范围，没有引入新数值公式。
+
+用 16³、`dt=1e-6`、4 步有黏夹具检验五组本地 CUDA C++：
+WENO7 单卡及 y 双卡 pinned；WENO-Z 单卡 pinned、x/y 双卡
+device。对修订 CPU 参考，边界 RHS（换为同号）、完整阶段 RHS
+及终态场最大缩放差分别为 `2.00e-17`、`3.50e-17`、`2.31e-15`。
+96 份逐 rank RK 更新快照均有限，最小密度/内能密度约
+`0.98047 / 0.43556`；关闭观测后终态完整 q 不变。原 MP7-LD
+`743e/643c` `incoming_only` 单卡对照冻结 CPU 和 CUDA Fortran
+的 RHS 差分别为 `1.63e-11` 和 `4.01e-13`，保留原结果。
+
+复现：`run_filtered_top_reference.py --cpu-binary <astr> --policy incoming_only
+--weno 1|2 --weno-joint --mpi-axes y x` 生成 CPU 参考，再以同格式
+和 `--weno-joint` 调用 `run_cpp_filtered_top_gate.py`。证据：
+[CPU 拓扑复验](../results/weno_boundary_mb7_20261202/b3_jointfix_w2_cpu/report.json)、
+[WENO-Z NP2-y device](../results/weno_boundary_mb7_20261202/b3_jointfix_w2_cpp_2y_device_end/report.json)、
+[MP7-LD 回归](../results/weno_boundary_mb7_20261202/b3_jointfix_mp7ld_regression/report.json)。
+不包含 `nonreflecting` 联合交线、`sbli_grcbc`、正式输出/续算或 DCU。
+
+### 15.10 WENO-B3：`12/22` 亚声速特征投影验证
+
+沿用 OpenShock `64×8×8` 笛卡尔网格及 `[12,22,1,1,1,1]`
+阶段装配，改用 `ninit=3` 的光滑非均匀亚声速初场（参考 Mach 0.6），
+不初始化激波。固定 `dt=1e-5`，4 步、无黏、无主滤波与海绵。
+横向状态均匀，用每级已准备的守恒场独立构造 Euler 负声学模的
+投影 `P-`，并据此重建边界参考 RHS：入口取 `P-` 的内部单边通量
+导数及其余四模的状态松弛；出口取其余四模的内部单边通量导数及
+`P-` 的压力松弛。两面的传入、传出贡献均非零，一起检验真实阶段
+装配，不把共用算子的 MP7 结果当独立参考。
+
+WENO7 与 WENO-Z 的 12 个 RK 阶段在单卡 pinned 和双卡 x 分解
+device 上均通过：入口、出口解析 RHS 最大缩放差分别为
+`3.11e-17`、`1.30e-16`，两种格式各自跨拓扑的阶段守恒场逐值
+一致，且密度和内能为正，关闭阶段观测不改变终态。该夹具验证
+正向亚声速流，倒流另见 15.15；未覆盖横向非均匀入射。
+
+复现：`run_cpp_open_shock_gate.py --weno-nscbc --subsonic-faces`，
+双卡另加 `--ranks 2 --transport device --reference-results <NP1>`。
+[NP1](../results/weno_boundary_mb7_20261202/b3_subsonic_all_rk_np1/report.json)、
+[NP2-x](../results/weno_boundary_mb7_20261202/b3_subsonic_all_rk_np2/report.json)。
+
+### 15.11 WENO 尚未接入的专用边界
+
+| 路径 | 现有实现与实际缺口 | 下一步 |
+| --- | --- | --- |
+| `22/52 nonreflecting` | 原 WENO CPU 交线重复 x 通量；兼有出口滤波后 halo 时序问题。仅 `incoming_only` 已修，不能套用其角线合同 | 审批后，共用已通过 KEEP 验证的唯一方向装配与总 RHS 投影；复验制造状态、角线各项及 x/y MPI |
+| 普通几何入射 `sbli_grcbc` | C++ 有外部斜激波状态和总 RHS 特征更新核，但 `prepare_top_boundary_cpp` 和 CPU `nscbc_incident_parameters` 不接 WENO。旧 `sbli_shock` 松弛通过不覆盖几何入射 | 冻结对应 `41` 有黏/`421` 无黏交线、出口底行及法向分类，批准后仅将 WENO 接入已选定的边界合同，验证各阶段而非只放开启动 |
+| H1 `sbli_grcbc` | `astr_device_upwind_high_order_axis` 固定 MP7-LD（重构 5），光滑侧 `mp_flux6` 读取 8 个偏置分裂通量；WENO7/-Z 路径只填 7 个值，且 `apply_axis` 拒绝高阶专用和仅界面分支 | 先定义近端分裂正/负通量模板、高阶外点与激波邻域的切换，再做制造解和近端通量独立对照；不能只替换重构编号 |
+| OpenSBLI 守恒边界模式 | CPU 与 CUDA Fortran 有分开的 RK 后守恒状态更新；`validate_conservative_sbli_mode` 指定 `543e/643e` 的 MP7 Roe。普通 C++ WENO 路径未接该专用阶段，即使同为 `11/21/41/52` 也不是普通 NSCBC | 先定义专用状态更新与 WENO 界面、壁面和交点的配合；单独设计迁移，不把解开准入当支持 |
+
+上述条目均不是“已有 WENO 实现只缺 DCU 测试”。已完成本地接入的
+普通边界、x 向特征和 `incoming_only` 联合路径则尚未做目标 DCU
+验收，需本目标另行取得提交与查询授权。
+
+### 15.12 WENO-B3：曲线 `52` 及 `22/52` 与选择性 Roe 联测
+
+继续使用 16³ 静态平板短测，固定 `dt=1e-6`、4 步，主滤波
+关闭。曲线夹具以原拉伸网格为底，变换
+`y'=y[1+0.06 sin(2πx/10) cos(2πz/0.25)]`，底壁与 x 端剖面
+不变，顶面具有非零 x/z 法向分量，变换的 Jacobian 因子始终 ≥0.94。
+未更改求解器公式或目标状态。CPU 的 x/y/z 代表复验均在
+`2e-10` 内；其中 `21/52 nonreflecting` 的 z 分解与 CPU
+单 rank 阶段 RHS 相差 `1.20e-11`，并非逐值一致。
+
+| 曲线 WENO 矩阵 | CUDA C++ 拓扑与传输 | 同 CPU 单 rank 的最大阶段 RHS 缩放差 |
+| --- | --- | ---: |
+| `21/52 nonreflecting`，WENO7 | 单卡 pinned、双卡 z device | `1.20e-13` |
+| `21/52 incoming_only`，WENO-Z | 双卡 x device | `3.04e-17` |
+| `22/52 incoming_only`，WENO-Z | 单卡 pinned、双卡 y device | `2.61e-17` |
+
+另在原拉伸平板上，WENO-Z `22/52 incoming_only` 启用选择性
+Roe，双卡 y 分解、device MPI。12 个 RK 阶段各有 2442--2758
+个标记物理节点（CPU 单域计数），GPU 局部掩码与 CPU 切分逐值
+一致；完整阶段 RHS 最大缩放差 `3.58e-17`，末步守恒场
+`2.31e-15`。六组共 120 份更新阶段快照均有限，最小密度与内能
+密度为 `0.91667`、`0.40923`，关闭阶段观测不改变终态完整 q。
+
+复现：参考脚本 `run_filtered_top_reference.py` 使用 `--curved-top`
+生成曲线夹具；C++ 对照 `run_cpp_filtered_top_gate.py` 读取同一
+几何。Roe 联测两脚本加 `--weno 2 --weno-joint --characteristic`。
+证据：[曲线非反射 NP2-z](../results/weno_boundary_mb7_20261202/b3_curve_top_nonreflecting_w1_cpp_2z/report.json)、
+[曲线联合出口 NP2-y](../results/weno_boundary_mb7_20261202/b3_curve_joint_incoming_only_w2_cpp_2y/report.json)、
+[联合出口与 Roe](../results/weno_boundary_mb7_20261202/b3_joint_wenoz_selective_roe_cpp/report.json)。
+不外推至 `22/52 nonreflecting`、几何入射 `sbli_grcbc` 或 DCU。
+
+### 15.13 DCU 普通 WENO 短测入口与本地演练
+
+`tests/gpu_backend/run_weno_portable_batch.py` 只用 Python 标准库；
+复用 MB6/MB7 的节点内 MPI 环境和启动函数。本地用 `--mpiexec`，
+获批 DCU 分配内显式选择 `--slurm-steps` 以沿用既有任务步绑定。
+`prepare --evidence <15节本地结果> --output <inputs>` 打包已有
+夹具并记录输入 SHA256，`run --backend cuda|gpufusion --binary <astr>
+--mpiexec <MPI> --inputs <inputs> --output <新目录>` 使用同一
+构建分别运行 CPU 和指定 GPU 后端。检查实际各 rank 的设备、
+后端与传输，比较同拓扑、同相位的全部 12 个 RK 阶段。只留测试
+快照/日志，关闭正式场、续算文件和渲染。
+
+| 夹具 | 目标划分 | 传输 | 本地 CPU/C++ 最大阶段 RHS 缩放差 |
+| --- | --- | --- | ---: |
+| 周期 TGV WENO-Z | NP2-x | device | `4.44e-12` |
+| 物理端 Shu--Osher WENO7、选择性 Roe | NP2-x | pinned | `1.78e-15` |
+| 物理端 Shu--Osher WENO-Z、选择性 Roe | NP2-x | device | `7.78e-16` |
+| LDC 顶盖/角点 WENO-Z | NP1 | pinned | `4.72e-16` |
+| 曲线 `21/52 nonreflecting` WENO7 | NP2-z | device | `1.21e-11` |
+| `22/52 incoming_only` WENO-Z、选择性 Roe | NP2-y | device | `3.58e-17` |
+
+本地 CUDA 演练的最大守恒场缩放差 `9.04e-15`，状态均有限且密度/
+内能为正，步长日志一致，三组选择性 Roe 掩码逐点相同且两类标记
+均非空。证据：[输入清单](../results/weno_boundary_mb7_20261202/dcu_portable_rehearsal/inputs/inputs.json)、
+[本地报告](../results/weno_boundary_mb7_20261202/dcu_portable_rehearsal/nvidia/report.json)。
+建议 DCU 首批单节点、2 DCU、2 rank、每 rank 2 CPU 核、10 分钟，
+在获准工作目录复用兼容的 FP64 GPUFusion 诊断构建缓存。该批不检查
+`22/52 nonreflecting` 联合交线、几何入射或 WENO 新检查点身份；
+本节本地演练完成时还未提交；其后获批提交见 15.18。
+
+### 15.14 `sbli_grcbc` 接入前的 `421` 出口底角隔离检查
+
+核对 10.102 和 10.126：GRCBC 的外部参考、`hn`、入射特征完备
+RHS 可与体内重构分开复用。10.102 的无黏 `421` 夹具展向均匀，
+不能检出出口底角的 z 通量所有权。10.126 的三维非零展向验收
+仅批准了有黏 `41`：CPU `outflow_nscbc` 的 `spanwise_jfirst`
+在该底壁取 0；无黏 `421` 仍从 `js=1` 开始。当前 C++ 通用 GRCBC
+阶段调用 `nscbc_outlet_x(...,include_lower_z=1,...)`，两者在
+`421` 上不等价。这个差异独立于 WENO 和新接通的 `incoming_only`。
+
+复用 10.102 的 16³ Ma=2、40°、`x_entry=0.25`、`11/22/421/52/1/1`
+无黏 KEEP 夹具，只把初场展向速度改为 `w=0.03 sin(2πz/0.125)`。
+零滤波指主滤波关闭，保留原出口横向滤波。本地单 rank 同一构建的
+CPU/C++ 比较首个完整步。首级准备场最大差 `3.33e-16`；尚未
+施加几何入射完备更新时，`incident_pre` 的 RHS 差已达 `5.05e-5`，
+集中在 x+/y- 交线，线外最大差 `3.46e-19`。从已准备的同阶段
+`q` 独立计算相同 Cartesian `F_z` 的二阶周期中心散度后，
+`GPU−CPU` 与该负散度的最大残差 `2.37e-19`。首级更新场最大
+绝对差 `1.65e-5`，随后下一阶段的出口近壁行已受到影响。这里
+不是可依靠后续强制滑移消除的纯诊断行差异。
+
+建议顺序：先让 WENO7/WENO-Z 复用 **10.126 的三维有黏 `41`
+GRCBC 合同**，包括出口预施底壁交点、出口滤波/RHS、顶面原始
+RHS、黏性及最后传入特征更新；不改公式，不把 H1 或 `421` 一起
+放行。首轮沿用同一静态剖面、无主滤波的 16³ 四步夹具；另测
+非零出射波保持、入口顶角归属以及 x/y MPI。无黏 `421` 需单独
+批准并修订现有 CPU 底角 z 项后，再冻结 3D 参考并接 WENO。
+GRCBC 现行出口顶角 `u_x<c` 拒绝条件保留，不能从本轮扩展到
+曲线出口法向分类。未改 CPU/GPU 求解器或运行准入。
+
+证据及实际输入：[无黏 `421` 首步隔离对照](../results/weno_boundary_mb7_20261202/b3_grcbc_slip_existing_probe/report.json)，
+目录中的 `cpu`/`gpu` 保存同一构建运行的逐阶段守恒场与单项 RHS。
+
+### 15.15 WENO-B3：`22` 亚声速与超声速倒流阶段验证
+
+沿用 15.10 无黏 `12/22` 夹具（`64×8×8`、`dt=1e-5`、4 步），
+保持 x- 正向亚声速，只用光滑 x 向过渡将 x+ 初速度分别设为
+`-0.5` 与 `-2.4`。各 RK 阶段核对实际边界法向马赫数落在对应
+区间。独立 Euler 特征投影从同阶段 q 分离正/负声学及其余三模；
+亚声速倒流要求保留非零的正声学出射分量，超声速倒流要求无
+出射贡献，全部五模按原倒流恢复关系。没有修改生产出口核。
+
+| `22` 倒流 | 独立出口 RHS 最大缩放差 | 出射贡献最大绝对值 |
+| --- | ---: | ---: |
+| 亚声速（`-1<M_n<0`） | `7.46e-17` | `7.15e-3` |
+| 超声速（`M_n<-1`） | `9.03e-17` | `0` |
+
+两种重构各做单卡 pinned 与 x 双卡 device。12 个 RK 更新状态
+密度、内能为正，同一格式跨拓扑逐值一致，关闭观测不改变终态。
+正向亚声速的参考公式复验通过。该冻结配置不外推到带黏 x 端、
+曲线 GRCBC 出口角线或接近声速的分类切换。
+
+复现：`run_cpp_open_shock_gate.py --weno-nscbc --subsonic-faces
+--outlet-backflow subsonic|supersonic`，双卡另加
+`--ranks 2 --transport device --reference-results <NP1>`。
+[亚声速 NP2](../results/weno_boundary_mb7_20261202/b3_outlet_backflow_subsonic_np2/report.json)、
+[超声速 NP2](../results/weno_boundary_mb7_20261202/b3_outlet_backflow_supersonic_np2/report.json)。
+
+### 15.16 WENO-B4：精确身份修订对旧无标记源的边界
+
+用 15.3 同一未开主滤波的 step 4 WENO-Z 检查点，保持输出开关/
+调度、步长和拓扑，设置 `max_steps=4`。同格式 WENO-Z、WENO7、
+MP7 与 `643e` 中心四种目标均以 `exact_restart=t` 返回 0，且
+恢复到 step 4，没有新推进。因而仅对目标 WENO 打开既有
+`ASTRCM01` 的读取要求，不能堵住历史无标记源到标准非 WENO 的方向。
+
+原运行根有 `resources/input.txt`，但它在复用输出目录时不会重写，
+不是逐批次身份。用该运行根的独立副本，改为 `643e` 中心从 step 4
+推进至 step 8，实际写出第 8 步完整批次；新批次仍无 `ASTRCM01`，
+运行根 `input.txt` 的 SHA256 不变，内容仍是 `543e/recon_schem=2`。
+因此不建议解析该文件作为旧批次算法识别，也不能由末场反推格式。
+
+**待决策的可执行范围**：建议不增加旧格式兼容判定。新 WENO7/Z
+批次始终写现有 `ASTRCM01`；所有进入 WENO 的精确恢复都必须匹配，
+且带该记录的 WENO 源恢复至非 WENO 时也拒绝。对既有无标记源转到
+非 WENO，程序无法证明源算法，手工迁移必须选择 `exact_restart=f`。
+如果要求程序机械拒绝最后一种情况，必须对全部无身份批次关闭
+精确恢复，涉及既有非 WENO 批次和各自的新写入策略，另行决策。
+没有修改源码、重启注册或原批次内容。
+
+[四种目标的零推进对照](../results/weno_boundary_mb7_20261202/b4_untagged_restore_matched_schedule.json)、
+[独立副本原位换格式后的新批次](../results/weno_boundary_mb7_20261202/b4_untagged_inplace_provenance_probe/report.json)。
+
+### 15.17 已批准的非反射交线、`41` 几何入射与检查点身份
+
+2026-12-03 按确认范围完成三项本地修订。两种 WENO 的平板
+`11/22/41/52/1/1 nonreflecting` 复用既有交线所有权：`22` 贡献
+x 法向和 z 向通量，`52` 在交线贡献原始 y 法向项，合计对流 RHS
+再去除 y 向传入特征。出口滤波后刷新 halo。15.6 的制造状态中，
+CPU/C++ 同相位质量 RHS 均为 `-8.859904120288254e-6`，原有两倍
+贡献消除。16³、固定 `dt=1e-6`、四步 WENO7 单卡、WENO-Z x/y
+双卡 device，与 CPU 最大完整阶段 RHS 缩放差 `3.23e-17`、末场
+`1.12e-15`。比较合计 RHS，不比较两者位置不同的中间边界快照。
+
+`41 sbli_grcbc` 复用已验证的三维有黏低阶合同：出口处预施底壁、
+滤波与出口 RHS、顶面原始 RHS，黏性加入后修正传入特征。
+保持原斜激波参考、末端特征公式、上边界不施横向滤波以及入口
+顶角归属。Ma=2、40°、`x_entry=0.25`、16³、`dt=1e-5` 四步的
+WENO7 单卡、WENO-Z x/y 双卡 device：最大完整阶段 RHS 缩放差
+`2.78e-18`、更新场 `1.22e-15`，所有阶段正值。独立首级声学
+残差 `5.78e-15`；出射改变量 `1.09e-19`，覆盖 1/4 两类传入波，
+黏性增量非零。未扩展 `421`、H1 或曲线 GRCBC。
+
+新 `543e/recon_schem=1/2` 批次即使未开主滤波也写已有 `ASTRCM01`；
+不改 HDF5 布局。周期 16³ WENO7 NP1、WENO-Z NP2-x device 的
+无主滤波 `2+2` 检查通过：全部 15 个状态数据集、末步 8 个场
+数据集、完整 q、统计与时钟逐值一致，关闭输出不改变轨迹。
+两组均拒绝跨 WENO、WENO 到 `643e` 精确续算；旧无标记源进入
+WENO 的精确恢复拒绝，显式非精确迁移接受。旧无标记源到非 WENO
+维持 15.16 的人工非精确迁移要求。
+
+证据：[制造角线](../results/weno_boundary_mb7_20261202/b3_approved_entropy_corner/report.json)、
+[非反射 NP2-y](../results/weno_boundary_mb7_20261202/b3_approved_nonreflecting_w2_y2_final/report.json)、
+[GRCBC NP1](../results/weno_boundary_mb7_20261202/b3_approved_grcbc_w1_single/report.json)、
+[GRCBC NP2-y](../results/weno_boundary_mb7_20261202/b3_approved_grcbc_w2_y/report.json)、
+[检查点 NP1](../results/weno_boundary_mb7_20261202/b4_approved_unfiltered_np1/report.json)、
+[检查点 NP2](../results/weno_boundary_mb7_20261202/b4_approved_unfiltered_np2/report.json)。
+使用 `run_cpp_filtered_top_gate.py --weno-joint --policy nonreflecting`、
+`run_cpp_weno_incident_gate.py` 和 `run_cpp_weno_restart_gate.py --unfiltered`
+复现；当前构建另通过原六例可移植入口，报告在
+`results/weno_boundary_mb7_20261202/dcu_portable_rehearsal/nvidia_approved/`。
+
+### 15.18 `cancon` 双卡 WENO 验收提交
+
+在 `~/weiph/legacy_upwind_mb7_20261202/weno_batch` 冻结本作业程序。
+复用上一批已结束的 FP64 `gfx906` GPUFusion 源码/构建路径、对象
+和 `.mod` 文件，仅同步有变更的源码，以原 CMake 配置增量编译。
+抽查 `device_state.cu.o` 的时间戳和大小前后不变；GPU 与 Fortran
+重编完成后耗时主要在 `lld`，没有重建缓存或另起编译。
+新二进制 SHA256 `919504c478037d4de7adb232f09bccab65b3cf67e0aaca807962eca9fca33fe5`，
+SHA256、`ldd -r` 缺失库/未解析符号和脚本预检通过。
+
+已按授权仅提交作业 `129867110`：`kshdnormal`，单节点、2 DCU、
+2 rank、每 rank 2 CPU 核、10 分钟；运行 15.13 六例，不写正式场、
+检查点或渲染。计算节点 `b13r1n17` 的二进制校验通过；任务
+终态 `FAILED 1:0`（45 秒）。首例 CPU `129867110.0` 完成四步；
+GPU `129867110.1` 在 `MPI_Init` 中失败，未出现 `ASTR_GPU_CPP rank=`
+或推进日志。GPU 日志的致命链是 `mlx5_2` 的 `ibv_create_ah`
+返回 `Invalid argument`，随后 `ucp_ep_create` 报 `Address not valid`。
+同样的 PMIx `BAD-PARAM` 告警也出现在成功完成的 CPU 步中，
+仅凭此不能认定 PMIx 是致命原因。计算节点动态库预检未发现缺失库
+或未解析符号；没有 WENO 数值比较结果。
+
+该验证只用单节点，不需要 IB。下一批候选局部脚本仅从 GPU-aware
+MPI 的 `UCX_TLS=rc,posix,sysv,self,rocm` 去掉 `rc`，保留 ROCm
+设备内存支持和 `ASTR_GPU_HALO_TRANSPORT=device`，不宣称已经
+测得 IPC 零拷贝或跨节点 RDMA。不改数值门槛、不切换到 pinned，
+继续用同一哈希二进制、同样六例及原资源限额。旧平台脚本/作业
+和证据不改；下一任务提交及查询另待授权。
+
+### 15.19 `41 sbli_grcbc` 的 WENO 正式输出及精确续算
+
+现有 `joint_sbli_output_case` 直接复用已经接通的有黏 GRCBC
+判据，无须额外修改生产输出注册。延续 15.17 的 16³ Cartesian
+静态剖面（`543e/643e`、`dt=1e-5`、无主滤波）及 `11/22/41/52`
+物理边界。分别执行 WENO7 单卡 pinned、WENO-Z y 双卡 device，
+每组比较关输出连续 4 步、开检查点与三维场连续 4 步、独立
+2 步写出后恢复推进 2 步。续算目录刻意不留网格、初场或入口剖面，
+实际从已保存资源恢复；检查点同时包含 `ASTRCM01` 和
+`sbli-grcbc-v3`。所有 15 个权威数据集、控制记录、各 rank 的
+完整终态 q（含 halo）、步长时钟及末步 8 个三维场数据集逐值
+一致；输出开关不改变实际推进，CPU/设备完整 RHS 最大缩放差仍为
+`2.78e-18`。未扩展到更换 MPI 拓扑、曲线 GRCBC 或 `421`。
+
+复现：`run_cpp_weno_incident_gate.py --checkpoint`。
+[WENO7 NP1](../results/weno_boundary_mb7_20261202/b4_weno_grcbc_w1_single_final/report.json)、
+[WENO-Z NP2-y](../results/weno_boundary_mb7_20261202/b4_weno_grcbc_w2_y_final/report.json)。
+
+### 15.20 单节点双 DCU 复测通过
+
+获批复测 `129904636` 在 `b13r3n14` 完成，`COMPLETED 0:0`，
+作业墙钟 54 秒（短测包括 MPI 启动和诊断输出，不是性能数据）。
+不重编，继续使用 `919504c4...` 的同一 FP64 `gfx906` GPUFusion
+二进制、同六例和同输入清单；仅撤下单节点不需要的 UCX `rc`，
+保留 `posix,sysv,self,rocm` 和原设备 MPI 请求，计算节点 SHA256 与
+动态库预检通过。旧任务和证据未改。
+
+| 代表例 | 通信 | 同拓扑 CPU/GPU 阶段 RHS 最大缩放差 |
+| --- | --- | ---: |
+| 周期 WENO-Z TGV | NP2-x device | `4.10e-12` |
+| WENO7 Shu--Osher、选择性 Roe | NP2-x pinned | `2.44e-15` |
+| WENO-Z Shu--Osher、选择性 Roe | NP2-x device | `3.33e-15` |
+| WENO-Z LDC 顶盖/角点 | NP1 pinned | `5.84e-16` |
+| 曲线 `21/52 nonreflecting` WENO7 | NP2-z device | `1.21e-11` |
+| `22/52 incoming_only` WENO-Z、选择性 Roe | NP2-y device | `3.23e-17` |
+
+最大阶段守恒场缩放差 `9.04e-15`，所有物理点密度、内能为正，
+三组 Roe 的选择掩码逐点一致。日志核对了实际 GPUFusion rank
+设备和请求的通信后端；不据此推断 UCX 内部一定为 IPC 零拷贝。
+本批不含联合 `22/52 nonreflecting`、GRCBC、正式输出和精确续算，
+也不代表跨节点 RDMA。证据：[报告](../results/weno_boundary_mb7_20261202/dcu_node_local_129904636/report.json)、
+[平台日志](../results/weno_boundary_mb7_20261202/dcu_node_local_129904636/slurm-129904636.log)。
+
+### 15.21 无黏 `421 sbli_grcbc` 出口底角修复与 WENO 接入
+
+按批准的既有 CPU 修复范围，在低阶无黏 `421` GRCBC 的出口底角
+补装配既有 z 向输运；原 `16³` 非零展向 KEEP 夹具首级 x+/y-
+线 RHS 的 CPU/C++ 差由 `5.05e-5` 降至 `2.17e-19`，非零贡献
+仍约 `5.05e-5`。WENO7/WENO-Z 接入同一入射合同，不改滑移边界、
+外部激波状态和入射特征公式。
+
+为避免法向均匀初场掩盖差异，在原展向扰动上增加 y 向变化。
+首次 WENO-Z 对照的首级准备场一致，但外部波修正前出口底角 RHS
+差 `3.57e-7`，原因是 CPU 在滑移状态施加前滤波底行而旧 C++ 核
+跳过该行。新 WENO `421` 在同一相位使用已存在的 CPU 端点滤波，
+其他 GRCBC 模式不变。旧 C++ KEEP 对照在这个额外法向变化夹具
+仍有约 `1.22e-8` 的第二阶段准备场差，未改变其滤波行为。
+
+最终 WENO7 单卡 pinned、WENO-Z y/z 双卡 device 各 4 步，
+对修正 CPU 的最大阶段 RHS 缩放差 `1.73e-18`、更新场差 `1.12e-15`，
+所有阶段密度与内能为正。独立入射声学残差 `2.67e-15`；出射
+特征变化 `8.14e-20`。WENO-Z 双卡 y 的 `2+2` 精确续算、输出
+隔离、15 个状态数据集和 8 个末步场数据集逐值通过。
+复现：`run_cpp_weno_incident_gate.py --inviscid --wall-normal-shear`，
+原 KEEP 漏项复验用 `--keep --inviscid`（无 `--wall-normal-shear`）。
+[KEEP 修复](../results/weno_boundary_mb7_20261202/b3_inviscid_421_keep_repair/report.json)、
+[WENO7 NP1](../results/weno_boundary_mb7_20261202/b3_inviscid_421_w1_single_shear_final/report.json)、
+[WENO-Z NP2-y 续算](../results/weno_boundary_mb7_20261202/b3_inviscid_421_w2_y_shear_final/report.json)、
+[WENO-Z NP2-z](../results/weno_boundary_mb7_20261202/b3_inviscid_421_w2_z_shear_final/report.json)。
+
+### 15.22 WENO-B0--B4 代表验收收口
+
+| 阶段 | 已验收证据 | 未外推的范围 |
+| --- | --- | --- |
+| B0 周期 | CPU 原 WENO-Z 权重移植；Sod、TGV、解析熵波，见 15 与 15.8 | 不新增 WENO-Z 混合工作区 |
+| B1 常规物理端 | Shu--Osher 以及 `11/21/31/41/42/411/421/50/51/60` 与 LDC 的代表拓扑/几何，见 15.1 | 不声明所有方向组合 |
+| B2 选择性 Roe | CPU 同阶段重构、精确掩码、MPI 内部接缝与 `22/52 incoming_only`，见 15.2、15.12 | 不增加传感器或默认值 |
+| B3 特征开放端 | `12/22` 正流/倒流、`52` 普通及激波松弛、联合出口交线、`41/421 sbli_grcbc`，见 15.4--15.6、15.9--15.12、15.15、15.17、15.21 | H1、OpenSBLI 专用链仍需独立设计，见 15.11；GRCBC 生产长窗未测 |
+| B4 目标平台与续算 | 周期与 `41/421` 同拓扑精确与输出隔离，见 15.7、15.17、15.19、15.21；单节点 DCU 六例，见 15.20 | 专用几何入射、联合非反射与续算目前只有本地 CUDA 代表证据；无跨节点性能结论 |
+
+最终本地二进制 `49014081...` 的 [MP7 OpenShock 双卡回归](../results/weno_boundary_mb7_20261202/b3_final_mp7_regression/report.json)
+仍匹配旧 CUDA Fortran：阶段 RHS `6.25e-17`、更新场 `6.12e-16`。
+WENO7 原周期混合存储的结果见 14 和 15 首段；没有改精度或混合
+存储默认。未进行 Git 写操作，也未见于本目标范围的新 DCU GRCBC
+测试；不得用普通 DCU 六例替代专用边界验证。

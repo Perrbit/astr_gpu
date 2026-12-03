@@ -298,7 +298,8 @@ __global__ void outflow21_state(AstrDeviceView q,AstrDeviceView rho,AstrDeviceVi
     return;
 }
 
-template<bool high_order> __global__ void outflow_filter_y(AstrDeviceView q,AstrDeviceView plane,int im,int jm,int km,int npdcj)
+template<bool high_order> __global__ void outflow_filter_y(AstrDeviceView q,AstrDeviceView plane,int im,int jm,int km,
+    int npdcj,bool preserve_lower)
 {
     const size_t id=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;
     const size_t nodes=static_cast<size_t>(jm+1)*(km+1);
@@ -313,7 +314,7 @@ template<bool high_order> __global__ void outflow_filter_y(AstrDeviceView q,Astr
         at(plane,0,j,k,c)=astr::high_open::filter6(line,row);
         return;
     }
-    if(j==0 && lower) {
+    if(j==0 && lower && preserve_lower) {
         // The low-order plate's imposed bottom-wall state is not filtered.
         value=at(q,im,j,k,c);
     } else if((lower && j==1) || (upper && j==jm-1)) {
@@ -321,9 +322,11 @@ template<bool high_order> __global__ void outflow_filter_y(AstrDeviceView q,Astr
         value=(Real(1.0)/Real(16.0))*at(q,im,end,k,c)+Real(.75)*at(q,im,end+dir,k,c)
             +(Real(3.0)/Real(8.0))*at(q,im,end+2*dir,k,c)-Real(.25)*at(q,im,end+3*dir,k,c)
             +(Real(1.0)/Real(16.0))*at(q,im,end+4*dir,k,c);
-    } else if(upper && j==jm) {
-        value=(Real(15.0)/Real(16.0))*at(q,im,j,k,c)+Real(.25)*at(q,im,j-1,k,c)
-            -(Real(3.0)/Real(8.0))*at(q,im,j-2,k,c)+Real(.25)*at(q,im,j-3,k,c)-(Real(1.0)/Real(16.0))*at(q,im,j-4,k,c);
+    } else if((lower && j==0) || (upper && j==jm)) {
+        const int dir=lower && j==0 ? 1 : -1;
+        value=(Real(15.0)/Real(16.0))*at(q,im,j,k,c)+Real(.25)*at(q,im,j+dir,k,c)
+            -(Real(3.0)/Real(8.0))*at(q,im,j+2*dir,k,c)+Real(.25)*at(q,im,j+3*dir,k,c)
+            -(Real(1.0)/Real(16.0))*at(q,im,j+4*dir,k,c);
     } else if((lower && j==2) || (upper && j==jm-2)) {
         value=(Real(5.0)/Real(8.0))*at(q,im,j,k,c)+Real(.25)*(at(q,im,j-1,k,c)+at(q,im,j+1,k,c))
             -(Real(1.0)/Real(16.0))*(at(q,im,j-2,k,c)+at(q,im,j+2,k,c));
@@ -1224,7 +1227,7 @@ extern "C" int astr_device_nscbc_top_outlet_corner(void *parent,Real gamma,Real 
     return astr::finish_launch(s);
 }
 
-extern "C" int astr_device_nscbc_outlet_filter(void *parent,int npdcj)
+extern "C" int astr_device_nscbc_outlet_filter(void *parent,int npdcj,int preserve_lower)
 {
     if(!parent || npdcj<1 || npdcj>4) return ASTR_DEVICE_INVALID_ARGUMENT;
     astr::State &s=*static_cast<astr::State *>(parent);
@@ -1232,7 +1235,7 @@ extern "C" int astr_device_nscbc_outlet_filter(void *parent,int npdcj)
     if((npdcj!=3 && s.upper[1]<4) || (npdcj!=4 && s.halo<3)) return ASTR_DEVICE_INVALID_ARGUMENT;
     const size_t count=static_cast<size_t>(s.upper[1]+1)*(s.upper[2]+1)*5;
     outflow_filter_y<false><<<(count+255)/256,256,0,s.stream>>>(s.fields[ASTR_DEVICE_Q].view,
-        s.nscbc_outlet_plane.view,s.upper[0],s.upper[1],s.upper[2],npdcj);
+        s.nscbc_outlet_plane.view,s.upper[0],s.upper[1],s.upper[2],npdcj,preserve_lower!=0);
     const int status=astr::finish_launch(s);
     if(status!=0) return status;
     outflow_filter_commit<<<(count+255)/256,256,0,s.stream>>>(s.fields[ASTR_DEVICE_Q].view,
@@ -1247,7 +1250,7 @@ extern "C" int astr_device_nscbc_outlet_filter_high_open(void *parent,int npdcj)
     if(!s.fluid_ready||!s.nscbc_outlet_plane.view.data) return ASTR_DEVICE_NOT_ALLOCATED;
     const size_t count=static_cast<size_t>(s.upper[1]+1)*(s.upper[2]+1)*5;
     outflow_filter_y<true><<<(count+255)/256,256,0,s.stream>>>(s.fields[ASTR_DEVICE_Q].view,
-        s.nscbc_outlet_plane.view,s.upper[0],s.upper[1],s.upper[2],npdcj);
+        s.nscbc_outlet_plane.view,s.upper[0],s.upper[1],s.upper[2],npdcj,true);
     const int status=astr::finish_launch(s);if(status) return status;
     outflow_filter_commit<<<(count+255)/256,256,0,s.stream>>>(s.fields[ASTR_DEVICE_Q].view,
         s.nscbc_outlet_plane.view,s.upper[0],s.upper[1],s.upper[2]);

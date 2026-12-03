@@ -199,10 +199,10 @@ module boundary_state_cpp
       import c_int,c_ptr
       type(c_ptr),value :: parent
     end function
-    integer(c_int) function nscbc_outlet_filter(parent,npdcj) bind(C,name='astr_device_nscbc_outlet_filter')
+    integer(c_int) function nscbc_outlet_filter(parent,npdcj,preserve_lower) bind(C,name='astr_device_nscbc_outlet_filter')
       import c_int,c_ptr
       type(c_ptr),value :: parent
-      integer(c_int),value :: npdcj
+      integer(c_int),value :: npdcj,preserve_lower
     end function
     integer(c_int) function nscbc_outlet_x(parent,npdcj,npdck,include_lower_z,gamma,mach,length, &
         roinf,uinf,vinf,winf,pinf,pout) bind(C,name='astr_device_nscbc_outlet_x')

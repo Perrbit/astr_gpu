@@ -618,6 +618,26 @@ CUDA-aware MPI 不是 NCCL，也不自动证明跨节点 GPUDirect RDMA 生效�
 - 643e 为六阶显式路径的主要代码。
 - 543e 为已有迎风路径使用的代码，还需对应 recon_schem。
 - recon_schem=-1/1/3 分别用于已验证的一阶 Steger-Warming/WENO7/MP7 配置。
+- 共用 CUDA C++/GPUFusion 后端的 `543e` 支持 `recon_schem=-1` 一阶
+  Steger-Warming，仍限周期、物理空间、无黏和无主滤波。
+  `recon_schem=1/2` 为 WENO7/WENO7-Z；当前本地已验证代表常规物理端的
+  WENO5/WENO5-Z 过渡及选择性 Roe，独立于已验证的周期 WENO7 混合通量。
+  `bctype=[12,22,1,1,1,1]` 可与两种 WENO 联用：`difschm='643e'`、
+  无黏、主滤波关闭且 `lchardecomp=f`。此组合复用原 x 向 NSCBC，保留
+  出口专用横向滤波；本地单/双卡已验证。
+  静态剖面平板 `11/21/41/52/1/1` 已验证顶面 `nonreflecting`、
+  `incoming_only` 和旧 `sbli_shock` 目标松弛，使用 `543e/643e`、
+  主滤波关闭且 `lchardecomp=f`。`11/22/41/52/1/1` 已验证
+  `incoming_only` 和 `nonreflecting` 联合出口/顶面；后者在交线
+  对各方向通量只装配一次，再去除 y 向传入特征。该布局也已验证
+  有黏 `41` 的 `sbli_grcbc`，保留原几何入射边界公式并关闭主滤波，
+  不包含高阶 H1；另支持 `11/22/421/52/1/1` 的无黏 `sbli_grcbc`。
+  两种壁面均有本地笛卡尔静态剖面同拓扑精确续算实例。
+  新 WENO 检查点记录重构格式；精确续算进入 WENO 必须匹配，
+  旧无格式记录的批次请显式使用 `exact_restart=f`。
+  单节点双 DCU 已验证 WENO-Z 周期 TGV、两种 WENO 的 Shu--Osher、
+  WENO-Z LDC、曲线 `21/52 nonreflecting` 和 WENO-Z `22/52 incoming_only`。
+  几何入射及精确续算的上述证据仍是本地 CUDA 验证。
 - lchardecomp 和 shkcrt 必须与对应重构方法匹配；AIR5 激波捕获实现不同于单组分。
 - 十阶显式内点滤波采用固定系数，alfa_filter=0.49 不表示按紧致 alpha 公式调强度。
 - 物理边界闭合与内点离散不同，不仅比较格式名称，还需核对边界和滤波行为。

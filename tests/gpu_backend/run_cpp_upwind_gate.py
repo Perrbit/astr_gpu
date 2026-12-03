@@ -19,6 +19,7 @@ def main():
         parser.add_argument('--'+name,type=Path,required=True)
     parser.add_argument('--freeze-only',action='store_true')
     parser.add_argument('--reference-results',type=Path)
+    parser.add_argument('--reconstruction',type=int,choices=(1,3),default=3)
     parser.add_argument('--variant',choices=['inviscid','me6_filter'],default='inviscid')
     parser.add_argument('--ranks',type=int,choices=[1,2],default=1)
     parser.add_argument('--axis',choices=['x','y','z'],default='x')
@@ -35,7 +36,7 @@ def main():
     def run(name,binary,gpu,ranks,steps=4,restore=None,writing=True):
         case=root/name
         prepare_case(case,args.template.resolve(),gpu,False,False,steps=steps,dt=1e-3,
-            numerics=dict(conschm='543e',difschm='643e',recon_schem=3,lchardecomp=False,lfilter=viscous,
+            numerics=dict(conschm='543e',difschm='643e',recon_schem=args.reconstruction,lchardecomp=False,lfilter=viscous,
                 viscous_form='me6_opti' if viscous else 'standard'),physics=dict(diffterm=viscous))
         (case/'datin/input.output').write_text(namelist(dict(output=dict(directory='outdat/new',
             restore_directory=str(restore or ''),exact_restart=True,checkpoint_statistics=False,

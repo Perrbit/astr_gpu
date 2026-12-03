@@ -56,6 +56,7 @@ module fluid_runtime
   logical,save :: x_characteristic_boundaries=.false.
   logical,save :: profile_characteristic_outlet=.false.
   logical,save :: profile_staged_outlet=.false.
+  logical,save :: weno_profile_outlet=.false.
   logical,save :: top_characteristic_boundary=.false.,top_self_filter=.false.,top_viscous_source=.false.
   logical,save :: top_shock=.false.,top_keep_corner=.false.
   logical,save :: top_incident=.false.
@@ -164,7 +165,8 @@ contains
   subroutine cpp_after_flowinit()
     use bc, only: bctype,configure_wall_blowing,wall_blowing_amplitude,wall_blowing_legacy_random,turbinf,configure_profile_inflow, &
       profile_inflow_mach_pressure_enabled,validate_high_order_wall_geometry,profile_nonreflecting_corner_enabled, &
-      profile_low_order_nscbc_enabled,profile_nscbc_outlet_enabled,explicit_profile_nscbc_corrections_enabled
+      profile_low_order_nscbc_enabled,profile_nscbc_outlet_enabled,explicit_profile_nscbc_corrections_enabled, &
+      weno_profile_outlet_enabled,weno_grcbc_enabled
     use boundary_high_order, only: high_order_boundary_enabled,high_order_wall_enabled,high_order_wall_axis
 #ifdef ASTR_BUILD_TESTING
     use keep_sbp63_runtime, only: keep_sbp63_mms_enabled
@@ -247,12 +249,13 @@ contains
       (profile_nscbc_outlet_enabled().and.difschm=='643e'.and..not.explicit_profile_nscbc_corrections_enabled())
     profile_staged_outlet=.not.profile_low_order_nscbc_enabled().and. &
       (explicit_profile_nscbc_corrections_enabled().or.(profile_nscbc_outlet_enabled().and.difschm=='643c'))
-    profile_staged_outlet=profile_staged_outlet.or.high_open
+    weno_profile_outlet=weno_profile_outlet_enabled()
+    profile_staged_outlet=profile_staged_outlet.or.high_open.or.weno_profile_outlet
     if(high_open.and.diffterm) call require(viscous_form=='standard', &
       'C++ H1 connects nodal viscosity; H1 ME6 wall-band assembly is not connected')
     if(x_characteristic_boundaries) call require(conschm=='543e'.and.difschm=='643e'.and. &
-      convection_form=='standard'.and.recon_schem==3.and..not.lchardecomp.and..not.lfilter.and..not.diffterm, &
-      'C++ x-NSCBC stages currently connect inviscid MP7; other boundary/operator combinations remain unconnected')
+      convection_form=='standard'.and.any(recon_schem==[1,2,3]).and..not.lchardecomp.and..not.lfilter.and..not.diffterm, &
+      'C++ x-NSCBC requires inviscid, unfiltered 543e WENO7/WENO7-Z/MP7 without Roe reconstruction')
 #ifdef ASTR_BUILD_TESTING
     if(high_open) call require(.not.any([h1_internal_candidate,h1_near_candidate,h1_blend_candidate,h1_stage_budget_candidate, &
       h1_outlet_filter_candidate,h1_inlet_limited_candidate,h1_inlet_compatible_candidate,h1_compression_sensor_candidate, &
@@ -300,8 +303,21 @@ contains
       (effective_filter_scheme(conschm,difschm,.true.)=='explicit10'.or.compact_filter_selected(conschm,difschm)), &
       'C++ flow requires central/KEEP 643e/643c or MP7 543e/743e, nodal/ME6 viscosity, explicit10/compact10 and RK3')
     if(upwind_convection) then
-      call require(convection_form=='standard'.and.(recon_schem==3.or.recon_schem==5), &
-        'C++ upwind implements standard MP7 or MP7-LD reconstruction')
+      call require(convection_form=='standard'.and.any(recon_schem==[-1,1,2,3,5]), &
+        'C++ upwind implements first-order, WENO7, WENO7-Z, MP7 or MP7-LD reconstruction')
+      if(any(recon_schem==[-1,1,2])) then
+        call require(conschm=='543e','C++ first-order and WENO use 543e convection')
+        if(recon_schem==-1) then
+          call require(all(bctype==1).and.lihomo.and.ljhomo.and.lkhomo.and. &
+            difschm=='643e'.and..not.diffterm.and..not.lfilter.and..not.lchardecomp, &
+            'C++ first-order Steger-Warming requires periodic, inviscid, unfiltered physical-space flow')
+        else
+          call require(.not.high_open.and..not.evolved_wall.and..not.keep_sbp63_enabled.and. &
+            .not.conservative_boundary%enabled.and.(all(bctype/=22).or.x_characteristic_boundaries.or. &
+            weno_profile_outlet.or.profile_characteristic_outlet.or.weno_grcbc_enabled()), &
+            'C++ WENO does not connect this dedicated high-order, conservative or joint outlet RHS')
+        endif
+      endif
     endif
     call get_case_option('gpu_precision_mode',precision,status=env_status)
     if(env_status==1) precision='fp64'
@@ -327,8 +343,8 @@ contains
           'C++ mixed viscous flux requires the connected standard explicit viscous pipeline')
         workspace_choice=1
       case('flux')
-        call require(conschm=='543e'.and.recon_schem==3.and..not.lchardecomp.and. &
-          lihomo.and.ljhomo.and.lkhomo,'C++ mixed flux connects existing periodic physical-space MP7 only')
+        call require(conschm=='543e'.and.any(recon_schem==[1,3]).and..not.lchardecomp.and. &
+          lihomo.and.ljhomo.and.lkhomo,'C++ mixed flux requires periodic physical-space WENO7 or MP7')
         workspace_choice=2
       case('characteristic_flux')
         characteristic_periodic=lihomo.and.ljhomo.and.lkhomo.and..not.diffterm
@@ -560,7 +576,7 @@ contains
     use bc, only: bctype,configure_nscbc_farfield,nscbc_farfield_policy,nscbc_farfield_target_state, &
       nscbc_farfield_sbli_shock_enabled,nscbc_farfield_target_states,profile_nonreflecting_corner_enabled, &
       nscbc_farfield_viscous_source_enabled,NSCBC_FARFIELD_POLICY_NONREFLECTING, &
-      nscbc_farfield_grcbc_enabled,low_order_incident_enabled,nscbc_incident_parameters
+      nscbc_farfield_grcbc_enabled,low_order_incident_enabled,nscbc_incident_parameters,weno_grcbc_enabled
     use nscbc_incident, only: incident_reference
     use commvar, only: ymax
     real(real_kind) :: density,u,v,w,temperature,shock_x
@@ -573,8 +589,9 @@ contains
     call configure_nscbc_farfield()
     top_policy=int(nscbc_farfield_policy,c_int)
     top_incident=nscbc_farfield_grcbc_enabled()
-    call require(top_policy<=NSCBC_FARFIELD_POLICY_NONREFLECTING.or.(top_incident.and.(low_order_incident_enabled().or.high_open)), &
-      'C++ GRCBC connects the existing low-order KEEP/ME6 or production H1 boundary layout')
+    call require(top_policy<=NSCBC_FARFIELD_POLICY_NONREFLECTING.or. &
+      (top_incident.and.(low_order_incident_enabled().or.high_open.or.weno_grcbc_enabled())), &
+      'C++ GRCBC requires the supported low-order or H1 boundary layout')
     top_self_filter=.not.lfilter.and.top_policy/=NSCBC_FARFIELD_POLICY_NONREFLECTING.and..not.top_incident
     top_viscous_source=nscbc_farfield_viscous_source_enabled()
     top_keep_corner=profile_nonreflecting_corner_enabled()
@@ -1300,7 +1317,7 @@ contains
     if(status/=0) return
     if(physical_low(2)/=0.and.wall_forcing_enabled) status=prepare_wall_forcing_cpp(handle)
     if(status/=0) return
-    if(physical_low(2)/=0.and.physical_high(1)/=0.and.bctype(3)==41) then
+    if(physical_low(2)/=0.and.physical_high(1)/=0.and.bctype(3)==41.and..not.weno_profile_outlet) then
       if(high_open) then
         status=high_open_wall_y(handle,41_c_int,int(merge(1,0,wall_forcing_enabled),c_int),1_c_int,twall(3),const2,const6)
       else
@@ -1314,7 +1331,9 @@ contains
       if(high_open) then
         status=nscbc_outlet_filter_high_open(handle,axis_types(2))
       else
-        status=nscbc_outlet_filter(handle,axis_types(2))
+        ! The CPU WENO slip-wall outlet filters the bottom row before imposing the wall state.
+        status=nscbc_outlet_filter(handle,axis_types(2),int(merge(0,1,weno_profile_outlet.or. &
+          (top_incident.and.bctype(3)==421.and.any(recon_schem==[1,2]))),c_int))
       endif
     endif
     if(status/=0) return
@@ -1326,7 +1345,8 @@ contains
     if(status/=0) return
     status=primitive_selected(handle)
     if(status/=0) return
-    if(physical_high(1)/=0.and..not.high_open) status=nscbc_outlet_x(handle,axis_types(2),axis_types(3),1_c_int, &
+    if(physical_high(1)/=0.and..not.high_open) status=nscbc_outlet_x(handle,axis_types(2),axis_types(3), &
+      int(merge(0,1,weno_profile_outlet),c_int), &
       gamma,mach,xmax-xmin,roinf,uinf,vinf,winf,pinf,pout)
     if(status/=0) return
     if(physical_low(2)/=0) then
@@ -1397,7 +1417,8 @@ contains
       call MPI_Allreduce(local_mach,top_mach_squared,1,mpi_real_type,MPI_MAX,MPI_COMM_WORLD,ierr)
       status=ierr
       if(status/=0) return
-      if(physical_high(1)/=0.and..not.high_open) status=nscbc_outlet_x(handle,axis_types(2),axis_types(3),1_c_int, &
+      if(physical_high(1)/=0.and..not.high_open) status=nscbc_outlet_x(handle,axis_types(2),axis_types(3), &
+        int(merge(0,1,weno_profile_outlet),c_int), &
         gamma,mach,xmax-xmin,roinf,uinf,vinf,winf,pinf,pout)
       if(status/=0) return
       if(physical_high(2)/=0.and..not.high_open) status=nscbc_top_rhs(handle,axis_types(1),axis_types(3),top_policy, &
@@ -1418,7 +1439,7 @@ contains
       basic_boundaries,primitive_selected,repair_filtered_selected,repair_input_selected)
     if(status/=0) return
     if(profile_characteristic_outlet) then
-      if(physical_high(1)/=0) status=nscbc_outlet_filter(handle,axis_types(2))
+      if(physical_high(1)/=0) status=nscbc_outlet_filter(handle,axis_types(2),1_c_int)
       if(status/=0) return
       status=repair_input_state(handle,repaired)
       if(status/=0) return
@@ -1478,7 +1499,7 @@ contains
     status=exchange_characteristic_solution(handle)
     if(status/=0) return
     if(physical_high(1)/=0) then
-      status=nscbc_outlet_filter(handle,axis_types(2))
+      status=nscbc_outlet_filter(handle,axis_types(2),1_c_int)
       if(status/=0) return
     endif
     status=exchange_characteristic_solution(handle)
@@ -1751,7 +1772,7 @@ contains
     if(status/=0) return
     if(profile_characteristic_outlet.and.physical_high(1)/=0) then
       status=nscbc_outlet_x(handle,axis_types(2),axis_types(3), &
-        int(merge(0,1,profile_low_order_nscbc_enabled()),c_int), &
+        int(merge(0,1,profile_low_order_nscbc_enabled().or.top_keep_corner),c_int), &
         gamma,mach,xmax-xmin,roinf,uinf,vinf,winf,pinf,pout)
       if(status/=0) return
       if(physical_high(2)/=0.and.top_keep_corner) status=nscbc_top_outlet_corner(handle,gamma,mach)

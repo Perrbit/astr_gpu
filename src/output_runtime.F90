@@ -2020,7 +2020,8 @@ contains
     integer(int64) :: settings(17),saved_settings(17)
     real(real_kind) :: parameters(3),saved_parameters(3)
     logical :: active,present,matched,source_keep,source_me6
-    active=global_compact_enabled().or.convection_form=='keep'.or.viscous_form=='me6_opti'.or.(lfilter.and.len_trim(filter_scheme)>0)
+    active=global_compact_enabled().or.convection_form=='keep'.or.viscous_form=='me6_opti'.or. &
+      (lfilter.and.len_trim(filter_scheme)>0).or.(conschm=='543e'.and.any(recon_schem==[1,2]))
     operator_id='astr-global-compact-v1'
     if(.not.global_compact_enabled()) operator_id='astr-standard-v1'
     if(convection_form=='keep') operator_id='astr-original-keep6-v1'

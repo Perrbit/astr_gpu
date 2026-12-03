@@ -227,7 +227,7 @@ program nscbc_filter_probe
             endif
           endif
 #else
-          if(owner) call check(nscbc_outlet_filter(state,ntype))
+          if(owner) call check(nscbc_outlet_filter(state,ntype,1_c_int))
 #endif
           call exchange_all()
           call check(device_state_download(state,device_q,actual,bytes(size(actual))))

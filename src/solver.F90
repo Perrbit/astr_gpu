@@ -316,7 +316,7 @@ module solver
     use bc, only: nscbc_farfield_viscous_source_enabled,              &
                   capture_nscbc_farfield_y_upper_prediff_rhs,         &
                   apply_nscbc_farfield_y_upper_viscous_source,apply_nscbc_incident_complete_rhs, &
-                  apply_high_order_wall_rhs,low_order_incident_enabled
+                  apply_high_order_wall_rhs,low_order_incident_enabled,weno_grcbc_enabled
     !
     ! arguments
     logical,intent(in),optional :: timerept
@@ -432,7 +432,7 @@ module solver
     if(nscbc_farfield_viscous_source_enabled())                       &
       call apply_nscbc_farfield_y_upper_viscous_source()
     defer_full_snapshot=high_order_boundary_enabled.or.high_order_wall_enabled.or. &
-      convection_form=='keep'.or.low_order_incident_enabled()
+      convection_form=='keep'.or.low_order_incident_enabled().or.weno_grcbc_enabled()
     if(.not.defer_full_snapshot) call write_rhs_validation_snapshot('full')
     !
     if(trim(flowtype)=='channel') then 
@@ -452,7 +452,7 @@ module solver
     if(present(common_source)) common_source(common_i0:im,common_j0:jm,0:km,:)= &
       common_source(common_i0:im,common_j0:jm,0:km,:)+qrhs(common_i0:im,common_j0:jm,0:km,:)
 #ifdef ASTR_BUILD_TESTING
-    if(low_order_incident_enabled()) call write_rhs_validation_snapshot('incident_pre')
+    if(low_order_incident_enabled().or.weno_grcbc_enabled()) call write_rhs_validation_snapshot('incident_pre')
 #endif
     call apply_nscbc_incident_complete_rhs()
     if(.not.lcomb) call write_rhs_validation_snapshot('post_source')

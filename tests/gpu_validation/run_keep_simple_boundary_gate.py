@@ -39,7 +39,7 @@ MATRIX = [
 def prepare(case, label, backend, scheme, diffusion, filtering, restore=None,
             convection='keep', viscosity='standard', stretched=False, wall_temperature=1.,exact_restart=True,
             steps=4,checkpoint=True,inflow_mode='complete_state',mach=.3,xslip=10.,intervals=16,upper_nonreflecting=False,
-            wall_blowing_mode=None,force_fixed=0.,filter_scope=None):
+            wall_blowing_mode=None,force_fixed=0.,filter_scope=None,reconstruction=3):
     case.mkdir(parents=True, exist_ok=False)
     datin = case / 'datin'
     datin.mkdir()
@@ -114,7 +114,7 @@ def prepare(case, label, backend, scheme, diffusion, filtering, restore=None,
         'numerics': dict(convection_form=convection, viscous_form=viscosity, conschm=scheme,
                          difschm=diffusion, rkscheme='rk3', lfilter=filtering!='off',
                          filter_scheme=filtering if filtering!='off' else 'explicit10', alfa_filter=.49,
-                         kcutoff=48, recon_schem=3, lchardecomp=False, bfacmpld=.3, shkcrt=.01),
+                         kcutoff=48, recon_schem=reconstruction, lchardecomp=False, bfacmpld=.3, shkcrt=.01),
         'boundary': dict(bctype=boundaries, twall=walls, xslip=xslip),
         'initialization': dict(limmbou=False, lrestart=False, ninit=3),
         'sponge': dict(spg_i0=0, spg_im=0, spg_j0=0, spg_jm=0, spg_k0=0, spg_km=0, spg_def='layer'),

@@ -43,6 +43,65 @@ __device__ Real limit_mp(const Real *u,Real linear,int center,bool active)
     return linear+minmod2(minimum-linear,maximum-linear);
 }
 
+__device__ Real weno7_smoothness(Real gradient,Real curvature,Real third)
+{
+    return Real(2.777777777777778e-2)*(gradient*gradient)
+        +Real(1.083333333333333)*(curvature*curvature)
+        +Real(1.084722222222222)*(third*third);
+}
+
+__device__ Real weno_weight(Real beta,Real linear_weight,bool z,Real tau)
+{
+    const Real regularized=beta+Real(1.e-6);
+    const Real denominator=regularized*regularized;
+    // Preserve ASTR's CPU WENO-Z weighting, including the power on beta+eps.
+    return z ? linear_weight+linear_weight*(tau/denominator) : linear_weight/denominator;
+}
+
+__device__ Real weno7(const Real f[8],bool z)
+{
+    const Real a=f[0],b=f[1],c=f[2],d=f[3],e=f[4],g=f[5],h=f[6];
+    const Real p1=-Real(.25)*a+Real(1.083333333333333)*b-Real(1.916666666666667)*c+Real(2.083333333333333)*d;
+    const Real p2=Real(8.333333333333333e-2)*b-Real(4.166666666666667e-1)*c+Real(1.083333333333333)*d+Real(.25)*e;
+    const Real p3=-Real(8.333333333333333e-2)*c+Real(5.833333333333333e-1)*d
+        +Real(5.833333333333333e-1)*e-Real(8.333333333333333e-2)*g;
+    const Real p4=Real(.25)*d+Real(1.083333333333333)*e-Real(4.166666666666667e-1)*g+Real(8.333333333333333e-2)*h;
+    const Real b1=weno7_smoothness(-2*a+9*b-18*c+11*d,-a+4*b-5*c+2*d,-a+3*b-3*c+d);
+    const Real b2=weno7_smoothness(b-6*c+3*d+2*e,c-2*d+e,-b+3*c-3*d+e);
+    const Real b3=weno7_smoothness(-2*c-3*d+6*e-g,c-2*d+e,-c+3*d-3*e+g);
+    const Real b4=weno7_smoothness(-11*d+18*e-9*g+2*h,2*d-5*e+4*g-h,-d+3*e-3*g+h);
+    const Real tau=z ? fabs(b4-b1) : Real(0.0);
+    const Real w1=weno_weight(b1,Real(2.857142857142857e-2),z,tau);
+    const Real w2=weno_weight(b2,Real(3.428571428571429e-1),z,tau);
+    const Real w3=weno_weight(b3,Real(5.142857142857143e-1),z,tau);
+    const Real w4=weno_weight(b4,Real(1.142857142857143e-1),z,tau);
+    const Real sum=w1+w2+w3+w4;
+    if(z) return (w1/sum)*p1+(w2/sum)*p2+(w3/sum)*p3+(w4/sum)*p4;
+    return (w1*p1+w2*p2+w3*p3+w4*p4)/sum;
+}
+
+__device__ Real weno5_smoothness(Real second,Real first)
+{
+    return Real(1.08333333333333)*(second*second)+Real(.25)*(first*first);
+}
+
+__device__ Real weno5(const Real f[8],bool z)
+{
+    const Real a=f[1],b=f[2],c=f[3],d=f[4],e=f[5];
+    const Real p1=Real(.333333333333333)*a-Real(1.16666666666667)*b+Real(1.83333333333333)*c;
+    const Real p2=-Real(.166666666666667)*b+Real(.833333333333333)*c+Real(.333333333333333)*d;
+    const Real p3=Real(.333333333333333)*c+Real(.833333333333333)*d-Real(.166666666666667)*e;
+    const Real b1=weno5_smoothness(a-2*b+c,a-4*b+3*c);
+    const Real b2=weno5_smoothness(b-2*c+d,b-d);
+    const Real b3=weno5_smoothness(c-2*d+e,3*c-4*d+e);
+    const Real tau=z ? fabs(b3-b1) : Real(0.0);
+    const Real w1=weno_weight(b1,Real(.1),z,tau);
+    const Real w2=weno_weight(b2,Real(.6),z,tau);
+    const Real w3=weno_weight(b3,Real(.3),z,tau);
+    const Real sum=w1+w2+w3;
+    return (w1/sum)*p1+(w2/sum)*p2+(w3/sum)*p3;
+}
+
 __device__ Real reconstruct(const Real f[8],int position,int axis,Box box,int scheme,Real weight,bool shock)
 {
     const int end=box.upper[axis];
@@ -51,6 +110,7 @@ __device__ Real reconstruct(const Real f[8],int position,int axis,Box box,int sc
     if((box.low[axis] && position==1) || (box.high[axis] && position==end-2))
         return (-f[2]+Real(5.0)*f[3]+Real(2.0)*f[4])/Real(6.0);
     const bool fifth=(box.low[axis] && position==2) || (box.high[axis] && position==end-3);
+    if(scheme==1 || scheme==2) return fifth ? weno5(f,scheme==2) : weno7(f,scheme==2);
     Real linear;
     if(fifth) {
         if(scheme==3) linear=(Real(2.0)*f[1]-Real(13.0)*f[2]+Real(47.0)*f[3]+Real(27.0)*f[4]-Real(3.0)*f[5])/Real(60.0);
@@ -170,6 +230,15 @@ void interface_kernel(AstrDeviceView q,AstrDeviceView rho,AstrDeviceView velocit
         if(positivity_faces && ((box.low[axis] && p[axis]<0) ||
             (box.high[axis] && p[axis]>=box.upper[axis]))) return;
         if(high_order&&box.high[axis]&&p[axis]==box.upper[axis]) return;
+        if(scheme==-1) {
+            int right[3]={p[0],p[1],p[2]};
+            ++right[axis];
+            Real plus[5],minus[5];
+            split(q,rho,velocity,pressure,temperature,metric,jac,p,axis,1,gamma,mach,metric_consistent,plus);
+            split(q,rho,velocity,pressure,temperature,metric,jac,right,axis,-1,gamma,mach,metric_consistent,minus);
+            for(int m=0;m<5;++m) astr::store_value(flux,p[0],p[1],p[2],plus[m]+minus[m],m+1);
+            return;
+        }
         bool shock=true;
         if(mask) shock=astr::shock_interface_active(mask,faces,box.upper,p,axis);
         bool high_dissipation=false;
@@ -189,7 +258,7 @@ void interface_kernel(AstrDeviceView q,AstrDeviceView rho,AstrDeviceView velocit
         Real plus[5][8],minus[5][8],lev[5][5],rev[5][5],result[5];
         const bool decompose=characteristic && shock;
         if(decompose) roe(q,rho,velocity,pressure,metric,p,axis,gamma,lev,rev);
-        for(int n=0;n<8;++n) {
+        for(int n=0;n<((scheme==1 || scheme==2) ? 7 : 8);++n) {
             int lo[3]={p[0],p[1],p[2]},hi[3]={p[0],p[1],p[2]};
             lo[axis]+=n-3;hi[axis]+=4-n;
             if(box.low[axis]) {lo[axis]=max(0,lo[axis]);hi[axis]=max(0,hi[axis]);}
@@ -305,20 +374,26 @@ int apply_axis(void *handle,int axis,int reconstruction,int characteristic,
     Real gamma,Real mach,Real weight,int metric_consistent,
     const int low[3],const int high[3],const int first[3],const int last[3],bool high_order,bool faces_only=false)
 {
-    if(!handle || axis<0 || axis>2 || (reconstruction!=3 && reconstruction!=5) ||
+    if(!handle || axis<0 || axis>2 ||
+       (reconstruction!=-1 && reconstruction!=1 && reconstruction!=2 && reconstruction!=3 && reconstruction!=5) ||
        (characteristic!=0 && characteristic!=1) || (metric_consistent!=0 && metric_consistent!=1) ||
        !std::isfinite(gamma) || gamma<=Real(1.0) || !std::isfinite(mach) || mach<=Real(0.0) || !std::isfinite(weight) ||
        !low || !high || !first || !last) return ASTR_DEVICE_INVALID_ARGUMENT;
     State &s=*static_cast<State *>(handle);Box box;
+    const bool first_order=reconstruction==-1;
+    const bool weno=reconstruction==1 || reconstruction==2;
+    if(first_order && (characteristic || high_order || faces_only)) return ASTR_DEVICE_INVALID_ARGUMENT;
+    if(weno && (high_order || faces_only)) return ASTR_DEVICE_INVALID_ARGUMENT;
     for(int a=0;a<3;++a) {
         if((low[a]!=0 && low[a]!=1) || (high[a]!=0 && high[a]!=1) || first[a]<0 || last[a]>s.upper[a] || first[a]>last[a])
             return ASTR_DEVICE_INVALID_ARGUMENT;
+        if(first_order && (low[a] || high[a])) return ASTR_DEVICE_INVALID_ARGUMENT;
         box.low[a]=low[a];box.high[a]=high[a];box.upper[a]=s.upper[a];box.first[a]=first[a];box.last[a]=last[a];
     }
     if(!s.fields[ASTR_DEVICE_INTERFACE_FLUX].view.data || ((characteristic || reconstruction==5) && !s.shock_mask))
         return ASTR_DEVICE_NOT_ALLOCATED;
     if(s.upwind_storage==1) {
-        if(characteristic || reconstruction!=3) return ASTR_DEVICE_INVALID_ARGUMENT;
+        if(characteristic || (reconstruction!=1 && reconstruction!=3)) return ASTR_DEVICE_INVALID_ARGUMENT;
         for(int a=0;a<3;++a) if(low[a] || high[a]) return ASTR_DEVICE_INVALID_ARGUMENT;
     }
     if(s.upwind_storage==2 && (!characteristic || reconstruction!=3)) return ASTR_DEVICE_INVALID_ARGUMENT;

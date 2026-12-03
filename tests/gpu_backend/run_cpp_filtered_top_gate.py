@@ -14,6 +14,7 @@ from run_cpp_physical_gate import stages
 from run_cpp_multi_tgv_gate import layouts,raw_field
 from run_cpp_restart_gate import exact_state
 from run_filtered_top_reference import read_phase
+from run_cpp_legacy_upwind_gate import sensor_field
 
 
 def main():
@@ -32,11 +33,24 @@ def main():
     parser.add_argument('--checkpoint',action='store_true')
     parser.add_argument('--backend',choices=('cpp','cpu','cuda-fortran'),default='cpp')
     parser.add_argument('--source-prefix',type=Path,help='additional same-topology external step2 checkpoint, read nonexactly')
+    parser.add_argument('--weno',type=int,choices=(1,2),help='compare C++ WENO to a matching CPU reference')
+    parser.add_argument('--weno-joint',action='store_true',help='WENO incoming_only with x+ characteristic outlet')
+    parser.add_argument('--characteristic',action='store_true',help='compare WENO selective Roe and its sensor mask')
     args=parser.parse_args()
     if args.backend!='cpp' and args.ranks!=1:parser.error('original checkpoint registration is checked at NP1')
+    if args.weno and (args.compact or args.joint_family or args.checkpoint or args.backend!='cpp'):
+        parser.error('WENO gate requires C++ explicit y+ NSCBC without checkpoints')
+    if args.weno_joint and (not args.weno or args.policy not in ('incoming_only','nonreflecting')):
+        parser.error('--weno-joint requires --weno and incoming_only or nonreflecting')
+    if args.characteristic and not args.weno:parser.error('--characteristic requires --weno')
     out=args.output.resolve();out.mkdir(parents=True,exist_ok=False)
     binary=out/'tested_astr';shutil.copy2(args.binary.resolve(),binary);shutil.copy2(__file__,out/'runner.py')
     reference=args.reference.resolve();topology=[1,1,1];topology['xyz'.index(args.axis)]=args.ranks
+    reference_report=json.loads((reference/'report.json').read_text()) if args.weno else {}
+    if args.weno and (reference_report.get('reconstruction')!=args.weno or
+            reference_report.get('weno_joint',False)!=args.weno_joint or reference_report.get('policy')!=args.policy or
+            reference_report.get('characteristic',False)!=args.characteristic):
+        parser.error('WENO CPU reference must match reconstruction and boundary policy/layout')
     env={k:v for k,v in os.environ.items() if not k.startswith('ASTR_')}
     env.update(OMPI_MCA_pml='ob1',OMPI_MCA_btl='self,vader,tcp',OMPI_MCA_osc='pt2pt',
         OMPI_MCA_coll='^cuda,hcoll,ucc',OMPI_MCA_opal_cuda_support='0',ASTR_GPU_HALO_TRANSPORT=args.transport,
@@ -63,7 +77,8 @@ def main():
         (case/'outdat/new').mkdir(parents=True)
         groups=convert_case((case/'datin/input.flatplate').read_text())
         groups['case_options']['use_gpu']=args.backend!='cpu'
-        groups['numerics'].update(conschm='543e',difschm='643e',recon_schem=3,lchardecomp=False,lfilter=False,
+        groups['numerics'].update(conschm='543e',difschm='643e',recon_schem=args.weno or 3,
+            lchardecomp=args.characteristic,lfilter=False,
             convection_form='standard',viscous_form='standard',filter_scheme='explicit10')
         if args.joint_family:
             if args.joint_family=='mp7ld_compact':
@@ -74,6 +89,7 @@ def main():
         if args.compact:groups['numerics'].update(conschm='643c',difschm='643c')
         if args.filter!='off':groups['numerics'].update(lfilter=True,filter_scheme=args.filter)
         groups['boundary']['bctype']=[11,21,41,52,1,1]
+        if args.weno_joint:groups['boundary']['bctype'][1]=22
         if args.joint_family:groups['boundary']['bctype'][1]=22
         groups['boundary_options']=dict(nscbc_farfield_mode=args.policy,profile_inflow_mode='complete_state')
         if args.policy=='sbli_shock':
@@ -112,10 +128,11 @@ def main():
     report=dict(binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),topology=topology,
         transport=args.transport,sync=args.sync,policy=args.policy,backend=args.backend,
         scope='static-profile upper-y characteristic plate',joint_family=args.joint_family,
-        compact=args.compact,
+        compact=args.compact,reconstruction=args.weno or 3,weno_joint=args.weno_joint,
+        curved_top=reference_report.get('curved_top',False),characteristic=args.characteristic,
         filter=args.filter,workspace=args.workspace,
         checkpoint_tested=args.checkpoint,references={})
-    for backend in ('cpu_np1','gpu_np1'):
+    for backend in (('cpu_np1',) if args.weno else ('cpu_np1','gpu_np1')):
         previous=reference/backend
         whole=snapshot(previous/'outdat/rhs.post_update.step00000003.rk03.rank00000000.bin')
         terminal=np.zeros(5)
@@ -128,7 +145,7 @@ def main():
         errors={}
         if args.backend=='cpp':
             errors=stages(current,previous)
-            if args.joint_family=='mp7ld_compact':
+            if args.joint_family=='mp7ld_compact' or (args.weno_joint and args.policy=='incoming_only'):
                 paths=sorted((previous/'outdat').glob('rhs.boundary.*.bin'))
                 if len(paths)!=12:raise AssertionError('missing staged boundary reference')
                 maximum=0.
@@ -149,6 +166,20 @@ def main():
         report['references'][backend]=dict(stages=errors,terminal=terminal.tolist(),
             statistics=compare(np.loadtxt(current/'flowstate.dat',skiprows=1),np.loadtxt(previous/'flowstate.dat',skiprows=1)))
         if not np.array_equal(logged_steps(current),logged_steps(previous)):raise AssertionError('top clock mismatch')
+    if args.characteristic:
+        paths=sorted((reference/'cpu_np1/outdat').glob('rhs.sensor.*.rank00000000.bin'))
+        if len(paths)!=12:raise AssertionError('missing WENO reference sensor stages')
+        marked=[]
+        for path in paths:
+            _,mask=sensor_field(path)
+            marked.append(int(np.count_nonzero(mask)))
+            if marked[-1] in (0,mask.size):raise AssertionError('test requires both marked and unmarked nodes')
+            whole=mask.reshape((17,17,17),order='F')
+            for rank,layout in local_layouts(current).items():
+                local=tuple(slice(o,o+n+1) for o,n in zip(layout['origin'],layout['upper']))
+                _,values=sensor_field(current/'outdat'/path.name.replace('rank00000000',f'rank{rank:08d}'))
+                np.testing.assert_array_equal(values,whole[local].ravel(order='F'))
+        report['sensor_marked_nodes_by_stage']=marked
     quiet=run('quiet',False)
     for rank in local_layouts(current):
         if raw_field(final_field(current,rank))[1].tobytes()!=raw_field(final_field(quiet,rank))[1].tobytes():

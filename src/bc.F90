@@ -1138,6 +1138,7 @@ module bc
       num_species==0.and.num_modequ==0.and..not.lcomb.and.nondimen.and. &
       turbinf=='prof'.and.boundary_supported.and. &
       nscbc_farfield_incoming_only_enabled()
+    explicit_profile_nscbc_corrections_enabled=explicit_profile_nscbc_corrections_enabled.or.weno_grcbc_enabled()
   end function explicit_profile_nscbc_corrections_enabled
 
   logical function low_order_incident_enabled() result(enabled)
@@ -1213,8 +1214,37 @@ module bc
     profile_nscbc_outlet_enabled=profile_nscbc_outlet_enabled.or.profile_low_order_nscbc_enabled()
   end function profile_nscbc_outlet_enabled
 
+  logical function weno_static_profile() result(enabled)
+    use commvar, only: conschm,difschm,recon_schem,lcomb,nondimen
+    use numerical_forms, only: convection_form
+    enabled=flowtype=='bl'.and.turbinf=='prof'.and. &
+      conschm=='543e'.and.difschm=='643e'.and.any(recon_schem==[1,2]).and.convection_form=='standard'.and. &
+      ndims==3.and.numq==5.and.num_species==0.and.num_modequ==0.and..not.lcomb.and.nondimen.and. &
+      .not.high_order_boundary_enabled
+  end function weno_static_profile
+
+  logical function weno_profile_layout() result(enabled)
+    use numerical_forms, only: profile_nscbc_boundary_layout
+    enabled=profile_nscbc_boundary_layout(bctype).and.weno_static_profile()
+  end function weno_profile_layout
+
+  logical function weno_grcbc_enabled() result(enabled)
+    use commvar, only: diffterm,lfilter,lihomo,ljhomo,lkhomo,turbmode
+    use numerical_forms, only: viscous_form,profile_nscbc_boundary_layout,inviscid_incident_boundary_layout
+    enabled=weno_static_profile().and.((diffterm.and.profile_nscbc_boundary_layout(bctype)).or. &
+      (.not.diffterm.and.inviscid_incident_boundary_layout(bctype))).and..not.lfilter.and.viscous_form=='standard'.and. &
+      .not.lihomo.and..not.ljhomo.and.lkhomo.and.turbmode=='none'
+    if(enabled) enabled=nscbc_farfield_grcbc_enabled()
+  end function weno_grcbc_enabled
+
+  logical function weno_profile_outlet_enabled() result(enabled)
+    enabled=weno_profile_layout()
+    if(enabled) enabled=nscbc_farfield_policy_id()==NSCBC_FARFIELD_POLICY_TARGET_RELAXATION.and. &
+      .not.nscbc_farfield_sbli_shock_enabled()
+  end function weno_profile_outlet_enabled
+
   logical function profile_nonreflecting_corner_enabled() result(enabled)
-    enabled=profile_low_order_nscbc_enabled()
+    enabled=profile_low_order_nscbc_enabled().or.weno_profile_layout()
     if(enabled) enabled=nscbc_farfield_nonreflecting_enabled()
   end function profile_nonreflecting_corner_enabled
 
@@ -1797,6 +1827,7 @@ module bc
       bctype(3)==41.and.jrk==0)
     split_profile_outlet=profile_nscbc_outlet_enabled().and.(difschm=='643e'.or.profile_low_order_nscbc_enabled()).and. &
       .not.explicit_profile_nscbc_corrections_enabled()
+    split_profile_outlet=split_profile_outlet.or.(weno_profile_layout().and.profile_nonreflecting_corner_enabled())
     compact_stage_wall=compact_stage_wall.or.(split_profile_outlet.and.jrk==0)
     !
     do n=1,6
@@ -6420,6 +6451,7 @@ module bc
       conschm=='743e'.and.difschm=='643c'
     compact_plate_outlet=compact_plate_outlet.or.(ndir==2.and.explicit_profile_nscbc_corrections_enabled())
     compact_plate_outlet=compact_plate_outlet.or.(ndir==2.and.profile_nscbc_outlet_enabled())
+    compact_plate_outlet=compact_plate_outlet.or.(ndir==2.and.weno_profile_layout().and.profile_nonreflecting_corner_enabled())
     gmachmax2=0.e0_real_kind
     !
     if(ndir==1 .and. irk==0) then
@@ -6666,7 +6698,7 @@ module bc
       deallocate(qfilt)
     endif
     ! All ranks participate: transverse derivatives must see the filtered face.
-    if(compact_plate_outlet) call qswap()
+    if(compact_plate_outlet.or.(ndir==2.and.weno_profile_outlet_enabled())) call qswap()
     if(only_filter) return
     if(high_order_boundary_enabled.and.ndir==2) return
     if(ndir==2 .and. irk==irkm) then
@@ -6869,7 +6901,7 @@ module bc
           spanwise_jfirst=js
           spanwise_jlast=je
           ! GRCBC retains the outlet's spanwise transport at the bottom intersection.
-          if(jrk==0.and.bctype(3)==41.and.low_order_incident_enabled()) spanwise_jfirst=0
+          if(jrk==0.and.any(bctype(3)==[41,421]).and.(low_order_incident_enabled().or.weno_grcbc_enabled())) spanwise_jfirst=0
           ! The top face excludes physical x endpoints: the outlet owns this z term.
           if(jrk==jrkm.and.nscbc_outlet_top_spanwise_enabled()) spanwise_jlast=jm
           do j=spanwise_jfirst,spanwise_jlast

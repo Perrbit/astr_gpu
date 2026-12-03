@@ -81,17 +81,29 @@ def setup(case,backend,entry,restore=None,form='keep',scheme='643e',diffusion='6
     return env
 
 
-def characteristic_closure(case,entry,viscous):
+def characteristic_closure(case,entry,viscous,cartesian=False):
     snapshot=read_q_snapshot(case/'outdat/rhs.pre_rhs.step00000000.rk01.rank00000000.bin')
     im,jm,km,hm,nq=snapshot.header
     q=snapshot.values.reshape((im+2*hm+1,jm+2*hm+1,km+2*hm+1,nq),order='F')
     q=q[hm:hm+im+1,hm:hm+jm+1,hm:hm+km+1]
     before=phase(case,'incident_pre');after=phase(case,'full')
     viscous_source=before-phase(case,'conv')
-    with h5py.File(case/'outdat/new/resources/geometry.h5') as geometry:
-        coordinates=np.stack([geometry[f'q{c+1:04d}'][:].transpose(2,1,0) for c in range(3)],axis=-1)
-        jacobian=geometry['q0004'][:].transpose(2,1,0)
-        metric=np.stack([geometry[f'q{6+3*c:04d}'][:].transpose(2,1,0) for c in range(3)],axis=-1)
+    if cartesian:
+        with h5py.File(case/'datin/grid.flatplate.h5') as grid:
+            coordinates=np.stack([grid[c][...].transpose(2,1,0) for c in 'xyz'],axis=-1)
+        spacing=[]
+        for a in range(3):
+            derivative=np.diff(coordinates[...,a],axis=a)
+            h=float(derivative.flat[0])
+            if h<=0 or not np.allclose(derivative,h,rtol=0,atol=1e-14):raise AssertionError('uniform grid required')
+            spacing.append(h)
+        jacobian=np.full(q.shape[:3],np.prod(spacing))
+        metric=np.broadcast_to([0.,1./spacing[1],0.],coordinates.shape)
+    else:
+        with h5py.File(case/'outdat/new/resources/geometry.h5') as geometry:
+            coordinates=np.stack([geometry[f'q{c+1:04d}'][:].transpose(2,1,0) for c in range(3)],axis=-1)
+            jacobian=geometry['q0004'][:].transpose(2,1,0)
+            metric=np.stack([geometry[f'q{6+3*c:04d}'][:].transpose(2,1,0) for c in range(3)],axis=-1)
     pre,post=analytic_states()
     conservative=[]
     for primitive in (pre,post):
