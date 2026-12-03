@@ -1,6 +1,7 @@
 #include "device_state.h"
 #include "chemistry_properties.h"
 #include "chemistry_transport.h"
+#include "fluid_explicit.h"
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -47,30 +48,29 @@ int main(int argc,char **argv)
     }
     AstrDeviceView q;check(astr_device_state_view(handle,ASTR_DEVICE_Q,&q));
     const std::vector<double> authority(size(q),-17.);upload(handle,ASTR_DEVICE_Q,authority);
-    const int fields[]={ASTR_DEVICE_DVELOCITY,ASTR_DEVICE_DTEMPERATURE,ASTR_DEVICE_AIR5_DTV,
-        ASTR_DEVICE_AIR5_DSPECIES,ASTR_DEVICE_STRESS,ASTR_DEVICE_HEAT_FLUX,
+    const int fields[]={ASTR_DEVICE_DVELOCITY,ASTR_DEVICE_DTEMPERATURE,ASTR_DEVICE_STRESS,ASTR_DEVICE_HEAT_FLUX,
         ASTR_DEVICE_AIR5_SPECIES_FLUX,ASTR_DEVICE_AIR5_EV_FLUX,ASTR_DEVICE_AIR5_SPECIES_ENERGY_FLUX};
-    const int cs[]={3,3,3,5,6,3,5,3,6},ds[]={3,1,1,3,1,1,3,1,1};
-    for(int f=0;f<(layered?9:8);++f) {
+    const int cs[]={3,3,6,3,5,3,6},ds[]={3,1,1,1,3,1,1};
+    for(int f=0;f<(layered?7:6);++f) {
         AstrDeviceView v;check(astr_device_state_view(handle,fields[f],&v));upload(handle,fields[f],std::vector<double>(size(v),-42.));
     }
-    if(!layered) {
-        AstrDeviceView unused;
-        if(astr_device_state_view(handle,fields[8],&unused)!=ASTR_DEVICE_NOT_ALLOCATED)return 3;
-    }
-    check(astr_device_air5_gradients(handle,low,high,zero_lower));
-    check(astr_device_air5_diffusive_flux(handle));int status;
+    AstrDeviceView unused;
+    if(astr_device_state_view(handle,ASTR_DEVICE_AIR5_DTV,&unused)!=ASTR_DEVICE_NOT_ALLOCATED ||
+       astr_device_state_view(handle,ASTR_DEVICE_AIR5_DSPECIES,&unused)!=ASTR_DEVICE_NOT_ALLOCATED ||
+       (!layered && astr_device_state_view(handle,fields[6],&unused)!=ASTR_DEVICE_NOT_ALLOCATED))return 3;
+    if(layered)check(astr_device_fluid_gradient_basic_boundary(handle,low,high));
+    check(astr_device_air5_diffusive_flux(handle,low,high,zero_lower,layered));int status;
     check(astr_device_air5_check(handle,&status));if(status)return 4;
-    std::vector<double> output(nodes*63,0.);column=0;
-    for(int f=0;f<(layered?9:8);++f) {
+    std::vector<double> output(nodes*45,0.);column=0;
+    for(int f=0;f<(layered?7:6);++f) {
         AstrDeviceView v;check(astr_device_state_view(handle,fields[f],&v));const auto values=download(handle,fields[f],v);
         for(int d=1;d<=ds[f];++d)for(int c=1;c<=cs[f];++c) {
             size_t id=0;
             for(int k=0;k<=km;++k)for(int j=0;j<=jm;++j)for(int i=0;i<=im;++i,++id)
-                output[63*id+column]=values[offset(v,i,j,k,c,d)];
+                output[45*id+column]=values[offset(v,i,j,k,c,d)];
             ++column;
         }
-        if(f>=4) for(int k=-halo;k<=km+halo;++k)for(int j=-halo;j<=jm+halo;++j)for(int i=-halo;i<=im+halo;++i)
+        if(f>=2) for(int k=-halo;k<=km+halo;++k)for(int j=-halo;j<=jm+halo;++j)for(int i=-halo;i<=im+halo;++i)
             if(i<0 || i>im || j<0 || j>jm || k<0 || k>km)
                 for(int d=1;d<=ds[f];++d)for(int c=1;c<=cs[f];++c)if(values[offset(v,i,j,k,c,d)]!=-42.)return 5;
     }
@@ -79,7 +79,8 @@ int main(int argc,char **argv)
     AstrDeviceView rho,stress;check(astr_device_state_view(handle,ASTR_DEVICE_RHO,&rho));
     auto density=download(handle,ASTR_DEVICE_RHO,rho);density[offset(rho,0,0,0)]=-1.;upload(handle,ASTR_DEVICE_RHO,density);
     check(astr_device_state_view(handle,ASTR_DEVICE_STRESS,&stress));upload(handle,ASTR_DEVICE_STRESS,std::vector<double>(size(stress),-42.));
-    check(astr_device_air5_diffusive_flux(handle));check(astr_device_air5_check(handle,&status));if(!status)return 6;
+    check(astr_device_air5_diffusive_flux(handle,low,high,zero_lower,1));
+    check(astr_device_air5_check(handle,&status));if(!status)return 6;
     const auto stresses=download(handle,ASTR_DEVICE_STRESS,stress);
     for(int c=1;c<=6;++c)if(stresses[offset(stress,0,0,0,c)]!=-42.)return 7;
     if(stresses[offset(stress,1,0,0,1)]==-42.)return 8;

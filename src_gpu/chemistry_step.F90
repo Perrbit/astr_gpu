@@ -10,7 +10,7 @@ module chemistry_device_step
     air5_device_primitives_shell,air5_device_check
   use chemistry_device_boundary, only: air5_characteristic_top_rhs
   use chemistry_device_transport, only: air5_filter_apply,air5_legacy_filter_apply,air5_compensation_axis
-  use chemistry_device_transport, only: air5_gradients,air5_diffusive_flux,air5_flux_exchange, &
+  use chemistry_device_transport, only: air5_diffusive_flux,air5_flux_exchange, &
     air5_diffusion_begin,air5_diffusion_budget,air5_diffusion_rhs,air5_diffusion_report,air5_diffusion_read_report
   use chemistry_device_transport, only: air5_raw_convection,air5_convection_budget_begin,air5_convection_budget, &
     air5_convection_rhs,air5_convection_report,air5_convection_read_report,air5_rk_update, &
@@ -118,9 +118,10 @@ contains
     status=boundary_rhs(handle)
     if(status/=0)return
     if(options%viscous)then
+      ! Convection and boundary RHS have not changed the prepared primitives or their halos.
       status=air5_add_viscous_rhs(handle,options%ntypes,int(size(first,2),c_int),first,last,options%floor, &
-        a(stage),b(stage),c(stage)*options%dt,initial_stage,options%zero_lower_y,options%layered,options%collect,comm, &
-        diagnostics%diffusion_active,diagnostics%diffusion_minimum,diagnostics%diffusion, &
+        a(stage),b(stage),c(stage)*options%dt,initial_stage,options%zero_lower_y,options%capturing,options%layered, &
+        options%collect,comm,diagnostics%diffusion_active,diagnostics%diffusion_minimum,diagnostics%diffusion, &
         options%phase_timing,diagnostics%viscous_halo_seconds)
       if(status/=0)return
     endif
@@ -332,11 +333,12 @@ contains
   ! The input RHS contains the already limited convection, including the
   ! optional dynamic-top convection. No RK state is committed here.
   integer(c_int) function air5_add_viscous_rhs(handle,ntypes,regions,first,last,floor,a,b,cdt, &
-      first_stage,zero_lower_y,layered,collect,comm,limited,minimum,report,phase_timing,halo_seconds) result(status)
+      first_stage,zero_lower_y,common_gradients_ready,layered,collect,comm,limited,minimum,report,phase_timing, &
+      halo_seconds) result(status)
     type(c_ptr),intent(in) :: handle
     integer(c_int),intent(in) :: ntypes(3),regions,first(3,regions),last(3,regions),comm
     real(c_double),intent(in) :: floor(5),a,b,cdt
-    logical,intent(in) :: first_stage,zero_lower_y,layered,collect
+    logical,intent(in) :: first_stage,zero_lower_y,common_gradients_ready,layered,collect
     integer(c_int),intent(out) :: limited
     real(c_double),intent(out) :: minimum
     type(air5_diffusion_report),intent(out) :: report
@@ -354,8 +356,8 @@ contains
       transfer(minimum,report%minimum_bits),[0.0_c_double,0.0_c_double,0.0_c_double,0.0_c_double,0.0_c_double])
     low=merge(1_c_int,0_c_int,ntypes==1.or.ntypes==4)
     high=merge(1_c_int,0_c_int,ntypes==2.or.ntypes==4)
-    call check_api(air5_gradients(handle,low,high,merge(1_c_int,0_c_int,zero_lower_y)),comm,'viscous gradients')
-    call check_api(air5_diffusive_flux(handle),comm,'viscous flux')
+    call check_api(air5_diffusive_flux(handle,low,high,merge(1_c_int,0_c_int,zero_lower_y), &
+      merge(1_c_int,0_c_int,common_gradients_ready)),comm,'viscous flux')
     status=collect_status(handle,comm)
     if(status/=0_c_int)return
     if(measure) started=MPI_Wtime()

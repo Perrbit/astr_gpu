@@ -30,13 +30,9 @@ __device__ double derivative(AstrDeviceView field,int i,int j,int k,int componen
     const size_t c=astr::offset(field,i,j,k,component),s=field.stride[axis];
     return .75*(v[c+s]-v[c-s])-.15*(v[c+2*s]-v[c-2*s])+(1./60.)*(v[c+3*s]-v[c-3*s]);
 }
-__global__ void species_tv_gradient_kernel(AstrDeviceView tv,AstrDeviceView y,AstrDeviceView metric,
-    AstrDeviceView dtv,AstrDeviceView dy,Ends ends,bool zero_lower,size_t count)
+__device__ void species_tv_gradients(AstrDeviceView tv,AstrDeviceView y,AstrDeviceView metric,
+    int i,int j,int k,Ends ends,bool zero_lower,double gtv[3],double gy[15])
 {
-    const size_t id=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;
-    if(id>=count) return;
-    const int nx=ends.upper[0]+1,ny=ends.upper[1]+1;
-    const int i=id%nx,j=(id/nx)%ny,k=id/(static_cast<size_t>(nx)*ny);
     for(int c=0;c<=5;++c) {
         const AstrDeviceView field=c==0?tv:y;
         const int component=c==0?1:c;
@@ -44,24 +40,25 @@ __global__ void species_tv_gradient_kernel(AstrDeviceView tv,AstrDeviceView y,As
         for(int physical=1;physical<=3;++physical) {
             const double value=d[0]*at(metric,i,j,k,1,physical)+d[1]*at(metric,i,j,k,2,physical)+
                 d[2]*at(metric,i,j,k,3,physical);
-            if(c==0) at(dtv,i,j,k,physical)=value;
-            else at(dy,i,j,k,c,physical)=zero_lower && j==0 && physical==2?0.:value;
+            if(c==0) gtv[physical-1]=value;
+            else gy[c-1+5*(physical-1)]=zero_lower && j==0 && physical==2?0.:value;
         }
     }
 }
 __global__ void diffusion_kernel(AstrDeviceView rho,AstrDeviceView vel,AstrDeviceView t,AstrDeviceView tv,
-    AstrDeviceView p,AstrDeviceView y,AstrDeviceView dv,AstrDeviceView dt,AstrDeviceView dtv,AstrDeviceView dy,
+    AstrDeviceView p,AstrDeviceView y,AstrDeviceView dv,AstrDeviceView dt,AstrDeviceView metric,
     AstrDeviceView stress,AstrDeviceView heat,AstrDeviceView species,AstrDeviceView evflux,AstrDeviceView es,
-    int nx,int ny,size_t count,int *failure)
+    Ends ends,bool zero_lower,size_t count,int *failure)
 {
     const size_t id=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;
     if(id>=count) return;
+    const int nx=ends.upper[0]+1,ny=ends.upper[1]+1;
     const int i=id%nx,j=(id/nx)%ny,k=id/(static_cast<size_t>(nx)*ny);
     double u[3],fractions[5],gu[9],gt[3],gtv[3],gy[15],momentum[9],js[15],energy[3],evf[3],h[5],ev[5];
+    species_tv_gradients(tv,y,metric,i,j,k,ends,zero_lower,gtv,gy);
     for(int d=1;d<=3;++d) {
-        u[d-1]=at(vel,i,j,k,d);gt[d-1]=at(dt,i,j,k,d);gtv[d-1]=at(dtv,i,j,k,d);
+        u[d-1]=at(vel,i,j,k,d);gt[d-1]=at(dt,i,j,k,d);
         for(int c=1;c<=3;++c) gu[c-1+3*(d-1)]=at(dv,i,j,k,c,d);
-        for(int c=1;c<=5;++c) gy[c-1+5*(d-1)]=at(dy,i,j,k,c,d);
     }
     for(int c=1;c<=5;++c) fractions[c-1]=at(y,i,j,k,c);
     const int status=astr::air5::diffusive_flux(at(rho,i,j,k),u,at(t,i,j,k),at(tv,i,j,k),at(p,i,j,k),
@@ -146,20 +143,22 @@ extern "C" int astr_device_air5_transport_prepare(void *handle,int layered)
     if(s.gradients_ready || s.viscous_ready || s.halo<3) return ASTR_DEVICE_INVALID_ARGUMENT;
     const int gradients=allocate_velocity_temperature_gradients(s);
     if(gradients) return gradients;
-    const int fields[]={ASTR_DEVICE_AIR5_DTV,ASTR_DEVICE_AIR5_DSPECIES,ASTR_DEVICE_STRESS,ASTR_DEVICE_HEAT_FLUX,
+    const int fields[]={ASTR_DEVICE_STRESS,ASTR_DEVICE_HEAT_FLUX,
         ASTR_DEVICE_AIR5_SPECIES_FLUX,ASTR_DEVICE_AIR5_EV_FLUX,ASTR_DEVICE_AIR5_SPECIES_ENERGY_FLUX};
-    const int components[]={3,5,6,3,5,3,6},directions[]={1,3,1,1,3,1,1};
-    for(int i=0;i<(layered?7:6);++i) {
-        const int h=i>=2?s.halo:0,rank=directions[i]>1?5:4;
-        const int status=astr::allocate_field(s.fields[fields[i]],s.upper,h,rank,components[i],directions[i],sizeof(double));
+    const int components[]={6,3,5,3,6},directions[]={1,1,3,1,1};
+    for(int i=0;i<(layered?5:4);++i) {
+        const int rank=directions[i]>1?5:4;
+        const int status=astr::allocate_field(s.fields[fields[i]],s.upper,s.halo,rank,components[i],directions[i],sizeof(double));
         if(status) return status;
     }
     s.gradients_ready=true;s.viscous_ready=true;
     return 0;
 }
-extern "C" int astr_device_air5_gradients(void *handle,const int low[3],const int high[3],int zero_lower)
+extern "C" int astr_device_air5_diffusive_flux(void *handle,const int low[3],const int high[3],
+    int zero_lower,int common_gradients_ready)
 {
-    if(!handle || !low || !high || (zero_lower!=0 && zero_lower!=1)) return ASTR_DEVICE_INVALID_ARGUMENT;
+    if(!handle || !low || !high || (zero_lower!=0 && zero_lower!=1) ||
+        (common_gradients_ready!=0 && common_gradients_ready!=1)) return ASTR_DEVICE_INVALID_ARGUMENT;
     auto &s=*static_cast<astr::State *>(handle);
     if(!s.air5_ready || !s.viscous_ready) return ASTR_DEVICE_NOT_ALLOCATED;
     Ends ends{};size_t count=1;
@@ -168,29 +167,20 @@ extern "C" int astr_device_air5_gradients(void *handle,const int low[3],const in
             ((low[a] || high[a]) && s.upper[a]<4)) return ASTR_DEVICE_INVALID_ARGUMENT;
         ends.low[a]=low[a];ends.high[a]=high[a];ends.upper[a]=s.upper[a];count*=s.upper[a]+1;
     }
-    const int status=astr_device_fluid_gradient_basic_boundary(handle,low,high);
-    if(status) return status;
-    species_tv_gradient_kernel<<<(count+255)/256,256,0,s.stream>>>(s.fields[ASTR_DEVICE_AIR5_TV].view,
-        s.fields[ASTR_DEVICE_AIR5_SPECIES].view,s.fields[ASTR_DEVICE_METRIC].view,
-        s.fields[ASTR_DEVICE_AIR5_DTV].view,s.fields[ASTR_DEVICE_AIR5_DSPECIES].view,ends,zero_lower!=0,count);
-    return astr::finish_launch(s);
-}
-extern "C" int astr_device_air5_diffusive_flux(void *handle)
-{
-    if(!handle) return ASTR_DEVICE_INVALID_ARGUMENT;
-    auto &s=*static_cast<astr::State *>(handle);
-    if(!s.air5_ready || !s.viscous_ready) return ASTR_DEVICE_NOT_ALLOCATED;
+    if(!common_gradients_ready) {
+        const int status=astr_device_fluid_gradient_basic_boundary(handle,low,high);
+        if(status) return status;
+    }
     const int status=static_cast<int>(cudaMemsetAsync(s.air5_failure,0,sizeof(int),s.stream));
     if(status) return status;
-    const size_t count=static_cast<size_t>(s.upper[0]+1)*(s.upper[1]+1)*(s.upper[2]+1);
     diffusion_kernel<<<(count+255)/256,256,0,s.stream>>>(s.fields[ASTR_DEVICE_RHO].view,
         s.fields[ASTR_DEVICE_VELOCITY].view,s.fields[ASTR_DEVICE_TEMPERATURE].view,
         s.fields[ASTR_DEVICE_AIR5_TV].view,s.fields[ASTR_DEVICE_PRESSURE].view,s.fields[ASTR_DEVICE_AIR5_SPECIES].view,
         s.fields[ASTR_DEVICE_DVELOCITY].view,s.fields[ASTR_DEVICE_DTEMPERATURE].view,
-        s.fields[ASTR_DEVICE_AIR5_DTV].view,s.fields[ASTR_DEVICE_AIR5_DSPECIES].view,
+        s.fields[ASTR_DEVICE_METRIC].view,
         s.fields[ASTR_DEVICE_STRESS].view,s.fields[ASTR_DEVICE_HEAT_FLUX].view,
         s.fields[ASTR_DEVICE_AIR5_SPECIES_FLUX].view,s.fields[ASTR_DEVICE_AIR5_EV_FLUX].view,
-        s.fields[ASTR_DEVICE_AIR5_SPECIES_ENERGY_FLUX].view,s.upper[0]+1,s.upper[1]+1,count,s.air5_failure);
+        s.fields[ASTR_DEVICE_AIR5_SPECIES_ENERGY_FLUX].view,ends,zero_lower!=0,count,s.air5_failure);
     return astr::finish_launch(s);
 }
 extern "C" int astr_device_air5_rk_prepare(void *handle)

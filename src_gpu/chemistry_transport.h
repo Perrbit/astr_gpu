@@ -16,9 +16,10 @@ int astr_device_air5_velocity_gradients_prepare(void *handle);
  * explicit next phase. Only layered diffusion allocates the six energy channels.
  * low/high identify true physical ends, not MPI interfaces. */
 int astr_device_air5_transport_prepare(void *handle,int layered);
-int astr_device_air5_gradients(void *handle,const int low[3],const int high[3],int zero_species_flux_lower_y);
-/* Failure is read through astr_device_air5_check; failed nodes do not commit. */
-int astr_device_air5_diffusive_flux(void *handle);
+/* Reuse common gradients only for the same primitives, halos, and ends.
+ * Failure is read through astr_device_air5_check; failed nodes do not commit. */
+int astr_device_air5_diffusive_flux(void *handle,const int low[3],const int high[3],
+    int zero_species_flux_lower_y,int common_gradients_ready);
 typedef struct AstrAir5DiffusionReport {
     int claimed,location[4],limited;
     uint64_t minimum_bits;

@@ -167,7 +167,7 @@ program air5_diffusion_probe
     call check(air5_device_check(context,status));call check(status)
     call check(air5_flux_transport_prepare(context,air5_flux_packed_overlap))
     global_status=air5_add_viscous_rhs(context,ntypes,regs,lo(:,1:regs),hi(:,1:regs),floor,a,b,cdt, &
-      .true.,.false.,layered/=0,.true.,int(comm,c_int),global_limited,minimum,report)
+      .true.,.false.,.false.,layered/=0,.true.,int(comm,c_int),global_limited,minimum,report)
     call check(global_status)
     if(global_limited/=0)call check(95)
   else

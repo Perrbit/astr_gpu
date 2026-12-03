@@ -1,4 +1,4 @@
-"""Manufactured AIR5 field gradients and frozen CPU/old-GPU local flux oracles."""
+"""Manufactured AIR5 gradients and fused fluxes against CPU/old-GPU oracles."""
 import argparse
 import hashlib
 import json
@@ -82,25 +82,24 @@ def main():
         field[face,:4]=values[face,:4];field[face,4:6]=values[face,4:6]
         field[face,6]=refs["cpu"][:,23];field[face,7:12]=fractions[face]
         field[face,12:]=metric.ravel(order="F")
-        analytic=np.concatenate([derivatives_all[physical,1:4,:].transpose(0,2,1).reshape(-1,9),
-            derivatives_all[physical,4,:],derivatives_all[physical,5,:],local_dy[physical].transpose(0,2,1).reshape(-1,15)],axis=1)
+        analytic=oracle[physical[face],11:23]
         physical_in_face=physical[face]
         for layered in [0,1]:
             key=f"{name}_layer{layered}"
             with (out/f"{key}.bin").open("wb") as stream:
                 np.array([im,jm,km]+low+high+[layered,zero],dtype="<i4").tofile(stream);field.tofile(stream)
             run([out/"candidate",out/f"{key}.bin",out/f"{key}_cpp.bin"],out,f"{key}.log")
-            result=np.fromfile(out/f"{key}_cpp.bin","<f8").reshape(-1,63)
-            errors={"gradients_analytic_scaled":scaled_error(result[:,:30],analytic)}
+            result=np.fromfile(out/f"{key}_cpp.bin","<f8").reshape(-1,45)
+            errors={"gradients_analytic_scaled":scaled_error(result[:,:12],analytic)}
             for backend,ref in refs.items():
                 ref=ref[physical_in_face]
                 expected=np.column_stack([ref[:,[74,77,80,78,81,82]],ref[:,98:101],ref[:,83:98],ref[:,101:104]])
-                errors[backend+"_flux_budget_ratio"]=component_ratio(result[:,30:57],expected)
+                errors[backend+"_flux_budget_ratio"]=component_ratio(result[:,12:39],expected)
                 if layered:
                     js=ref[:,83:98].reshape(-1,3,5)
                     energies=np.concatenate([-np.sum(js*ref[:,None,104:109],axis=2),-np.sum(js*ref[:,None,109:114],axis=2)],axis=1)
-                    errors[backend+"_layered_budget_ratio"]=component_ratio(result[:,57:63],energies)
-                else:assert np.all(result[:,57:]==0)
+                    errors[backend+"_layered_budget_ratio"]=component_ratio(result[:,39:45],energies)
+                else:assert np.all(result[:,39:]==0)
             report["cases"].append(dict(closure=closure,layered=layered,nodes=int(physical.sum()),errors=errors))
     convergence=[]
     mechanism=json.loads((ROOT/"chemMech/air5_kimjo12.json").read_text())
@@ -121,8 +120,16 @@ def main():
         with (out/f"{name}.bin").open("wb") as stream:
             np.array([intervals,4,4]+[0]*8,dtype="<i4").tofile(stream);field.tofile(stream)
         run([out/"candidate",out/f"{name}.bin",out/f"{name}_cpp.bin"],out,f"{name}.log")
-        result=np.fromfile(out/f"{name}_cpp.bin","<f8").reshape(-1,63)
-        error=float(np.max(abs(result[:,12]-100.*np.cos(x[physical])))/100.)
+        result=np.fromfile(out/f"{name}_cpp.bin","<f8").reshape(-1,45)
+        # With uniform mass fractions, the vibrational energy flux is kv*dTv/dx.
+        oracle=np.zeros((int(physical.sum()),41),dtype="<f8")
+        oracle[:,:5]=field[physical,:5];oracle[:,5:10]=field[physical,7:12];oracle[:,10]=field[physical,5]
+        with (out/f"{name}_oracle.bin").open("wb") as stream:
+            np.array([len(oracle)],dtype="<i4").tofile(stream);oracle.tofile(stream)
+        run([reference/"cpu/probe",out/f"{name}_oracle.bin",out/f"{name}_cpu.bin","all"],out,f"{name}_cpu.log")
+        status,properties=read_properties(out/f"{name}_cpu.bin");assert np.all(status==0)
+        kv=properties[:,38];assert np.all(kv>0.)
+        error=float(np.max(abs(result[:,36]/kv-100.*np.cos(x[physical])))/100.)
         convergence.append(dict(intervals=intervals,tv_gradient_relative_max=error))
     orders=np.log2([convergence[i]["tv_gradient_relative_max"]/convergence[i+1]["tv_gradient_relative_max"] for i in range(2)])
     assert np.all(orders>5.7),orders

@@ -3,7 +3,7 @@ module chemistry_device_transport
   implicit none
   private
   public :: air5_geometry_prepare,air5_rk_prepare,air5_rk_update
-  public :: air5_velocity_gradients_prepare,air5_transport_prepare,air5_gradients,air5_diffusive_flux
+  public :: air5_velocity_gradients_prepare,air5_transport_prepare,air5_diffusive_flux
   public :: air5_diffusion_prepare,air5_diffusion_begin,air5_diffusion_budget,air5_diffusion_rhs,air5_diffusion_read_report
   public :: air5_raw_convection,air5_convection_budget_prepare,air5_convection_budget_begin,air5_convection_budget
   public :: air5_convection_rhs,air5_convection_read_report
@@ -239,15 +239,12 @@ module chemistry_device_transport
       type(c_ptr),value :: handle
       integer(c_int),value :: layered
     end function
-    integer(c_int) function air5_gradients(handle,low,high,zero_lower_y) bind(C,name='astr_device_air5_gradients')
+    integer(c_int) function air5_diffusive_flux(handle,low,high,zero_lower_y,common_gradients_ready) &
+        bind(C,name='astr_device_air5_diffusive_flux')
       import c_ptr,c_int
       type(c_ptr),value :: handle
       integer(c_int),intent(in) :: low(3),high(3)
-      integer(c_int),value :: zero_lower_y
-    end function
-    integer(c_int) function air5_diffusive_flux(handle) bind(C,name='astr_device_air5_diffusive_flux')
-      import c_ptr,c_int
-      type(c_ptr),value :: handle
+      integer(c_int),value :: zero_lower_y,common_gradients_ready
     end function
     integer(c_int) function air5_geometry_prepare(handle) bind(C,name='astr_device_air5_geometry_prepare')
       import c_ptr,c_int
