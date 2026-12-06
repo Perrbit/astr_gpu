@@ -40,6 +40,9 @@ module output_runtime
   use insitu_catalog_m12, only: observe_catalog_m12_diagnostics
   use checkpoint_state_io
   use checkpoint_bundle
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+  use single_temperature_runtime, only: single_temperature_checkpoint_metadata,single_temperature_metadata_size
+#endif
   use insitu_checkpoint_batch, only: create_batch,copy_batch_file
   use insitu_session, only: configure_output_statistics,output_statistics_file, &
     output_render_file,begin_output_insitu,complete_output_insitu,output_render_repartition_allowed, &
@@ -92,6 +95,9 @@ module output_runtime
   public :: configure_output_runtime,begin_output_runtime,completed_output_runtime,new_output_enabled
   public :: initial_output_runtime
   public :: observe_output_adaptive
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+  public :: single_temperature_restoring
+#endif
   public :: bootstrap_output_resources,output_resource_path
   public :: prepare_preview_paths,configure_preview_runtime,restore_preview_runtime
   public :: refresh_output_mean_statistics,write_scheduled_device_mean_statistics
@@ -539,7 +545,16 @@ contains
   logical function standalone_grid_resource_case()
     standalone_grid_resource_case=lreadgrid.and.trim(flowtype)/='bl'.and. &
       (trim(flowtype)=='tgv'.or.trim(flowtype)=='channel'.or.new_form_physical_boundary_case())
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+    if(lcomb) standalone_grid_resource_case=lreadgrid
+#endif
   end function
+
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+  logical function single_temperature_restoring()
+    single_temperature_restoring=lcomb.and.len_trim(options%restore_directory)>0
+  end function
+#endif
 
   subroutine check_capability()
     use boundary_high_order, only: high_order_adiabatic_wall_enabled,high_order_wall_enabled,high_order_boundary_enabled
@@ -550,6 +565,13 @@ contains
     integer :: validation_status
 #endif
     call check(options%host_budget_bytes>0,'new output requires an explicit host buffer budget')
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+    if(lcomb) then
+      call check(.not.options%adaptive%enabled,'fixed single-temperature adaptive field output is not available')
+      call check(.not.options%exact_restart,'fixed single-temperature restart uses exact_restart=f')
+      return
+    endif
+#endif
     if(options%volume%enabled.or.options%slices%enabled) call check(ndims==3.and. &
       ((numq==5.and.num_species==0.and.num_modequ==0.and..not.lcomb).or.air5_output_case()), &
       'field archives require a registered three-dimensional field layout')
@@ -635,6 +657,12 @@ contains
     character(*),intent(in) :: name,fallback
     character(1200) :: path
     path=fallback
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+    if(single_temperature_restoring().and.name=='grid.h5') then
+      path=trim(options%restore_directory)//'/../../resources/'//name
+      return
+    endif
+#endif
     if(enabled.and.(trim(flowtype)=='bl'.or.trim(flowtype)=='hit'.or.trim(flowtype)=='air5hbl'.or.trim(flowtype)=='air5sbli'.or. &
       (trim(flowtype)=='tgv'.and.lreadgrid).or.new_form_physical_boundary_case()).and. &
       len_trim(options%restore_directory)>0) &
@@ -967,6 +995,9 @@ contains
       call check(ok,'invalid new checkpoint bundle')
       call checkpoint_state_header(trim(path)//'/state.h5',state_header,comm=MPI_COMM_WORLD,producer_bytes=source_bytes)
       precision_changed=source_bytes/=real_bytes
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+      if(lcomb) call check(.not.precision_changed,'fixed single-temperature restart requires FP64')
+#endif
       call check(.not.air5_output_case().or..not.precision_changed, &
         'AIR5 complete-state restart requires the same numerical precision')
       call check(.not.options%exact_restart.or..not.precision_changed, &
@@ -1087,8 +1118,13 @@ contains
         enddo
       end block
     endif
-    if(ninit>=1.and.ninit<=3) &
+    if(ninit>=1.and.ninit<=3) then
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+      if(.not.lcomb) call freeze_static_resource(initial_source_name(ninit),trim(initial_source_path(ninit)))
+#else
       call freeze_static_resource(initial_source_name(ninit),trim(initial_source_path(ninit)))
+#endif
+    endif
     if(flowtype=='hit'.and.ninit==0) &
       call freeze_static_resource('velocity.h5',trim(output_resource_path('velocity.h5','datin/velocity.h5')))
   end subroutine
@@ -1230,6 +1266,38 @@ contains
     real(real_kind),allocatable :: buffer(:,:,:,:)
     integer(int64) :: header(13),remaining,write_buffer_bytes
     logical :: matched,lean
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+    integer(int64) :: metadata(single_temperature_metadata_size),manifest(single_temperature_metadata_size)
+    if(lcomb) then
+      expected=identity
+      call single_temperature_checkpoint_metadata(manifest)
+      metadata=manifest
+      if(.not.writing) then
+        call checkpoint_state_header(path,header,comm=MPI_COMM_WORLD)
+        call check(header(13)==checkpoint_single_temperature_role,'fixed single-temperature checkpoint state role')
+        call checkpoint_state_header(path,header,metadata=metadata,comm=MPI_COMM_WORLD)
+        call check(all(metadata==manifest), &
+          'fixed single-temperature mechanism, executable, grid or boundary targets do not match')
+      else
+        call cpp_export_host_state(.false.)
+      endif
+      call allocate_checkpoint_buffer([im,jm,km],0,numq,state_host_budget(),buffer,remaining,MPI_COMM_WORLD)
+      if(writing) buffer=q(0:im,0:jm,0:km,:)
+      write_buffer_bytes=merge(options%buffer_bytes,0_int64,writing)
+      call checkpoint_state_transfer(path,writing,.false.,[ia,ja,ka]+1,[ig0,jg0,kg0],[im,jm,km],0, &
+        buffer,identity,remaining,MPI_COMM_WORLD,role=checkpoint_single_temperature_role,metadata=metadata, &
+        restored_exact=matched,physical_only=.true.,write_buffer_bytes=write_buffer_bytes)
+      if(.not.writing) then
+        call check(matched,'fixed single temperature requires the saved MPI topology')
+        call check(identity%step==expected%step.and.identity%time==expected%time.and. &
+          identity%dt_used==expected%dt_used.and.identity%dt_next==expected%dt_next,'flow/control clock mismatch')
+        q=0._real_kind
+        q(0:im,0:jm,0:km,:)=buffer
+        call cpp_import_host_state()
+      endif
+      return
+    endif
+#endif
     expected=identity
     lean=.not.options%exact_restart
     write_buffer_bytes=merge(options%buffer_bytes,0_int64,writing)
@@ -2264,7 +2332,13 @@ contains
     if(trim(flowtype)=='bl') resource_count=4
     if(dynamic_output_case()) resource_count=5+inflow_count
     if(air5_output_case()) resource_count=2+size(air5_checkpoint_resources())
-    if(ninit>=1.and.ninit<=3) resource_count=resource_count+1
+    if(ninit>=1.and.ninit<=3) then
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+      if(.not.lcomb) resource_count=resource_count+1
+#else
+      resource_count=resource_count+1
+#endif
+    endif
     if(flowtype=='hit'.and.ninit==0) resource_count=resource_count+1
     if(wall_blowing_legacy_random.or.profile_wall_file) resource_count=resource_count+1
     if(profile_wall_phase_file) resource_count=resource_count+1
@@ -2304,7 +2378,13 @@ contains
       resources(i)='wallbs.dat'
       i=i-1
     endif
-    if(ninit>=1.and.ninit<=3) resources(i)=initial_source_name(ninit)
+    if(ninit>=1.and.ninit<=3) then
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+      if(.not.lcomb) resources(i)=initial_source_name(ninit)
+#else
+      resources(i)=initial_source_name(ninit)
+#endif
+    endif
     if(.not.options%exact_restart.and..not.air5_output_case()) resources=pack(resources,resources/='geometry.h5')
     resource_count=size(resources)
     call write_checkpoint_resource_refs(trim(path),resources(:resource_count),MPI_COMM_WORLD,ok)

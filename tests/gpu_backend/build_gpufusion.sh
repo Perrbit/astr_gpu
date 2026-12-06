@@ -8,6 +8,14 @@ hdf5=$(cd "$(dirname "$hdf5_compiler")/.." && pwd)
 cmake=$5
 target=$6
 gcc=${7:?GNU compiler root is required}
+# Optional offline single-temperature mechanism directory. Use a separate
+# stable work/build for each mechanism so subsequent builds are incremental.
+mechanism=${8:-}
+fixed=()
+if [ -n "$mechanism" ]; then
+  mechanism=$(cd "$mechanism" && pwd)
+  fixed=(-DASTR_SINGLE_TEMPERATURE_MECHANISM_DIR="$mechanism" -DASTR_NUMERICAL_PRECISION=fp64 -DCHEMISTRY=OFF)
+fi
 source_root=$(cd "$(dirname "$0")/../.." && pwd)
 mkdir -p "$work/home" "$work/tmp" "$work/cache/comgr" "$work/results"
 export HOME="$work/home" TMPDIR="$work/tmp" XDG_CACHE_HOME="$work/cache"
@@ -31,7 +39,13 @@ export LD_LIBRARY_PATH="$gcc/lib64:$mpi/lib:$hdf5/lib:$LD_LIBRARY_PATH"
   -DHDF5_Fortran_COMPILER_EXECUTABLE="$hdf5_compiler" \
   -DASTR_BUILD_GPU_BACKEND_PROBES=ON -DASTR_WITH_CUDA=OFF \
   -DASTR_GPU_CPP_BACKEND=gpufusion \
-  -DASTR_WITH_CATALYST=OFF -DASTR_WITH_AIR5_CHEMISTRY=OFF -DBUILD_TESTING=ON
+  -DASTR_WITH_CATALYST=OFF -DASTR_WITH_AIR5_CHEMISTRY=OFF -DBUILD_TESTING=ON "${fixed[@]}"
+if [ -n "$mechanism" ]; then
+  "$cmake" --build "$work/build" --target astr astr_backend_single_temperature_thermochemistry \
+    astr_backend_single_temperature_state astr_backend_single_temperature_contact --parallel 4 --verbose
+  ldd "$work/build/bin/astr"
+  exit
+fi
 "$cmake" --build "$work/build" --target astr astr_backend_mb0 astr_backend_mb1 astr_backend_fluid astr_backend_rhs \
   astr_backend_halo astr_backend_compare astr_backend_compact_line astr_backend_compact_distributed \
   astr_backend_exterior_initialization astr_backend_shock_sensor astr_backend_shock_mask_halo \

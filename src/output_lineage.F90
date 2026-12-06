@@ -6,6 +6,11 @@ module output_lineage
   use mpi, only: MPI_COMM_SELF
   use insitu_checkpoint_batch, only: file_fingerprint
   use checkpoint_bundle, only: validate_checkpoint_bundle
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+  use commvar, only: lcomb
+  use single_temperature_mechanism_data, only: fixed_species=>num_species
+  use output_fields, only: output_field_name
+#endif
   implicit none
   private
   public :: prepare_output_lineage,stage_output_lineage
@@ -32,13 +37,14 @@ module output_lineage
       integer(c_int) :: status
     end function
     function frame_layout(path,geometry,step,time,components,units,selected,nselected,bytes, &
-      shape,axes,indices,nplanes,current_components,current_units,current_selected,current_nselected,source_bytes) &
+      shape,axes,indices,nplanes,current_components,current_units,current_selected,current_nselected,source_bytes, &
+      species_count,species_fields) &
       bind(C,name='astr_output_frame_layout') result(status)
       import c_char,c_int,c_int64_t,c_real_kind
-      character(c_char),intent(in) :: path(*),geometry(*),units(*),current_units(*)
+      character(c_char),intent(in) :: path(*),geometry(*),units(*),current_units(*),species_fields(*)
       integer(c_int64_t),value :: step,bytes
       real(c_real_kind),value :: time
-      integer(c_int),value :: components,nselected,nplanes,current_components,current_nselected
+      integer(c_int),value :: components,nselected,nplanes,current_components,current_nselected,species_count
       integer(c_int),intent(in) :: selected(*),shape(*),axes(*),indices(*),current_selected(*)
       integer(c_int),intent(out) :: source_bytes
       integer(c_int) :: status
@@ -59,7 +65,23 @@ contains
     character(64) :: clock_text
     character(16) :: saved_units
     character(32) :: name
+    integer(c_int) :: species_count
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+    character(kind=c_char,len=33*fixed_species) :: species_fields
+#else
+    character(c_char) :: species_fields
+#endif
     logical :: valid
+    species_count=0;species_fields=c_null_char
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+    if(lcomb) then
+      species_count=fixed_species
+      do i=1,fixed_species
+        name=output_field_name(6+i,components,[0,0,0,0,0,0,0,0,0,0,0,0,0,0])
+        species_fields(33*i-32:33*i)=trim(name)//c_null_char
+      enddo
+    endif
+#endif
     ok=.false.; compatible=.true.; paths=''; paths(1)='.'; depth=1
     do
       if(len_trim(root)+1+len_trim(paths(depth))>1200) return
@@ -125,7 +147,7 @@ contains
           else
             status=frame_layout(trim(frame)//'/data.h5'//c_null_char,trim(geometry)//c_null_char,step,time, &
               components_saved,trim(saved_units)//c_null_char,selection,nselection,bytes,shape,axes,indices,size(axes), &
-              components,trim(units)//c_null_char,selected,size(selected),source_bytes)
+              components,trim(units)//c_null_char,selected,size(selected),source_bytes,species_count,species_fields)
             if(status==1) err=1
             if(status==2) compatible=.false.
           endif

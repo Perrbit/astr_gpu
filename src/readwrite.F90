@@ -141,6 +141,9 @@ module readwrite
     use sponge_layer, only : spg_i0,spg_im,spg_j0,spg_jm,spg_k0,spg_km
 #ifdef COMB
     use commvar, only : odetype,lcomb
+#elif defined(ASTR_FIXED_SINGLE_TEMPERATURE)
+    use commvar, only : lcomb
+    use single_temperature_runtime, only: premixed_boundary_enabled,inlet_temperature,inlet_mass_flux,outlet_pressure
 #endif
     !
     ! local data
@@ -201,8 +204,16 @@ module readwrite
         write(*,'(4(A16))')'ref_tem','ref_vel','ref_len','ref_den'
         write(*,"(F14.6,A,E11.6E1,A,E13.6E1,A,E9.4E1,A)")ref_tem,' K ',ref_vel,' m/s ', &
                                                      ref_len,' m ',ref_den,' kg/m^3'
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+        if(lcomb) then
+          write(*,'(2X,A)') ' Fixed-mechanism thermodynamics use local temperature and composition.'
+        else
+#endif
         write(*,'(24X,2(A20))')'Reynolds','Mach'
         write(*,"(24X,2(F20.6))")reynolds,mach
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+        endif
+#endif
       endif
       write(*,'(2X,62A)')('-',i=1,62)
       write(*,'(2X,A)')'                          *** sceheme ***'
@@ -350,6 +361,13 @@ module readwrite
           write(*,'(38X,I0,2(A))')bctype(n),'    symmetrical at: ',bcdir(n)
         elseif(bctype(n)==11) then
           write(*,'(45X,I0,2(A))')bctype(n),' inflow  at: ',bcdir(n)
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+          if(premixed_boundary_enabled) then
+            write(*,'(a,es16.8,a,es16.8,a)') ' premixed inlet: T=',inlet_temperature, &
+              ' K, mass flux=',inlet_mass_flux,' kg/(m^2 s)'
+            cycle
+          endif
+#endif
           write(*,'(18X,(A))',advance='no')'inflow turbulence : '
           !
           if(turbinf=='prof') then
@@ -372,6 +390,12 @@ module readwrite
         elseif(bctype(n)==13) then
           write(*,'(44X,I0,2(A))')bctype(n),' fixed bc at: ',bcdir(n)
         elseif(bctype(n)==21) then
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+          if(premixed_boundary_enabled) then
+            write(*,'(a,es16.8,a)') ' premixed pressure outlet: p=',outlet_pressure,' Pa'
+            cycle
+          endif
+#endif
           write(*,'(15X,I0,3(A),F6.2)')bctype(n),' outflow at: ',bcdir(n), &
                                        '. pressure ratio, pout= ',pout
         elseif(bctype(n)==22) then
@@ -490,6 +514,11 @@ module readwrite
       compact_filter_selected,viscous_form, &
       me6_configuration_error,profile_nscbc_boundary_layout,ldc_boundary_layout,profile_state_boundary_layout
     use mpi, only: MPI_COMM_WORLD
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+    use single_temperature_mechanism_data, only: mechanism_species=>num_species
+    use single_temperature_runtime, only: premixed_boundary_enabled,inlet_temperature,inlet_mass_flux, &
+      inlet_mass_fractions,outlet_pressure
+#endif
     !
 #ifdef COMB
     use thermchem,only: chemrep,chemread,thermdyn
@@ -497,14 +526,19 @@ module readwrite
     !
     ! local data
     logical,optional,intent(in) :: inspect
-    logical :: lfex,seen(13)
+    logical :: lfex
     character(len=1024) :: inputfile
     character(len=4096) :: lineread
     character(len=512) :: detail
     character(len=20) :: group
-    character(len=20),parameter :: groups(13)=[character(len=20) :: &
+    character(len=20),parameter :: groups(*)=[character(len=20) :: &
       'case_options','mesh','physics','numerics','boundary','initialization','sponge','species_transport', &
-      'boundary_options','transport_options','initial_conditions','precision_options','chemistry']
+      'boundary_options','transport_options','initial_conditions','precision_options','chemistry' &
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+      ,'premixed_boundary' &
+#endif
+      ]
+    logical :: seen(size(groups))
     integer :: n,fh,i,ios,group_index
     real(real_kind) :: missing
     namelist /case_options/ flowtype,use_gpu,ltimrpt,iomode
@@ -521,6 +555,9 @@ module readwrite
     namelist /initialization/ lrestart,ninit,limmbou,ibmode,solidfile
     namelist /sponge/ spg_i0,spg_im,spg_j0,spg_jm,spg_k0,spg_km,spg_def
     namelist /species_transport/ schmidt
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+    namelist /premixed_boundary/ inlet_temperature,inlet_mass_flux,inlet_mass_fractions,outlet_pressure
+#endif
     !
     if(mpirank==0) then
       !
@@ -582,6 +619,12 @@ module readwrite
       bfacmpld=0.3e0_real_kind;shkcrt=0.05e0_real_kind;lfilter=.false.;alfa_filter=missing;kcutoff=-1
       bctype=-huge(0);twall=0.e0_real_kind;xslip=missing;turbinf='';pout=1.e0_real_kind
       xrhjump=missing;angshk=missing
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+      premixed_boundary_enabled=seen(14)
+      inlet_temperature=0._real_kind;inlet_mass_flux=0._real_kind;outlet_pressure=0._real_kind
+      inlet_mass_fractions=0._real_kind
+      if(premixed_boundary_enabled) inlet_mass_fractions=missing
+#endif
       lrestart=.false.;ninit=0;limmbou=.false.;ibmode='';solidfile=''
       spg_i0=0;spg_im=0;spg_j0=0;spg_jm=0;spg_k0=0;spg_km=0;spg_def='layer'
 #ifdef COMB
@@ -598,6 +641,13 @@ module readwrite
           read(fh,nml=physics,iostat=ios,iomsg=detail)
           if(ios==0) then
             if(num_species<0) call reject_case_input(inputfile,'num_species must be nonnegative')
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+            if(lcomb) then
+              if(num_species/=0.and.num_species/=mechanism_species) &
+                call reject_case_input(inputfile,'num_species must match the compiled single-temperature mechanism')
+              num_species=mechanism_species
+            endif
+#endif
             allocate(schmidt(num_species))
             schmidt=missing
           endif
@@ -607,6 +657,9 @@ module readwrite
         case(7);read(fh,nml=sponge,iostat=ios,iomsg=detail)
         case(8);read(fh,nml=species_transport,iostat=ios,iomsg=detail)
         case(9:13);call read_model_group(fh,trim(groups(group_index)),ios,detail)
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+        case(14);read(fh,nml=premixed_boundary,iostat=ios,iomsg=detail)
+#endif
         end select
         if(ios/=0) call reject_case_input(inputfile,trim(groups(group_index))//': '//trim(detail))
       enddo
@@ -633,8 +686,14 @@ module readwrite
         call reject_case_input(inputfile,'bctype=41/411 requires positive finite twall on each selected face')
       if(any(bctype==411.or.bctype==421).and..not.ieee_is_finite(xslip)) &
         call reject_case_input(inputfile,'bctype=411/421 requires the shared xslip')
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+      if(.not.premixed_boundary_enabled) then
+#endif
       if(any(bctype==11).and.len_trim(turbinf)==0) &
         call reject_case_input(inputfile,'bctype=11 requires the shared turbinf')
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+      endif
+#endif
       if(trim(flowtype)=='swbli'.and.any(bctype==51)) then
         if(.not.all(ieee_is_finite([xrhjump,angshk]))) &
           call reject_case_input(inputfile,'swbli bctype=51 requires xrhjump and angshk')
@@ -647,7 +706,31 @@ module readwrite
         if(.not.all(ieee_is_finite(schmidt)).or.any(schmidt<=0.e0_real_kind)) &
           call reject_case_input(inputfile,'species_transport requires positive finite Schmidt numbers')
       endif
-#if !defined(COMB) && !defined(ASTR_AIR5_CHEMISTRY)
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+      if(premixed_boundary_enabled.and..not.lcomb) &
+        call reject_case_input(inputfile,'premixed_boundary requires fixed single-temperature chemistry')
+      if(lcomb) then
+        if(.not.use_gpu.or.nondimen.or..not.diffterm.or.lfilter.or.lfftk.or.lchardecomp.or.limmbou.or. &
+           trim(turbmode)/='none'.or.conschm/='643e'.or.difschm/='643e'.or.rkscheme/='rk3'.or. &
+           convection_form/='standard'.or.viscous_form/='standard') &
+          call reject_case_input(inputfile,'fixed single temperature requires GPU, SI, standard 643e/643e RK3 without filtering')
+        if(min(ia,ja,ka)<hm.or. &
+           any([spg_i0,spg_im,spg_j0,spg_jm,spg_k0,spg_km]/=0)) &
+          call reject_case_input(inputfile,'fixed single-temperature transport requires a 3D mesh without a sponge')
+        if(premixed_boundary_enabled) then
+          if(lihomo.or..not.(ljhomo.and.lkhomo).or.any(bctype/=[11,21,1,1,1,1]).or..not.lreadgrid) &
+            call reject_case_input(inputfile,'premixed_boundary requires a read grid with open x and periodic y/z')
+          if(.not.all(ieee_is_finite([inlet_temperature,inlet_mass_flux,outlet_pressure,inlet_mass_fractions])).or. &
+             min(inlet_temperature,inlet_mass_flux,outlet_pressure)<=0._real_kind.or. &
+             any(inlet_mass_fractions<0._real_kind).or. &
+             abs(sum(inlet_mass_fractions)-1._real_kind)>128._real_kind*epsilon(1._real_kind)) &
+            call reject_case_input(inputfile,'premixed_boundary requires finite positive SI targets and closed mass fractions')
+        else if(.not.(lihomo.and.ljhomo.and.lkhomo).or.any(bctype/=1)) then
+          call reject_case_input(inputfile,'fixed single temperature requires periodic faces or premixed_boundary')
+        endif
+        if(ninit/=3.or.lrestart) call reject_case_input(inputfile,'fixed single temperature requires ninit=3 and lrestart=f')
+      endif
+#elif !defined(COMB) && !defined(ASTR_AIR5_CHEMISTRY)
       if(lcomb) call reject_case_input(inputfile,'lcomb=t requires a chemistry-capable build')
 #endif
 #ifdef COMB
@@ -718,6 +801,13 @@ module readwrite
     call bcast(lihomo)
     call bcast(ljhomo)
     call bcast(lkhomo)
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+    call bcast(premixed_boundary_enabled)
+    call bcast(inlet_temperature)
+    call bcast(inlet_mass_flux)
+    call bcast(outlet_pressure)
+    call bcast(inlet_mass_fractions)
+#endif
     call bcast(lreadgrid)
     call bcast(lfftk)
     call bcast(limmbou)

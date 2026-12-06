@@ -70,6 +70,10 @@ module mainloop
 #ifdef ASTR_GPU_CPP
     use fluid_runtime, only: collect_cfl_cpp,collect_timestep_rates_cpp,cpp_device_context
     use device_state, only: device_state_synchronize
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+    use commvar, only: lcomb
+    use fluid_runtime, only: report_single_temperature_cfl_cpp
+#endif
 #endif
     use ibmethod, only: ibforce
     use userdefine,only: udf_eom_set
@@ -194,7 +198,15 @@ module mainloop
         !
 #ifdef ASTR_GPU_CPP
         if(use_gpu) then
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+          if(lcomb) then
+            call report_single_temperature_cfl_cpp(completed_step_dt)
+          else
+#endif
           call cflcal(completed_step_dt,collect_cfl_cpp)
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+          endif
+#endif
         else
 #endif
 #ifdef _CUDA

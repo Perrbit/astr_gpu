@@ -29,6 +29,14 @@ module fluid_runtime
   use keep_sbp63_runtime, only: keep_sbp63_enabled,keep_sbp63_wall_temperature, &
     keep_w1_enabled,keep_w1_inverse,keep_w1_configure_grid,keep_w1_end_widths
   use me6_flow_cpp, only: prepare_me6_cpp,me6_diffusion_cpp,report_me6_cpp
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+  use single_temperature_device_state, only: single_temperature_create,single_temperature_refresh,single_temperature_check, &
+    single_temperature_cfl_rates,single_temperature_strang_step,single_temperature_refresh_open, &
+    single_temperature_open_cfl_rates,single_temperature_strang_open_step
+  use single_temperature_runtime, only: configure_single_temperature_spacing,single_temperature_inverse_spacing, &
+    premixed_boundary_enabled,single_temperature_open_ends,single_temperature_open_targets
+  use single_temperature_mechanism_data, only: mechanism_species=>num_species,species_names,mechanism_digest
+#endif
 #ifdef ASTR_AIR5_CHEMISTRY
   use chemistry_runtime_cpp, only: initialize_air5_cpp,advance_air5_cpp,check_air5_cpp_state,transfer_air5_aux_cpp
   use chemistry_mean_statistics_cpp, only: release_air5_mean_statistics_cpp
@@ -44,6 +52,9 @@ module fluid_runtime
   public :: cpp_refresh_mean_fields
   public :: cpp_prepare_preview_state
   public :: collect_timestep_rates_cpp,collect_cfl_cpp
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+  public :: report_single_temperature_cfl_cpp
+#endif
   public :: cpp_crashfix_supported
   public :: cpp_adaptive_energy_sum,cpp_completed_tgv_statistics,cpp_channel_wall_moments
   type(c_ptr),save :: context=c_null_ptr
@@ -162,7 +173,11 @@ contains
     if(status/=0) write(*,'(a,i0,a,i0)') 'ASTR_GPU_CPP rank=',mpirank,' status=',status
     call require(status==0,label)
   end subroutine
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+  subroutine cpp_after_flowinit(restore_fixed_state)
+#else
   subroutine cpp_after_flowinit()
+#endif
     use bc, only: bctype,configure_wall_blowing,wall_blowing_amplitude,wall_blowing_legacy_random,turbinf,configure_profile_inflow, &
       profile_inflow_mach_pressure_enabled,validate_high_order_wall_geometry,profile_nonreflecting_corner_enabled, &
       profile_low_order_nscbc_enabled,profile_nscbc_outlet_enabled,explicit_profile_nscbc_corrections_enabled, &
@@ -181,6 +196,9 @@ contains
     use case_model_options, only: get_case_option
     use conservative_boundary_runtime, only: conservative_boundary
     use benchmark_runtime, only: benchmark_gpu_rk_timing_enabled
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+    logical,intent(in) :: restore_fixed_state
+#endif
     integer :: local_rank,ierr,choice,low,high,env_status,filter_components,workspace_choice
     integer :: halo_choice(2),halo_min(2),halo_max(2)
     integer(c_size_t) :: sigma_bytes,heat_bytes
@@ -188,6 +206,25 @@ contains
     logical :: nodal_fluxes,characteristic_periodic,characteristic_plate,characteristic_xphysical,derivative_periodic,derivative_plate
     type(device_view) :: filter_view
     character(32) :: sync,value,precision,candidate
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+    if(lcomb) then
+      call configure_single_temperature_spacing()
+      call create_solver_context(transport_mode,local_rank,sync)
+      call check(device_transport_prepare(context,int(MPI_COMM_WORLD,c_int), &
+        int([mpileft,mpidown,mpiback],c_int),int([mpiright,mpiup,mpifront],c_int), &
+        int([isize,jsize,ksize],c_int),int(numq,c_int),transport_mode,0_c_int, &
+        int(merge(1,0,[lihomo,ljhomo,lkhomo]),c_int)), &
+        'prepare single-temperature halo transport')
+      if(.not.restore_fixed_state) call upload_single_temperature_state()
+      if(lio) then
+        write(*,'(a,i0,a,a)') 'ASTR_SINGLE_TEMPERATURE n_species=',num_species,' mechanism=',mechanism_digest
+        write(*,'(a,*(1x,a))') 'ASTR_SINGLE_TEMPERATURE species:',(trim(species_names(choice)),choice=1,mechanism_species)
+      endif
+      write(*,'(a,i0,2a,a,i0,2a)') 'ASTR_GPU_CPP rank=',mpirank,' backend=',ASTR_GPU_CPP_NAME, &
+        ' device=',local_rank,' sync=',trim(sync)
+      return
+    endif
+#endif
     call get_environment_variable('ASTR_CPP_VISCOUS_HALO',value,status=env_status)
     if(env_status==1) value='separate'
     halo_choice=-1
@@ -544,8 +581,16 @@ contains
     call MPI_Allreduce(transport_mode,high,1,MPI_INTEGER,MPI_MAX,MPI_COMM_WORLD,ierr)
     call check(ierr,'transport maximum')
     call require(low==high,'transport mode differs across ranks')
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+    if(lcomb) then
+      if(lio) write(*,'(3a)') 'ASTR_GPU_CPP transport=',trim(value),'; unique shared flux faces'
+    else
+#endif
     if(lio) write(*,'(3a)') 'ASTR_GPU_CPP transport=',trim(value), &
       '; shared reconciliation then halo-only refresh'
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+    endif
+#endif
     call MPI_Comm_split_type(MPI_COMM_WORLD,MPI_COMM_TYPE_SHARED,0,MPI_INFO_NULL,node,ierr)
     call check(ierr,'node communicator')
     call MPI_Comm_rank(node,local_rank,ierr)
@@ -560,6 +605,9 @@ contains
     sync=''
     call get_environment_variable('ASTR_GPU_SYNC_MODE',sync,status=env_status)
     if(env_status==1) sync='dependency'
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+    if(lcomb.and.env_status==1) sync='explicit'
+#endif
     choice=-1
     if(sync=='dependency') choice=0
     if(sync=='explicit') choice=1
@@ -569,6 +617,13 @@ contains
     call MPI_Allreduce(choice,high,1,MPI_INTEGER,MPI_MAX,MPI_COMM_WORLD,ierr)
     call check(ierr,'sync configuration maximum')
     call require(low==high,'sync mode differs across ranks')
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+    if(lcomb) then
+      call check(single_temperature_create(int(local_rank,c_int),int(im,c_int),int(jm,c_int),int(km,c_int), &
+        int(hm,c_int),int(choice,c_int),context),'create fixed single-temperature state')
+      return
+    endif
+#endif
     call check(device_state_create(int(local_rank,c_int),int(im,c_int),int(jm,c_int),int(km,c_int), &
       int(hm,c_int),int(choice,c_int),context),'create state')
   end subroutine
@@ -755,6 +810,9 @@ contains
     call report_device_memory(phase)
   end subroutine
   subroutine cpp_check_state()
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+    if(lcomb) return  ! Initialization and every committed coupled stage already validate the state.
+#endif
 #ifdef ASTR_AIR5_CHEMISTRY
     if(lcomb)then
       call check_air5_cpp_state(context)
@@ -869,6 +927,8 @@ contains
   subroutine cpp_export_host_primitives(downloaded)
 #ifdef ASTR_AIR5_CHEMISTRY
     use commarray, only: tve,spc
+#elif defined(ASTR_FIXED_SINGLE_TEMPERATURE)
+    use commarray, only: spc
 #endif
     integer(int64),intent(out) :: downloaded
     downloaded=0
@@ -880,6 +940,13 @@ contains
     call check(device_state_download(context,device_temperature,tmp,bytes(size(tmp,kind=c_size_t))),'checkpoint temperature download')
     downloaded=int(bytes(size(rho,kind=c_size_t))+bytes(size(vel,kind=c_size_t))+ &
       bytes(size(prs,kind=c_size_t))+bytes(size(tmp,kind=c_size_t)),int64)
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+    if(lcomb) then
+      call check(device_state_download(context,device_species,spc,bytes(size(spc,kind=c_size_t))), &
+        'single-temperature species archive download')
+      downloaded=downloaded+int(bytes(size(spc,kind=c_size_t)),int64)
+    endif
+#endif
 #ifdef ASTR_AIR5_CHEMISTRY
     if(lcomb)then
       call check(device_state_download(context,device_air5_tv,tve,bytes(size(tve,kind=c_size_t))),'AIR5 Tv download')
@@ -895,6 +962,12 @@ contains
 #endif
     integer :: local_history,global_history,ierr
     call require(c_associated(context),'missing device state for checkpoint restoration')
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+    if(lcomb) then
+      call upload_single_temperature_state()
+      return
+    endif
+#endif
     call require(all(ieee_is_finite(q(0:im,0:jm,0:km,:))).and. &
       all(ieee_is_finite(rho(0:im,0:jm,0:km))).and.all(rho(0:im,0:jm,0:km)>0).and. &
       all(ieee_is_finite(vel(0:im,0:jm,0:km,:))).and. &
@@ -941,10 +1014,53 @@ contains
     real(real_kind),intent(out) :: values(3)
     logical,intent(out) :: valid
     integer :: status
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+    if(lcomb) then
+      if(premixed_boundary_enabled) then
+        status=single_temperature_open_cfl_rates(context,single_temperature_inverse_spacing, &
+          single_temperature_open_ends(),values)
+      else
+        status=single_temperature_cfl_rates(context,single_temperature_inverse_spacing,values)
+      endif
+      valid=status==0
+      return
+    endif
+#endif
     status=fluid_cfl(context,int(merge(1,0,nondimen),c_int),mach,gamma,rgas,values)
     valid=status==0
     if(.not.valid) write(*,'(a,i0,a,i0)') 'ASTR_GPU_CPP wave collector rank=',mpirank,' status=',status
   end subroutine
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+  subroutine upload_single_temperature_state()
+    integer :: d
+    integer(c_int) :: status
+    call check(device_state_upload(context,device_q,q,bytes(size(q,kind=c_size_t))),'single-temperature conserved upload')
+    if(premixed_boundary_enabled) then
+      call check(single_temperature_refresh_open(context,single_temperature_open_ends(), &
+        single_temperature_open_targets(),status),'single-temperature initial open halos and thermodynamics')
+    else
+      do d=0,2
+        call check(device_exchange_axis(context,device_q,int(d,c_int),0_c_int),'single-temperature initial halo')
+      enddo
+      call check(single_temperature_refresh(context,[-hm,-hm,-hm],[im+hm,jm+hm,km+hm]), &
+        'single-temperature initial thermodynamics')
+      call check(single_temperature_check(context,status),'single-temperature initial validation API')
+    endif
+    call check(status,'single-temperature initial state outside the thermodynamic domain')
+    host_primitives_current=.false.
+  end subroutine
+
+  subroutine report_single_temperature_cfl_cpp(dt)
+    use timestep_control, only: reduce_directional_rates
+    real(real_kind),intent(in) :: dt
+    real(real_kind) :: local(3),global(3)
+    logical :: valid,ok
+    call collect_timestep_rates_cpp(local,valid)
+    call reduce_directional_rates(local,valid,MPI_COMM_WORLD,global,ok)
+    call require(ok,'fixed single-temperature C_upper rates')
+    if(lio) write(*,'(a,i0,a,es16.8)') 'ASTR_SINGLE_TEMPERATURE_CFL step=',nstep+1,' C_upper=',dt*sum(global)
+  end subroutine
+#endif
   subroutine collect_cfl_cpp(values,keys,yvalues,by_plane,ny)
     integer,intent(in) :: ny
     real(real_kind),intent(out) :: values(4),yvalues(4,0:ny-1)
@@ -965,6 +1081,26 @@ contains
     real(c_double) :: axis_times(7,5,3)
     character(14),parameter :: groups(5)=[character(14) :: 'q','filter_work','stress','heat','viscous_packed']
     integer :: axis,group
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+    if(lcomb) then
+      block
+        real(c_double) :: atol(mechanism_species)
+        integer(c_int) :: state_status
+        atol=1.e-17_c_double
+        host_primitives_current=.false.
+        if(premixed_boundary_enabled) then
+          call check(single_temperature_strang_open_step(context,single_temperature_inverse_spacing,deltat, &
+            0.5_c_double*deltat,1.e-6_c_double,atol,120000_c_int,single_temperature_open_ends(), &
+            single_temperature_open_targets(),state_status),'single-temperature open Strang step API')
+        else
+          call check(single_temperature_strang_step(context,single_temperature_inverse_spacing,deltat,0.5_c_double*deltat, &
+            1.e-6_c_double,atol,120000_c_int,state_status),'single-temperature Strang step API')
+        endif
+        call check(state_status,'single-temperature Strang step rejected')
+      end block
+      return
+    endif
+#endif
 #ifdef ASTR_AIR5_CHEMISTRY
     if(lcomb)then
       host_primitives_current=.false.

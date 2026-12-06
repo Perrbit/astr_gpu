@@ -12,6 +12,7 @@
 #include "chemistry_transport.h"
 #include "chemistry_properties.h"
 #include "chemistry_compensation_math.cuh"
+#include "single_temperature_state.h"
 
 namespace astr {
 struct Air5FluxSlot {
@@ -454,6 +455,17 @@ void unpack(AstrDeviceView view,int axis,int upper,int width,int first,int n1,in
     return;
 }
 
+__global__ void wrap_periodic_interface_faces(AstrDeviceView view,int axis,int upper,int n1,int n2,size_t count)
+{
+    const size_t id=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;
+    if(id>=count)return;
+    int p[3]{},c,d,h;packet_point(id,1,0,n1,n2,axis,view,p,c,d,h);
+    p[axis]=upper-1;const Packet low=astr::at(view,p[0],p[1],p[2],c,d);
+    p[axis]=0;const Packet high=astr::at(view,p[0],p[1],p[2],c,d);
+    p[axis]=-1;astr::at(view,p[0],p[1],p[2],c,d)=low;
+    p[axis]=upper;astr::at(view,p[0],p[1],p[2],c,d)=high;
+}
+
 // Owner-copy encodes the selected
 // interface sides and the subset that receives the authoritative value.
 constexpr int owner_copy_flag=16;
@@ -462,6 +474,76 @@ int halo_peer(const astr::HaloTransport &transport,int axis,int side,int operati
     if((operation&owner_copy_flag) && !(operation&(1<<side))) return MPI_PROC_NULL;
     return side==0 ? transport.lower[axis] : transport.upper[axis];
 }
+}
+
+extern "C" int astr_single_temperature_exchange_faces(void *handle,int axis)
+{
+    if(!handle||axis<0||axis>2)return ASTR_DEVICE_INVALID_ARGUMENT;
+    auto &s=*static_cast<astr::State *>(handle);
+    const auto view=s.fields[ASTR_DEVICE_INTERFACE_FLUX].view;
+    if(!s.transport||!view.data)return ASTR_DEVICE_NOT_ALLOCATED;
+    auto &t=*s.transport;
+    if(t.active||s.upper[axis]<1||components(view)>t.max_components)
+        return ASTR_DEVICE_INVALID_ARGUMENT;
+    const int n1=s.upper[(axis+1)%3]+1,n2=s.upper[(axis+2)%3]+1;
+    const size_t count=static_cast<size_t>(n1)*n2*components(view),bytes=count*sizeof(Packet);
+    const size_t blocks=(count+threads-1)/threads;
+    const int last=s.upper[axis];
+    if(t.sizes[axis]==1) {
+        if(!t.periodic[axis])return 0;
+        wrap_periodic_interface_faces<<<blocks,threads,0,s.stream>>>(view,axis,last,n1,n2,count);
+        return astr::finish_launch(s);
+    }
+    const bool low=t.lower[axis]!=MPI_PROC_NULL,high=t.upper[axis]!=MPI_PROC_NULL;
+    const double started=t.timing?MPI_Wtime():0.;
+    // Face i is located at i+1/2. Import -1 and last only at MPI seams.
+    pack<<<blocks,threads,0,s.stream>>>(view,axis,last-1,1,0,n1,n2,count,
+        t.send_device[0],t.send_device[1],low,high);
+    int status=astr::finish_launch(s);if(status)return status;
+    const bool pinned=t.mode==ASTR_HALO_PINNED;
+    for(int side=0;pinned&&side<2;++side) {
+        if(!(side==0?low:high))continue;
+        status=static_cast<int>(cudaMemcpyAsync(t.send_host[side],t.send_device[side],bytes,cudaMemcpyDeviceToHost,s.stream));
+        if(status)return status;
+    }
+    status=static_cast<int>(cudaStreamSynchronize(s.stream));if(status)return status;
+    const double ready=t.timing?MPI_Wtime():0.;
+    Packet **send=pinned?t.send_host:t.send_device,**recv=pinned?t.recv_host:t.recv_device;
+    // Private communicator, distinct tags for the two directions of each axis.
+    const int tag=50+2*axis;
+    status=MPI_Sendrecv(send[0],static_cast<int>(count),packet_mpi_type,t.lower[axis],tag,
+        recv[1],static_cast<int>(count),packet_mpi_type,t.upper[axis],tag,t.communicator,MPI_STATUS_IGNORE);
+    if(status!=MPI_SUCCESS)return status;
+    status=MPI_Sendrecv(send[1],static_cast<int>(count),packet_mpi_type,t.upper[axis],tag+1,
+        recv[0],static_cast<int>(count),packet_mpi_type,t.lower[axis],tag+1,t.communicator,MPI_STATUS_IGNORE);
+    if(status!=MPI_SUCCESS)return status;
+    const double received=t.timing?MPI_Wtime():0.;
+    for(int side=0;pinned&&side<2;++side) {
+        if(!(side==0?low:high))continue;
+        status=static_cast<int>(cudaMemcpyAsync(t.recv_device[side],t.recv_host[side],bytes,cudaMemcpyHostToDevice,s.stream));
+        if(status)return status;
+    }
+    unpack<<<blocks,threads,0,s.stream>>>(view,axis,last-1,1,1,n1,n2,count,
+        t.recv_device[0],t.recv_device[1],true,low,high);
+    status=astr::finish_launch(s);
+    if(t.timing) {
+        t.metrics[0]+=ready-started;t.metrics[2]+=received-ready;t.metrics[3]+=MPI_Wtime()-received;
+        const int peers=low+high;
+        t.metrics[4]+=peers*bytes;
+        if(pinned)t.metrics[5]+=2.*peers*bytes;
+    }
+    return status;
+}
+
+extern "C" int astr_single_temperature_agree_status(void *handle,int local_status,int *global_status)
+{
+    if(!handle||!global_status)return ASTR_DEVICE_INVALID_ARGUMENT;
+    const auto &s=*static_cast<astr::State *>(handle);
+    if(!s.transport)return ASTR_DEVICE_NOT_ALLOCATED;
+    if(s.transport->communicator!=MPI_COMM_NULL)
+        return MPI_Allreduce(&local_status,global_status,1,MPI_INT,MPI_MAX,s.transport->communicator);
+    *global_status=local_status;
+    return 0;
 }
 
 extern "C" int astr_device_transport_prepare(void *handle,int communicator,const int lower[3],

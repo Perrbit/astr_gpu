@@ -133,10 +133,9 @@ extern "C" int astr_device_count(int *count)
     return static_cast<int>(cudaGetDeviceCount(count));
 }
 
-extern "C" int astr_device_state_create(int device, int im, int jm, int km, int halo,
-                                       int debug_sync, void **handle)
+int astr::create_state(int device,int im,int jm,int km,int halo,int debug_sync,int components,void **handle)
 {
-    if (!handle || im < 0 || jm < 0 || km < 0 || halo < 0)
+    if (!handle || im < 0 || jm < 0 || km < 0 || halo < 0 || components < 1)
         return ASTR_DEVICE_INVALID_ARGUMENT;
     *handle = nullptr;
     int status = astr_device_bind(device);
@@ -151,13 +150,18 @@ extern "C" int astr_device_state_create(int device, int im, int jm, int km, int 
     status = static_cast<int>(cudaStreamCreateWithFlags(&state->stream, cudaStreamNonBlocking));
     for (int field = 0; field < 3 && status == 0; ++field)
         status = astr::allocate_field(state->fields[field], state->upper,
-                                     field == ASTR_DEVICE_Q ? halo : 0, 4, 5, 1, sizeof(astr::numerical_real));
+                                     field == ASTR_DEVICE_Q ? halo : 0, 4, components, 1, sizeof(astr::numerical_real));
     if (status != 0) {
         release(state);
         return status;
     }
     *handle = state;
     return 0;
+}
+
+extern "C" int astr_device_state_create(int device,int im,int jm,int km,int halo,int debug_sync,void **handle)
+{
+    return astr::create_state(device,im,jm,km,halo,debug_sync,5,handle);
 }
 
 extern "C" int astr_device_state_view(void *handle, int field, AstrDeviceView *view)

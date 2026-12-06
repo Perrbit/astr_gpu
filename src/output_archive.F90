@@ -9,6 +9,7 @@ module output_archive
   use parallel, only: ig0,jg0,kg0,mpirank
   use output_config, only: output_options,output_product_options,validate_output_grid,output_product_derived_indices
   use output_fields, only: write_basic_output,pack_basic_output_cpu,write_slice_output_xdmf,write_output_series_xdmf
+  use output_fields, only: output_basic_components
   use output_fields, only: begin_derived_output_cpu,pack_derived_output_cpu,end_derived_output_cpu, &
     derived_output_workspace_cpu
   use output_lineage, only: prepare_output_lineage,stage_output_lineage
@@ -409,8 +410,7 @@ contains
       endif
       call check(err==0.and.closed==0,'cannot create bounded series ledger')
       call plane_selections(p,axes,indices,n)
-      components=6
-      if(numq==11) components=12
+      components=output_basic_components()
       units='dimensionless'
       if(.not.nondimen) units='si'
       call output_product_derived_indices(products(p),selected,nselected)
@@ -459,8 +459,7 @@ contains
     character(16) :: units
     character(1),parameter :: tags(3)=['i','j','k']
     call plane_selections(product,axes,indices,n)
-    components=6
-    if(numq==11) components=12
+    components=output_basic_components()
     units='dimensionless'
     if(.not.nondimen) units='si'
     do i=1,n
@@ -527,8 +526,7 @@ contains
     character(16) :: units
     character(1),parameter :: tags(3)=['i','j','k']
     logical :: ok
-    components=6
-    if(numq==11) components=12
+    components=output_basic_components()
     call output_product_derived_indices(products(product),selected,nselected)
     nfields=components+nselected
     units='dimensionless'
@@ -724,8 +722,7 @@ contains
     endif
     call check(err==0.and.closed==0,'cannot stage series ledger')
     call plane_selections(product,axes,indices,n)
-    components=6
-    if(numq==11) components=12
+    components=output_basic_components()
     units='dimensionless'
     if(.not.nondimen) units='si'
     call output_product_derived_indices(products(product),selected,nselected)

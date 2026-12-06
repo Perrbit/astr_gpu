@@ -98,6 +98,7 @@ struct State {
     Air5MonitorPlan *air5_monitor = nullptr;
 };
 int me6_inner_bounds(const State &state,int first[3],int last[3]);
+int create_state(int device,int im,int jm,int km,int halo,int debug_sync,int components,void **handle);
 int allocate_field(Buffer &buffer, const int upper[3], int halo, int rank,
                    int components = 1, int directions = 1,int element_bytes = sizeof(numerical_real));
 inline int finish_launch(State &state)

@@ -86,6 +86,8 @@ if(ASTR_BUILD_INSITU_RENDER_PROBES AND
   message(FATAL_ERROR "Device rendering probes require Catalyst, CUDA and device dependency probes")
 endif()
 option(ASTR_WITH_AIR5_CHEMISTRY "Build the fixed FP64 air5 chemistry backend" OFF)
+set(ASTR_SINGLE_TEMPERATURE_MECHANISM_DIR "" CACHE PATH
+    "Offline-generated input directory for fixed single-temperature GPU components")
 option(BUILD_TESTING "Build with tests" ON)
 
 message(STATUS "building ${PROJECT_NAME}")
@@ -235,6 +237,17 @@ if(ASTR_NUMERICAL_PRECISION STREQUAL "fp32" AND (CHEMISTRY OR ASTR_WITH_AIR5_CHE
 endif()
 if (ASTR_WITH_AIR5_CHEMISTRY AND CHEMISTRY)
   message(FATAL_ERROR "ASTR_WITH_AIR5_CHEMISTRY cannot be combined with legacy Cantera CHEMISTRY")
+endif()
+if(ASTR_SINGLE_TEMPERATURE_MECHANISM_DIR)
+  if(CHEMISTRY OR ASTR_WITH_AIR5_CHEMISTRY OR NOT ASTR_NUMERICAL_PRECISION STREQUAL "fp64"
+     OR ASTR_GPU_CPP_BACKEND STREQUAL "none")
+    message(FATAL_ERROR "Fixed single-temperature mechanism requires a separate FP64 GPU C++ build")
+  endif()
+  foreach(file single_temperature_mechanism_data.h single_temperature_mechanism_data.F90 mechanism.json)
+    if(NOT EXISTS "${ASTR_SINGLE_TEMPERATURE_MECHANISM_DIR}/${file}")
+      message(FATAL_ERROR "Missing generated single-temperature mechanism file: ${file}")
+    endif()
+  endforeach()
 endif()
 if (CHEMISTRY)
   IF(EXISTS ${CANTERA_DIR})

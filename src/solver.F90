@@ -75,6 +75,13 @@ module solver
     endif
     !
     numq=5+num_species+num_modequ
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+    if(lcomb) then
+      ndims=3
+      ref_tim=ref_len/ref_vel
+      return
+    endif
+#endif
 #ifdef ASTR_AIR5_CHEMISTRY
     call air5_configure_runtime_layout(lcomb,nondimen,lfilter,turbmode,num_species, &
       num_modequ,numq,air5_layout_status)

@@ -1,4 +1,26 @@
 enable_language(CUDA)
+if(ASTR_SINGLE_TEMPERATURE_MECHANISM_DIR)
+  add_executable(astr_backend_single_temperature_thermochemistry EXCLUDE_FROM_ALL
+    single_temperature_thermochemistry_probe.cu single_temperature_metadata_probe.F90)
+  target_include_directories(astr_backend_single_temperature_thermochemistry PRIVATE
+    "${CMAKE_SOURCE_DIR}/src_gpu" "${ASTR_SINGLE_TEMPERATURE_MECHANISM_DIR}")
+  target_compile_options(astr_backend_single_temperature_thermochemistry PRIVATE
+    "$<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;${ASTR_AIR5_FP_OPTIONS}>")
+  target_link_libraries(astr_backend_single_temperature_thermochemistry PRIVATE astr_single_temperature_device)
+  set_target_properties(astr_backend_single_temperature_thermochemistry PROPERTIES CUDA_STANDARD 14
+    CUDA_STANDARD_REQUIRED YES CUDA_SEPARABLE_COMPILATION ON CUDA_RESOLVE_DEVICE_SYMBOLS ON
+    POSITION_INDEPENDENT_CODE YES LINKER_LANGUAGE CUDA)
+  add_executable(astr_backend_single_temperature_state EXCLUDE_FROM_ALL single_temperature_state_probe.cu)
+  target_include_directories(astr_backend_single_temperature_state PRIVATE "${ASTR_SINGLE_TEMPERATURE_MECHANISM_DIR}")
+  target_link_libraries(astr_backend_single_temperature_state PRIVATE astr_single_temperature_device)
+  set_target_properties(astr_backend_single_temperature_state PROPERTIES CUDA_STANDARD 14
+    CUDA_STANDARD_REQUIRED YES CUDA_SEPARABLE_COMPILATION ON CUDA_RESOLVE_DEVICE_SYMBOLS ON LINKER_LANGUAGE CUDA)
+  add_executable(astr_backend_single_temperature_contact EXCLUDE_FROM_ALL single_temperature_contact_probe.cu)
+  target_include_directories(astr_backend_single_temperature_contact PRIVATE "${ASTR_SINGLE_TEMPERATURE_MECHANISM_DIR}")
+  target_link_libraries(astr_backend_single_temperature_contact PRIVATE astr_single_temperature_device)
+  set_target_properties(astr_backend_single_temperature_contact PROPERTIES CUDA_STANDARD 14
+    CUDA_STANDARD_REQUIRED YES CUDA_SEPARABLE_COMPILATION ON CUDA_RESOLVE_DEVICE_SYMBOLS ON LINKER_LANGUAGE CUDA)
+endif()
 add_executable(astr_backend_weak_scaling_count EXCLUDE_FROM_ALL
   weak_scaling_grid_count_probe.F90 ../../src/grid_count_math.F90)
 set(ASTR_WEAK_SCALING_COUNT_MODULES "${CMAKE_CURRENT_BINARY_DIR}/weak_scaling_count_modules")

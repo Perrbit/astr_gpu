@@ -8,6 +8,9 @@ module output_fields
   use insitu_run_config, only: catalog_field_names
   use benchmark_runtime, only: insitu_timing_active
   use parallel_slab_io, only: slab_layout,slab_open,slab_close,slab_tiles,slab_batch,slab_assemble,slab_write,slab_any_failed
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+  use single_temperature_mechanism_data, only: fixed_species=>num_species,species_names
+#endif
   implicit none
   private
   public :: write_basic_output,pack_basic_output_cpu,basic_output_names,write_slice_output_xdmf
@@ -17,6 +20,9 @@ module output_fields
   public :: derived_output_workspace_cpu
   public :: private_derivative_layout_valid
   public :: output_basic_components
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+  public :: output_field_name
+#endif
   public :: select_output_fields_cpu,pack_selected_output_cpu
   public :: write_grid_xml,catalog_quantity_units
   integer,allocatable,save :: catalog_ids_cpu(:)
@@ -43,6 +49,13 @@ module output_fields
 contains
   integer function output_basic_components() result(components)
     use commvar, only: numq
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+    use commvar, only: lcomb
+    if(lcomb) then
+      components=6+fixed_species
+      return
+    endif
+#endif
     components=6
     if(numq==11) components=12
   end function
@@ -94,6 +107,9 @@ contains
     use commarray, only: rho,vel,prs,tmp
 #ifdef ASTR_AIR5_CHEMISTRY
     use commarray, only: tve,spc
+#elif defined(ASTR_FIXED_SINGLE_TEMPERATURE)
+    use commarray, only: spc
+    use commvar, only: lcomb
 #endif
     integer,intent(in) :: start(3),extent(3),components
     real(real_kind),intent(out) :: values(:)
@@ -120,6 +136,19 @@ contains
         enddo
       enddo
     enddo
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+    if(lcomb) then
+      do m=1,fixed_species
+        n=(5+m)*nodes
+        do k=start(3),start(3)+extent(3)-1
+          do j=start(2),start(2)+extent(2)-1
+            values(n+1:n+extent(1))=spc(start(1):start(1)+extent(1)-1,j,k,m)
+            n=n+extent(1)
+          enddo
+        enddo
+      enddo
+    endif
+#endif
   end subroutine
 
   logical function select_output_fields_cpu(fields) result(ok)
@@ -336,8 +365,11 @@ contains
     call require(err==MPI_SUCCESS,comm,'rank')
     call require(all(global_shape>1).and.all(cells>0).and.all(origin>=0).and. &
       all(origin+cells<global_shape).and.axis>=0.and.axis<=3,comm,'partition layout')
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+    call require(components==output_basic_components(),comm,'basic component count')
+#elif defined(ASTR_AIR5_CHEMISTRY)
     call require(components==6.or.components==12,comm,'basic component count')
-#ifndef ASTR_AIR5_CHEMISTRY
+#else
     call require(components==6,comm,'AIR5 output is not built')
 #endif
     catalog_mode=present(field_selection);make_velocity=.not.catalog_mode
@@ -956,6 +988,12 @@ contains
     integer,intent(in) :: component,basic_components,selection(14)
     character(32) :: name
     if(component<=basic_components) then
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+      if(basic_components==6+fixed_species.and.component>6) then
+        name='mass_fraction_'//trim(species_names(component-6))
+        return
+      endif
+#endif
       name=basic_output_names(component)
     else
       name=derived_output_names(selection(component-basic_components))
@@ -1086,7 +1124,11 @@ contains
     call MPI_Comm_rank(comm,rank,err)
     call require(err==MPI_SUCCESS.and.size(axes)>0.and.size(axes)==size(indices),comm,'series layout')
     call require((size(axes)==1.and.axes(1)==0).or.all(axes>=1.and.axes<=3),comm,'series axes')
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+    call require(all(global_shape>0).and.components==output_basic_components(),comm,'series shape/components')
+#else
     call require(all(global_shape>0).and.(components==6.or.components==12),comm,'series shape/components')
+#endif
     call agree_derived_selection(derived_indices,selected_derived,comm)
     do n=1,size(axes)
       if(axes(n)==0) cycle

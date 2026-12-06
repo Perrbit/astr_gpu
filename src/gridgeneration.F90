@@ -30,6 +30,9 @@ module gridgeneration
     use userdefine,only: udf_grid
     use benchmark_runtime, only: benchmark_field_io_disabled
     use output_runtime, only: output_resource_path
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+    use commvar, only: lcomb
+#endif
 #ifdef ASTR_AIR5_CHEMISTRY
     use chemistry_hbl_geometry, only: read_air5_hbl_domain
     real(real_kind) :: hbl_lengths(3)
@@ -44,6 +47,11 @@ module gridgeneration
     if(lreadgrid) then
       call readgrid(trim(output_resource_path('grid.h5',trim(gridfile))))
     else
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+      if(lcomb) then
+        call gridcube(ref_len,ref_len,ref_len)
+      else
+#endif
       if(flowtype(1:3)=='tgv'.or.trim(flowtype)=='air5tgv') then
         tgv_lengths=(ref_len*2.e0_real_kind*pi)*real(benchmark_tgv_tiles,real_kind)
         call gridcube(tgv_lengths(1),tgv_lengths(2),tgv_lengths(3))
@@ -118,6 +126,9 @@ module gridgeneration
         ! stop ' !! error at gridgen' 
       endif
       !
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+      endif
+#endif
       if(.not.benchmark_field_io_disabled()) call writegrid(trim(gridfile))
       !
     endif

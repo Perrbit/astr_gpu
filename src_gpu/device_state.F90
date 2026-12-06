@@ -17,7 +17,7 @@ module device_state
   integer(c_int),parameter,public :: device_inflow_target=17,device_cell_volume=18, &
     device_wall_cell_area=19,device_diagnostic_dvelocity=20,device_diagnostic_dtemperature=21
   integer(c_int),parameter,public :: device_mp_delta=22,device_mp_ratio=23
-  integer(c_int),parameter,public :: device_air5_tv=24,device_air5_species=25
+  integer(c_int),parameter,public :: device_air5_tv=24,device_species=25,device_air5_species=device_species
   integer(c_int),parameter,public :: device_air5_carry=26,device_air5_history=27
   integer(c_int),parameter,public :: device_air5_origin=28,device_air5_origin_carry=29
   integer(c_int),parameter,public :: device_air5_dtv=30,device_air5_dspecies=31
@@ -27,7 +27,8 @@ module device_state
   integer(c_int),parameter,public :: device_air5_mean_sum=37,device_air5_mean_endpoint=38
   integer(c_int),parameter,public :: device_air5_diffusion_ratio=39,device_air5_diffusion_energy_ratio=40
   integer(c_int),parameter,public :: device_air5_convection_fluid_ratio=41,device_air5_mean_velocity=42, &
-    device_keep_w1_flux=43,device_field_count=44
+    device_keep_w1_flux=43,device_sound_speed=44,device_single_temperature_transport=45, &
+    device_single_temperature_diffusive_flux=46,device_field_count=47
   integer(c_int),parameter,public :: device_invalid_argument=-1,device_not_allocated=-2, &
     device_nonphysical=-3,device_invalid_spectrum=-4
   type,bind(C),public :: device_view

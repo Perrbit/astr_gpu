@@ -47,6 +47,9 @@ program astr
 #ifdef ASTR_GPU_CPP
   use fluid_runtime, only: cpp_after_flowinit,cpp_before_finalize
 #endif
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+  use output_runtime, only: single_temperature_restoring
+#endif
 
   implicit none
 
@@ -156,7 +159,11 @@ program astr
     if(use_gpu) call gpu_after_flowinit()
 #endif
 #ifdef ASTR_GPU_CPP
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+    if(use_gpu) call cpp_after_flowinit(single_temperature_restoring())
+#else
     if(use_gpu) call cpp_after_flowinit()
+#endif
 #endif
 
     call report_insitu_timing('solver_initialization',initialization_started,-1_int64)

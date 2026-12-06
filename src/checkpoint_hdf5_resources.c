@@ -108,10 +108,12 @@ int astr_output_frame_layout(const char *path, const char *geometry_path, int64_
     int components, const char *units, const int *selected, int nselected, int64_t expected_bytes,
     const int *global_shape, const int *axes, const int *indices, int nplanes,
     int current_components, const char *current_units, const int *current_selected, int current_nselected,
-    int *source_bytes) {
+    int *source_bytes, int species_count, const char *species_fields) {
     hid_t file = -1, geometry = -1, source = -1, coordinates = -1;
-    int valid = (components == 6 || components == 12) && (!strcmp(units, "si") || !strcmp(units, "dimensionless")) &&
-        (components != 12 || !strcmp(units, "si")) && nselected >= 0 && nselected <= 14;
+    int fixed_mechanism = species_count > 0 && components == 6 + species_count;
+    int valid = (components == 6 || components == 12 || fixed_mechanism) &&
+        (!strcmp(units, "si") || (components == 6 && !strcmp(units, "dimensionless"))) &&
+        nselected >= 0 && nselected <= 14;
     int compatible = components == current_components && !strcmp(units, current_units) && nselected == current_nselected;
     int64_t bytes = 0, identity[10], meta[11], geom[11];
     H5G_info_t info, group_info;
@@ -204,7 +206,10 @@ int astr_output_frame_layout(const char *path, const char *geometry_path, int64_
         int64_t bytes_per_node = (int64_t)width * (components + nselected);
         if (nodes > INT64_MAX / bytes_per_node || bytes > INT64_MAX - nodes * bytes_per_node) goto done;
         bytes += nodes * bytes_per_node;
-        for (int i = 0; i < components; ++i) if (!check_float(source, field_names[i], rank, dims, 0, units, width)) goto done;
+        for (int i = 0; i < components; ++i) {
+            const char *name = fixed_mechanism && i >= 6 ? species_fields + (i-6)*33 : field_names[i];
+            if (!check_float(source, name, rank, dims, 0, units, width)) goto done;
+        }
         for (int i = 0; i < nselected; ++i)
             if (!check_float(source, derived_names[selected[i]-1], rank, dims, selected[i], units, width)) goto done;
         dims[rank] = 3;

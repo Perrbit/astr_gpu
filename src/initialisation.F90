@@ -45,6 +45,13 @@ module initialisation
     use output_runtime, only: configure_output_runtime,new_output_enabled
     use validation_io, only: write_q_validation_snapshot
     use insitu_session, only: prepare_insitu_pair,restore_insitu_cpu_checkpoint
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+    use single_temperature_runtime, only: read_single_temperature_initial
+    use output_runtime, only: validate_output_run_control,single_temperature_restoring
+    use run_control_runtime, only: active_run
+    use checkpoint_state_io, only: checkpoint_state_require
+    use mpi, only: MPI_COMM_WORLD
+#endif
 #ifdef ASTR_AIR5_CHEMISTRY
     use chemistry_flow_runtime, only: configure_air5_source_mode
     use readwrite, only: initialize_air5_compensated_flow
@@ -53,6 +60,21 @@ module initialisation
     use gpu_runtime,only: gpu_compact_statistics_requested
     use checkpoint_gpu,only: restore_exact_checkpoint_gpu
     use readwrite,only: exact_gpu_restart_version,exact_gpu_restart_generation
+#endif
+#ifdef ASTR_FIXED_SINGLE_TEMPERATURE
+    if(lcomb) then
+      block
+        logical :: ok
+        character(512) :: message
+        call read_run_input()
+        call configure_output_runtime()
+        call validate_output_run_control(active_run,ok,message)
+        call checkpoint_state_require(ok,MPI_COMM_WORLD,trim(message))
+        if(.not.single_temperature_restoring()) call read_single_temperature_initial()
+      end block
+      nstep=0;time=0._real_kind;ninflowslice=3;filenumb=0;fnumslic=0
+      return
+    endif
 #endif
     !
 #ifdef ASTR_AIR5_CHEMISTRY

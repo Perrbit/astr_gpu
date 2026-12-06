@@ -15,6 +15,7 @@ module checkpoint_state_io
   public :: checkpoint_state_header
   public :: checkpoint_crashfix_state,checkpoint_crashfix_words
   public :: checkpoint_rank_words
+  integer,parameter,public :: checkpoint_single_temperature_role=13
 
   abstract interface
     subroutine checkpoint_halo_refresh(buffer,cells,halo,budget,comm)
@@ -755,9 +756,11 @@ contains
       ((state_role==3.or.state_role==4).and.ncomp==34).or.(state_role==5.and.(ncomp==17.or.ncomp==32)).or. &
       (state_role==6.and.(ncomp==44.or.ncomp==58)).or.(state_role==7.and.(ncomp==34.or.ncomp==35)).or. &
       (state_role==8.and.ncomp==26).or.(state_role==9.and.(ncomp==34.or.ncomp==204)).or. &
-      (state_role==10.and.ncomp==136).or.(state_role==11.and.ncomp==5.and.lean), &
+      (state_role==10.and.ncomp==136).or.(state_role==11.and.ncomp==5.and.lean).or. &
+      (state_role==checkpoint_single_temperature_role.and.ncomp>5.and.lean), &
       comm,'state component role')
-    if(use_slabs) call require(any(state_role==[2,7,11]).and..not.present(group_name),comm,'state slab write role')
+    if(use_slabs) call require(any(state_role==[2,7,11,checkpoint_single_temperature_role]).and..not.present(group_name), &
+      comm,'state slab write role')
     g=int(global_shape,int64)
     header=[magic,schema,1_int64,g,int(ncomp,int64),int(np,int64),identity%step, &
       real_to_word(identity%time),real_to_word(identity%dt_used),real_to_word(identity%dt_next), &
