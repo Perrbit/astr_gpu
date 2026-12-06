@@ -60,7 +60,7 @@ if(ASTR_SINGLE_TEMPERATURE_MECHANISM_DIR)
     POSITION_INDEPENDENT_CODE YES Fortran_MODULE_DIRECTORY "${single_temperature_modules}")
   target_include_directories(astr_single_temperature_device
     PUBLIC "${single_temperature_modules}" PRIVATE "${ASTR_SINGLE_TEMPERATURE_MECHANISM_DIR}"
-    "${ASTR_DEVICE_STATE_MODULES}" "${CMAKE_BINARY_DIR}/src")
+    "${ASTR_DEVICE_STATE_MODULES}" "${CMAKE_BINARY_DIR}/src" "${CMAKE_SOURCE_DIR}/src")
   target_compile_options(astr_single_temperature_device PRIVATE
     "$<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;${ASTR_AIR5_FP_OPTIONS}>")
   add_dependencies(astr_single_temperature_device astr_device_state)
