@@ -1,0 +1,132 @@
+#include <cuda_runtime.h>
+#include "single_temperature_ros2.cuh"
+#include "single_temperature_open_boundary.cuh"
+#include "single_temperature_rk_density.cuh"
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+extern "C" void single_temperature_metadata_probe(int counts[4],char digest[64]);
+
+namespace {
+using namespace astr::single_temperature;
+constexpr int input_width=6+num_species,output_width=5+3*num_species+num_active*num_active;
+constexpr int advance_input_width=9+2*num_species,advance_diagnostics=16;
+constexpr int advance_output_width=2*(advance_diagnostics+num_species);
+constexpr int reactor_probe_attempt_limit=120000;
+constexpr int trace_input_width=5+num_species+data::num_conserved;
+constexpr int trace_output_width=2*data::num_conserved;
+
+__global__ void evaluate(int n,const double *input,double *output,int *status)
+{
+    const int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=n) return;
+    const double *q=input+input_width*i,*z=q+6;
+    double *out=output+output_width*i;
+    double t=0.;
+    int result=temperature_from_state(q[0],q+1,q[4],z,q[5],t);
+    if(!result) {
+        const MixtureThermo prop=mixture_thermo(t,z);
+        out[0]=t;out[1]=t*prop.gas_density;out[2]=(prop.cv+prop.gas_density)/q[0];
+        for(int s=0;s<num_species;++s)out[5+s]=species_thermo(s,t).enthalpy;
+        result=mixture_transport(t,out[1],z,out[3],out[4],out+5+num_species);
+        if(!result) result=source_at_temperature<num_active>(t,z,out+5+2*num_species,out+5+3*num_species);
+    }
+    status[i]=result;
+}
+
+template<int block_size>
+__device__ int advance_model(const double *q,double *out)
+{
+    const double *z=q+6,*options=z+num_species;
+    Ros2Counts counts;
+    out[0]=q[5];
+    const int status=ros2_advance<block_size>(q[0],q+1,q[4],z,options[0],options[1],options[2],options+3,
+        reactor_probe_attempt_limit,
+        out[0],out+advance_diagnostics,out[1],counts);
+    out[2]=counts.accepted;out[3]=counts.rejected;out[4]=counts.source;out[5]=counts.jacobian;
+    out[6]=counts.state_rejected;out[7]=counts.elapsed;
+    out[8]=counts.last_state_rejection;out[9]=counts.terminal_closure;
+    out[10]=counts.first_negative_species;out[11]=counts.first_negative_phase;
+    out[12]=counts.first_negative_value;out[13]=counts.first_negative_step;
+    out[14]=counts.projected;out[15]=counts.max_projection_error;
+    return status;
+}
+
+__global__ void advance(int n,const double *input,double *output,int *status)
+{
+    const int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=n)return;
+    const double *q=input+advance_input_width*i;
+    double *out=output+advance_output_width*i;
+    status[2*i]=advance_model<num_active>(q,out);
+    status[2*i+1]=advance_model<num_species>(q,out+advance_diagnostics+num_species);
+}
+
+__global__ void boundary_traces(int n,const double *input,double *output,int *status)
+{
+    const int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=n)return;
+    const double *in=input+trace_input_width*i;
+    double *out=output+trace_output_width*i;
+    OpenBoundaryTargets target{in[0],in[1],in[2],{}};
+    for(int s=0;s<num_species;++s)target.inlet_species[s]=in[5+s];
+    status[2*i]=premixed_inlet_trace(target,in[3],out);
+    status[2*i+1]=pressure_outlet_trace(target,in[4],in+5+num_species,out+data::num_conserved);
+}
+
+__global__ void rk_density(int n,const double *input,double *output,int *status)
+{
+    const int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=n)return;
+    const double *q=input+input_width*i;
+    status[i]=rk_writeback_density(q[0],q+1,q[4],q+6,q[5],output[2*i],output[2*i+1]);
+}
+
+void check(cudaError_t result)
+{
+    if(result==cudaSuccess) return;
+    std::fprintf(stderr,"%s\n",cudaGetErrorString(result));
+    std::exit(1);
+}
+}
+
+int main(int argc,char **argv)
+{
+    const bool integrate=argc==4&&std::strcmp(argv[3],"advance")==0;
+    const bool traces=argc==4&&std::strcmp(argv[3],"boundary-trace")==0;
+    const bool density=argc==4&&std::strcmp(argv[3],"rk-density")==0;
+    if(argc!=3&&!integrate&&!traces&&!density)return 2;
+    int counts[4];char digest[64];
+    single_temperature_metadata_probe(counts,digest);
+    if(counts[0]!=num_species||counts[1]!=data::num_conserved||counts[2]!=num_reactions||
+        counts[3]!=num_active||std::memcmp(digest,data::mechanism_digest,64)) return 3;
+    FILE *f=std::fopen(argv[1],"rb");
+    if(!f) return 2;
+    int n=0;
+    if(std::fread(&n,sizeof(n),1,f)!=1||n<=0) return 2;
+    std::vector<double> input(size_t(n)*(integrate?advance_input_width:traces?trace_input_width:input_width));
+    std::vector<double> output(size_t(n)*(integrate?advance_output_width:traces?trace_output_width:density?2:output_width));
+    std::vector<int> statuses(integrate||traces?2*size_t(n):size_t(n));
+    if(std::fread(input.data(),sizeof(double),input.size(),f)!=input.size()||std::fclose(f)!=0) return 2;
+    double *xd,*od;int *sd;
+    check(cudaMalloc(&xd,input.size()*sizeof(double)));
+    check(cudaMalloc(&od,output.size()*sizeof(double)));
+    check(cudaMalloc(&sd,statuses.size()*sizeof(int)));
+    check(cudaMemcpy(xd,input.data(),input.size()*sizeof(double),cudaMemcpyHostToDevice));
+    check(cudaMemset(od,0,output.size()*sizeof(double)));
+    if(integrate) advance<<<(n+127)/128,128>>>(n,xd,od,sd);
+    else if(traces) boundary_traces<<<(n+127)/128,128>>>(n,xd,od,sd);
+    else if(density) rk_density<<<(n+127)/128,128>>>(n,xd,od,sd);
+    else evaluate<<<(n+127)/128,128>>>(n,xd,od,sd);
+    check(cudaGetLastError());check(cudaDeviceSynchronize());
+    check(cudaMemcpy(output.data(),od,output.size()*sizeof(double),cudaMemcpyDeviceToHost));
+    check(cudaMemcpy(statuses.data(),sd,statuses.size()*sizeof(int),cudaMemcpyDeviceToHost));
+    check(cudaFree(xd));check(cudaFree(od));check(cudaFree(sd));
+    f=std::fopen(argv[2],"wb");
+    if(!f) return 2;
+    const bool complete=std::fwrite(statuses.data(),sizeof(int),statuses.size(),f)==statuses.size() &&
+        std::fwrite(output.data(),sizeof(double),output.size(),f)==output.size();
+    return std::fclose(f)==0&&complete?0:2;
+}

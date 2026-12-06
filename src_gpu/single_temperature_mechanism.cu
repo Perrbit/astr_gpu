@@ -1,0 +1,2 @@
+#define ASTR_SINGLE_TEMPERATURE_DEFINE_TABLES
+#include "single_temperature_mechanism_data.h"

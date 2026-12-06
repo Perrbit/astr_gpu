@@ -1,0 +1,187 @@
+#pragma once
+#include "single_temperature_mechanism_data.h"
+#include <cfloat>
+#include <cmath>
+
+namespace astr { namespace single_temperature {
+using data::num_species;
+using data::num_reactions;
+using data::num_active;
+
+enum Status { ok, nonfinite, invalid_density, invalid_composition, temperature_out_of_range, invalid_transport,
+              invalid_step, singular_matrix, step_limit, invalid_boundary };
+
+struct SpeciesThermo { double energy, cv, enthalpy, h_rt, g_rt; };
+struct MixtureThermo { double energy, cv, gas_density; };
+
+__device__ inline double nasa_cp_over_r(const double *a,double t)
+{
+    return (((a[4]*t+a[3])*t+a[2])*t+a[1])*t+a[0];
+}
+
+__device__ inline SpeciesThermo species_thermo(int s,double t)
+{
+    const double *r=data::nasa7+15*s;
+    const double *a=r+1+(t<=r[0]?7:0);
+    const double cp_rt=nasa_cp_over_r(a,t);
+    const double h_rt=(((a[4]*.2*t+a[3]*.25)*t+a[2]/3.)*t+a[1]*.5)*t+a[0]+a[5]/t;
+    const double s_r=(((a[4]*.25*t+a[3]/3.)*t+a[2]*.5)*t+a[1])*t+a[0]*log(t)+a[6];
+    const double r_s=data::gas_constant/data::molecular_weights[s];
+    return {(h_rt-1.)*r_s*t,(cp_rt-1.)*r_s,h_rt*r_s*t,h_rt,h_rt-s_r};
+}
+
+__device__ inline int validate_composition(double rho,const double z[num_species])
+{
+    if(!isfinite(rho)||rho<=0) return invalid_density;
+    double sum=0.;
+    for(int s=0;s<num_species;++s) {
+        if(!isfinite(z[s])) return nonfinite;
+        if(z[s]<0.) return invalid_composition;
+        sum+=z[s];
+    }
+    return fabs(sum-rho)<=128.*DBL_EPSILON*rho?ok:invalid_composition;
+}
+
+__device__ inline MixtureThermo mixture_thermo(double t,const double z[num_species])
+{
+    MixtureThermo m{};
+    for(int s=0;s<num_species;++s) {
+        const SpeciesThermo prop=species_thermo(s,t);
+        m.energy+=z[s]*prop.energy;
+        m.cv+=z[s]*prop.cv;
+        m.gas_density+=z[s]*(data::gas_constant/data::molecular_weights[s]);
+    }
+    return m;
+}
+
+__device__ inline int temperature_from_state(double rho,const double momentum[3],double total,
+    const double z[num_species],double guess,double &t)
+{
+    const int status=validate_composition(rho,z);
+    if(status!=ok) return status;
+    const double kinetic=.5*(momentum[0]*momentum[0]+momentum[1]*momentum[1]+momentum[2]*momentum[2])/rho;
+    const double target=total-kinetic;
+    if(!isfinite(target)) return nonfinite;
+    double low=data::temperature_bounds[0],high=data::temperature_bounds[1];
+    const MixtureThermo lower=mixture_thermo(low,z),upper=mixture_thermo(high,z);
+    const double scale=fmax(fabs(total)+kinetic,fmax(fabs(lower.energy),fabs(upper.energy)));
+    const double tolerance=16.*DBL_EPSILON*scale;
+    if(target<lower.energy-tolerance||target>upper.energy+tolerance) return temperature_out_of_range;
+    t=guess>low&&guess<high?guess:(low+high)*.5;
+    for(int iteration=0;iteration<64;++iteration) {
+        const MixtureThermo m=mixture_thermo(t,z);
+        const double residual=m.energy-target;
+        if(!isfinite(residual)||!isfinite(m.cv)||m.cv<=0.) return nonfinite;
+        if(fabs(residual)<=tolerance) return ok;
+        if(residual<0.) low=t; else high=t;
+        const double trial=t-residual/m.cv;
+        t=trial>low&&trial<high?trial:(low+high)*.5;
+    }
+    return temperature_out_of_range;
+}
+
+__device__ inline double concentration_product(const double c[num_species],const int *powers,int derivative=-1)
+{
+    if(derivative>=0&&powers[derivative]==0) return 0.;
+    double result=derivative<0?1.:powers[derivative];
+    for(int s=0;s<num_species;++s)
+        for(int k=0;k<powers[s]-(s==derivative);++k) result*=c[s];
+    return result;
+}
+
+// Column-major active block; the inert densities, momentum and total energy are fixed.
+template<int jacobian_size>
+__device__ inline int source_at_temperature(double t,const double z[num_species],double source[num_species],
+    double *jacobian)
+{
+    static_assert(jacobian_size==0 || jacobian_size==num_active || jacobian_size==num_species,"invalid Jacobian size");
+    if(!isfinite(t)||t<data::temperature_bounds[0]||t>data::temperature_bounds[1]) return temperature_out_of_range;
+    double c[num_species],h_rt[num_species],g_rt[num_species],energy[num_species],cv=0.;
+    for(int s=0;s<num_species;++s) {
+        const SpeciesThermo thermo=species_thermo(s,t);
+        c[s]=z[s]/data::molecular_weights[s];
+        h_rt[s]=thermo.h_rt;g_rt[s]=thermo.g_rt;energy[s]=thermo.energy;
+        cv+=z[s]*thermo.cv;source[s]=0.;
+    }
+    for(int i=0;i<jacobian_size*jacobian_size;++i) jacobian[i]=0.;
+    const double log_t=log(t),log_reference_c=log(data::reference_pressure/(data::gas_constant*t));
+    for(int r=0;r<num_reactions;++r) {
+        const int *lhs=data::reactants+r*num_species,*rhs=data::products+r*num_species;
+        const double *eff=data::third_body_efficiencies+r*num_species,*rate=data::arrhenius+3*r;
+        const bool reversible=data::reversible[r],third_body=data::has_third_body[r];
+        double collider=third_body?0.:1.,delta_g=0.,delta_h=0.;int delta_n=0;
+        for(int s=0;s<num_species;++s) {
+            if(third_body) collider+=eff[s]*c[s];
+            if(reversible) {
+                const int dn=rhs[s]-lhs[s];
+                delta_n+=dn;delta_g+=dn*g_rt[s];delta_h+=dn*h_rt[s];
+            }
+        }
+        const double activation_t=rate[2]/data::gas_constant;
+        const double kf=rate[0]*exp(rate[1]*log_t-activation_t/t);
+        const double kr=reversible?kf*exp(delta_g-delta_n*log_reference_c):0.;
+        const double forward=kf*concentration_product(c,lhs);
+        const double reverse=reversible?kr*concentration_product(c,rhs):0.;
+        const double base=forward-reverse,progress=collider*base;
+        for(int s=0;s<num_species;++s) if(rhs[s]!=lhs[s])
+            source[s]+=(rhs[s]-lhs[s])*data::molecular_weights[s]*progress;
+        if(jacobian_size) {
+            const double temp_diff=collider*(base*(rate[1]+activation_t/t)+reverse*(delta_h-delta_n))/t;
+            for(int j=0;j<jacobian_size;++j) {
+                const int s=jacobian_size==num_species?j:data::active_species[j];
+                const double concentration_diff=collider*(kf*concentration_product(c,lhs,s)-
+                    (reversible?kr*concentration_product(c,rhs,s):0.))+(third_body?eff[s]*base:0.);
+                const double derivative=concentration_diff/data::molecular_weights[s]-temp_diff*energy[s]/cv;
+                for(int i=0;i<jacobian_size;++i) {
+                    const int m=jacobian_size==num_species?i:data::active_species[i];
+                    if(rhs[m]!=lhs[m]) jacobian[i+jacobian_size*j]+=(rhs[m]-lhs[m])*data::molecular_weights[m]*derivative;
+                }
+            }
+        }
+    }
+    for(int s=0;s<num_species;++s) if(!isfinite(source[s])) return nonfinite;
+    for(int i=0;i<jacobian_size*jacobian_size;++i) if(!isfinite(jacobian[i])) return nonfinite;
+    return ok;
+}
+
+__device__ inline double fit5(const double *a,double x)
+{
+    return (((a[4]*x+a[3])*x+a[2])*x+a[1])*x+a[0];
+}
+
+__device__ inline int mixture_transport(double t,double p,const double z[num_species],
+    double &viscosity,double &conductivity,double diffusion[num_species])
+{
+    const double root_t=sqrt(t),log_t=log(t);
+    double x[num_species],mu[num_species],binary[num_species][num_species],total=0.,concentration=0.;
+    for(int i=0;i<num_species;++i) {
+        total+=z[i];x[i]=z[i]/data::molecular_weights[i];concentration+=x[i];
+    }
+    double lambda_a=0.,lambda_h=0.;
+    int pair=0;
+    for(int i=0;i<num_species;++i) {
+        x[i]/=concentration;
+        const double v=fit5(data::viscosity+5*i,log_t);
+        mu[i]=root_t*v*v;
+        const double k=root_t*fit5(data::conductivity+5*i,log_t);
+        lambda_a+=x[i]*k;lambda_h+=x[i]/k;
+        for(int j=i;j<num_species;++j,++pair)
+            binary[i][j]=binary[j][i]=t*root_t*fit5(data::binary_diffusion+5*pair,log_t)/p;
+    }
+    viscosity=0.;conductivity=.5*(lambda_a+1./lambda_h);
+    for(int i=0;i<num_species;++i) {
+        double denominator=0.,diff_denominator=0.,other_mass=0.;
+        for(int j=0;j<num_species;++j) {
+            const double ratio=data::molecular_weights[i]/data::molecular_weights[j];
+            const double pi=1.+sqrt(mu[i]/mu[j])*sqrt(sqrt(1./ratio));
+            denominator+=x[j]*pi*pi/sqrt(8.*(1.+ratio));
+            if(i!=j) {diff_denominator+=x[j]/binary[i][j];other_mass+=z[j];}
+        }
+        viscosity+=x[i]*mu[i]/denominator;
+        // The dominant pure species has no diffusive flux; its coefficient is zero in Cantera's mixture model.
+        diffusion[i]=other_mass==0.?0.:other_mass/(total*diff_denominator);
+        if(!isfinite(diffusion[i])||diffusion[i]<0.) return invalid_transport;
+    }
+    return isfinite(viscosity)&&isfinite(conductivity)&&viscosity>0.&&conductivity>0.?ok:invalid_transport;
+}
+}}
