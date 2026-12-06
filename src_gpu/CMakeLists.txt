@@ -47,3 +47,21 @@ if(BUILD_TESTING)
   set_property(SOURCE chemistry_step.F90 APPEND PROPERTY COMPILE_DEFINITIONS ASTR_BUILD_TESTING)
 endif()
 target_link_libraries(astr_device_state PUBLIC MPI::MPI_C MPI::MPI_Fortran)
+
+if(ASTR_SINGLE_TEMPERATURE_MECHANISM_DIR)
+  add_library(astr_single_temperature_device STATIC EXCLUDE_FROM_ALL
+    single_temperature_mechanism.cu single_temperature_state.cu single_temperature_convection.cu
+    single_temperature_diffusion.cu single_temperature_state.F90
+    "${ASTR_SINGLE_TEMPERATURE_MECHANISM_DIR}/single_temperature_mechanism_data.F90")
+  set(single_temperature_modules "${CMAKE_CURRENT_BINARY_DIR}/single_temperature_modules")
+  file(MAKE_DIRECTORY "${single_temperature_modules}")
+  set_target_properties(astr_single_temperature_device PROPERTIES CUDA_STANDARD 14 CUDA_STANDARD_REQUIRED YES
+    CUDA_SEPARABLE_COMPILATION ON CUDA_RESOLVE_DEVICE_SYMBOLS ON
+    POSITION_INDEPENDENT_CODE YES Fortran_MODULE_DIRECTORY "${single_temperature_modules}")
+  target_include_directories(astr_single_temperature_device
+    PUBLIC "${single_temperature_modules}" PRIVATE "${ASTR_SINGLE_TEMPERATURE_MECHANISM_DIR}"
+    "${ASTR_DEVICE_STATE_MODULES}" "${CMAKE_BINARY_DIR}/src")
+  target_compile_options(astr_single_temperature_device PRIVATE
+    "$<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;${ASTR_AIR5_FP_OPTIONS}>")
+  add_dependencies(astr_single_temperature_device astr_device_state)
+endif()
