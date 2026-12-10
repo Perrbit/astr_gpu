@@ -7,12 +7,15 @@ typedef struct AstrAir5ChemistryOptions {
     int compensated,history_enabled,source_mode,source_only,preserve_all;
     int block_size,specialized_dispatch;
     double rtol,atol_factor,activity_threshold;
+    double ev_atol_factor;
+    double local_activity[2];
 } AstrAir5ChemistryOptions;
 typedef struct AstrAir5ChemistryReport {
     int status,max_counts[4],failure[6];
     int64_t skipped,total;
     int64_t minimum_bits[3],maximum_bits[2];
     double failure_q[11],failure_carry[6];
+    int64_t vibration_only;
 #ifdef ASTR_AIR5_WORKLOAD_PROBE
     int64_t sum_counts[4];
 #endif

@@ -30,6 +30,7 @@ program air5_coupling_probe
   close(unit)
   call get_command_argument(4,text);read(text,*) options%rtol
   call get_command_argument(5,text);read(text,*) options%atol_factor
+  options%ev_atol_factor=options%atol_factor
   call get_command_argument(6,text);read(text,*) segments
   options%source_mode=mode;options%compensated=1;options%preserve_all=1
   options%block_size=32;options%specialized_dispatch=0

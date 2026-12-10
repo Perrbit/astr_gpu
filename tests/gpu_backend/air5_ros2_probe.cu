@@ -67,31 +67,51 @@ __global__ void transaction_cases(const double *input,int *records)
 }
 
 __global__ void advance_batch(int n,const double *input,double *output,int *counts,double duration,
-    int mode,double rtol,double atol_factor,int segments,bool history_enabled,bool source_only,double threshold)
+    int mode,double rtol,double species_atol_factor,double ev_atol_factor,int segments,bool history_enabled,
+    bool source_only,double threshold,double local_chemical,double local_vt)
 {
     const int i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i>=n) return;
     using namespace astr::air5;
-    const double *x=input+18*i;double *out=output+14*i;int *total=counts+5*i;
+    const double *x=input+18*i;double *out=output+17*i;int *total=counts+5*i;
     double state[6],carry[6],history=x[17],suggested=0;
     for(int v=0;v<6;++v) { state[v]=x[5+v];carry[v]=x[11+v]; }
     for(int v=0;v<5;++v) total[v]=0;
-    int skipped_calls=0;
+    int skipped_calls=0,vt_calls=0,reactivations=0;
+    ActivityBranch previous=activity_full;
     const double interval=duration/double(segments);
     for(int segment=0;segment<segments;++segment) {
         double atol[6],candidate[6];
-        for(int s=0;s<5;++s) atol[s]=atol_factor*x[0];
-        atol[5]=atol_factor*fmax(fabs(state[5]),1.);
-        Ros2Counts local;bool skipped;
-        total[0]=ros2_advance(x[0],x+1,x[4],state,interval,interval,rtol,atol,200000,
-            candidate,suggested,local,mode,source_only,carry,history_enabled?&history:nullptr,&threshold,&skipped);
+        for(int s=0;s<5;++s) atol[s]=species_atol_factor*x[0];
+        atol[5]=ev_atol_factor*fmax(fabs(state[5]),1.);
+        Ros2Counts local;
+        ActivityBranch branch=activity_full;
+        if(local_chemical>0.) {
+            total[0]=local_activity_branch(x[0],x+1,x[4],state,interval,local_chemical,local_vt,branch);
+            if(total[0]!=ok) break;
+        }
+        bool skipped=branch==activity_skip;
+        if(skipped) {
+            suggested=interval;
+            for(int v=0;v<6;++v) candidate[v]=state[v];
+        } else {
+            const bool vt=branch==activity_vibration;
+            total[0]=ros2_advance(x[0],x+1,x[4],state,interval,interval,rtol,atol,200000,
+                candidate,suggested,local,vt?vt_only:mode,source_only,carry,
+                history_enabled&&!vt?&history:nullptr,&threshold,&skipped,vt);
+        }
+        if(local_chemical>0.) ++local.rhs;
         total[1]+=local.accepted;total[2]+=local.rejected;total[3]+=local.rhs;total[4]+=local.jacobian;
         for(int v=0;v<6;++v) state[v]=candidate[v];
         if(skipped) ++skipped_calls;
+        if(branch==activity_vibration) ++vt_calls;
+        if(previous!=activity_full && branch==activity_full) ++reactivations;
+        previous=branch;
         if(total[0]!=0) break;
     }
     for(int v=0;v<6;++v) { out[v]=state[v];out[6+v]=carry[v]; }
     out[12]=suggested;out[13]=double(skipped_calls);
+    out[14]=double(vt_calls);out[15]=history;out[16]=double(reactivations);
 }
 static void check(cudaError_t status)
 {
@@ -133,17 +153,23 @@ static int contracts(const char *input_path,const char *output_path)
 int main(int argc,char **argv)
 {
     if(argc==4 && std::strcmp(argv[1],"contracts")==0) return contracts(argv[2],argv[3]);
-    if((argc!=8 && argc!=9) || std::strcmp(argv[1],"batch")!=0) return 2;
-    const int block=argc==9?std::atoi(argv[8]):32;
+    const bool local=argc==12 && std::strcmp(argv[1],"local-activity")==0;
+    if(!local && (argc<8 || argc>10 || std::strcmp(argv[1],"batch")!=0)) return 2;
+    const int block=argc>=9?std::atoi(argv[8]):32;
     if(block!=32 && block!=128) return 2;
     const int segments=std::atoi(argv[6]);
     const bool history_enabled=std::strcmp(argv[7],"reset")!=0;
     const int width=std::strcmp(argv[7],"history-from-input")==0?18:17;
-    double rtol=number(argv[4]),atol_factor=number(argv[5]),duration;
+    const double rtol=number(argv[4]),species_atol_factor=number(argv[5]);
+    const double ev_atol_factor=argc>=10?number(argv[9]):species_atol_factor;
+    const double local_chemical=local?number(argv[10]):0.,local_vt=local?number(argv[11]):0.;
+    if(!std::isfinite(local_chemical)||!std::isfinite(local_vt)||local_chemical<0.||local_vt<0.) return 2;
+    double duration;
     int n,mode;
     FILE *f=std::fopen(argv[2],"r");if(!f) return 2;
     if(std::fscanf(f,"%d%lf%d",&n,&duration,&mode)!=3 || n<=0 || segments<=0) return 2;
-    std::vector<double> input(18*n,0.),output(14*n);std::vector<int> counts(5*n);
+    if(local && (mode!=astr::air5::coupled || (local_chemical==0. && local_vt>0.))) return 2;
+    std::vector<double> input(18*n,0.),output(17*n);std::vector<int> counts(5*n);
     for(int i=0;i<n;++i) for(int v=0;v<width;++v) if(std::fscanf(f,"%lf",&input[18*i+v])!=1) return 2;
     std::fclose(f);
     const char *evaluation=std::getenv("ASTR_AIR5_SOURCE_EVALUATION");
@@ -151,11 +177,13 @@ int main(int argc,char **argv)
     const bool source_only=evaluation && std::strcmp(evaluation,"source-only")==0;
     const char *eta=std::getenv("ASTR_AIR5_LOW_ACTIVITY");
     const double threshold=eta && std::strcmp(eta,"off")!=0?number(eta):0.;
+    if(local && threshold!=0.) return 2;
     double *xd,*od;int *cd;
     check(cudaMalloc(&xd,input.size()*sizeof(double)));check(cudaMalloc(&od,output.size()*sizeof(double)));
     check(cudaMalloc(&cd,counts.size()*sizeof(int)));
     check(cudaMemcpy(xd,input.data(),input.size()*sizeof(double),cudaMemcpyHostToDevice));
-    advance_batch<<<(n+block-1)/block,block>>>(n,xd,od,cd,duration,mode,rtol,atol_factor,segments,history_enabled,source_only,threshold);
+    advance_batch<<<(n+block-1)/block,block>>>(n,xd,od,cd,duration,mode,rtol,species_atol_factor,ev_atol_factor,
+        segments,history_enabled,source_only,threshold,local_chemical,local_vt);
     check(cudaGetLastError());check(cudaDeviceSynchronize());
     check(cudaMemcpy(output.data(),od,output.size()*sizeof(double),cudaMemcpyDeviceToHost));
     check(cudaMemcpy(counts.data(),cd,counts.size()*sizeof(int),cudaMemcpyDeviceToHost));
@@ -165,8 +193,8 @@ int main(int argc,char **argv)
     for(int i=0;i<n;++i) {
         std::fprintf(f,"%d",i+1);
         for(int v=0;v<5;++v) std::fprintf(f," %d",counts[5*i+v]);
-        for(int v=0;v<13;++v) std::fprintf(f," %.17e",output[14*i+v]);
-        std::fprintf(f,"\n# AIR5_ACTIVITY index=%d skipped_calls=%d total_calls=%d\n",i+1,int(output[14*i+13]),segments);
+        for(int v=0;v<(local?17:13);++v) std::fprintf(f," %.17e",output[17*i+v]);
+        std::fprintf(f,"\n# AIR5_ACTIVITY index=%d skipped_calls=%d total_calls=%d\n",i+1,int(output[17*i+13]),segments);
         failed=failed || counts[5*i]!=0;
     }
     const int closed=std::fclose(f);

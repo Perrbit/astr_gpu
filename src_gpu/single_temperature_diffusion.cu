@@ -1,6 +1,7 @@
 #include "device_state_internal.cuh"
 #include "single_temperature_state.h"
 #include "single_temperature_thermochemistry.cuh"
+#include "single_temperature_swbli.cuh"
 
 namespace {
 using astr::at;
@@ -48,8 +49,36 @@ __device__ double derivative(AstrDeviceView view,const int x[3],int c,int axis,d
     return g*inverse;
 }
 
+template<bool Swbli>
+__device__ double boundary_derivative(AstrDeviceView v,const int x[3],int c,int axis,double inverse,Extent size,SwbliEnds ends)
+{
+    if(Swbli) {
+        const auto stencil=swbli_gradient_stencil(x[axis],size.n[axis]-1,ends.lower[axis],ends.upper[axis]);
+        if(stencil.count!=6) {
+            double gradient=0.;int y[]={x[0],x[1],x[2]};
+            const double center=at(v,x[0],x[1],x[2],c);
+            for(int n=0;n<stencil.count;++n) {
+                y[axis]=x[axis]+stencil.offsets[n];
+                gradient+=stencil.weights[n]*(at(v,y[0],y[1],y[2],c)-center);
+            }
+            return inverse*gradient;
+        }
+    }
+    return derivative(v,x,c,axis,inverse);
+}
+
+__global__ void velocity_gradients(AstrDeviceView u,AstrDeviceView grad,Extent size,size_t count,Spacing spacing,SwbliEnds ends)
+{
+    const size_t id=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;
+    if(id>=count)return;
+    int x[3];point(id,size,x);
+    for(int d=0;d<3;++d)for(int c=1;c<=3;++c)
+        at(grad,x[0],x[1],x[2],c,d+1)=boundary_derivative<true>(u,x,c,d,spacing.inverse[d],size,ends);
+}
+
+template<bool Swbli>
 __global__ void nodal_flux(Primitives p,AstrDeviceView transport,AstrDeviceView flux,
-    Extent size,size_t count,int axis,Spacing spacing,int *failure)
+    Extent size,size_t count,int axis,Spacing spacing,SwbliEnds ends,int *failure)
 {
     const size_t id=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;
     if(id>=count)return;
@@ -57,11 +86,11 @@ __global__ void nodal_flux(Primitives p,AstrDeviceView transport,AstrDeviceView 
     const double mu=at(transport,x[0],x[1],x[2],1),lambda=at(transport,x[0],x[1],x[2],2),
         t=at(p.t,x[0],x[1],x[2]),pressure=at(p.p,x[0],x[1],x[2]);
     double div=0.;
-    for(int d=0;d<3;++d)div+=derivative(p.u,x,d+1,d,spacing.inverse[d]);
-    double core=-lambda*derivative(p.t,x,1,axis,spacing.inverse[axis]);
+    for(int d=0;d<3;++d)div+=boundary_derivative<Swbli>(p.u,x,d+1,d,spacing.inverse[d],size,ends);
+    double core=-lambda*boundary_derivative<Swbli>(p.t,x,1,axis,spacing.inverse[axis],size,ends);
     for(int d=0;d<3;++d) {
-        const double normal=derivative(p.u,x,axis+1,d,spacing.inverse[d]);
-        const double cross=d==axis?normal:derivative(p.u,x,d+1,axis,spacing.inverse[axis]);
+        const double normal=boundary_derivative<Swbli>(p.u,x,axis+1,d,spacing.inverse[d],size,ends);
+        const double cross=d==axis?normal:boundary_derivative<Swbli>(p.u,x,d+1,axis,spacing.inverse[axis],size,ends);
         const double negative_stress=-mu*(normal+cross-(d==axis?(2./3.)*div:0.));
         at(flux,x[0],x[1],x[2],d+1)=negative_stress;
         core+=negative_stress*at(p.u,x[0],x[1],x[2],d+1);
@@ -77,11 +106,24 @@ __global__ void nodal_flux(Primitives p,AstrDeviceView transport,AstrDeviceView 
     }
     double raw[num_species],y[num_species],j[num_species]{};
     constexpr double w[]={.75,-.15,1./60.};
+    const bool wall=Swbli&&axis==1&&ends.lower[1]&&x[1]==0;
+    SwbliStencil stencil{};
+    if(Swbli)stencil=swbli_gradient_stencil(x[axis],size.n[axis]-1,ends.lower[axis],ends.upper[axis]);
     for(int s=0;s<num_species;++s) {
         double gradient=0.;
         // The species gas constant cancels between X_s and rho*W_s/W_mix.
-        for(int n=0;n<3;++n)gradient+=w[n]*(rf[n]*at(p.q,right[n][0],right[n][1],right[n][2],s+6)
-            -lf[n]*at(p.q,left[n][0],left[n][1],left[n][2],s+6));
+        if(!Swbli||stencil.count==6) {
+            for(int n=0;n<3;++n)gradient+=w[n]*(rf[n]*at(p.q,right[n][0],right[n][1],right[n][2],s+6)
+                -lf[n]*at(p.q,left[n][0],left[n][1],left[n][2],s+6));
+        } else if(!wall) {
+            int a[]={x[0],x[1],x[2]};
+            const double center=t/pressure*at(p.q,x[0],x[1],x[2],s+6);
+            for(int n=0;n<stencil.count;++n) {
+                a[axis]=x[axis]+stencil.offsets[n];
+                const double value=at(p.t,a[0],a[1],a[2])/at(p.p,a[0],a[1],a[2])*at(p.q,a[0],a[1],a[2],s+6);
+                gradient+=stencil.weights[n]*(value-center);
+            }
+        }
         raw[s]=-at(transport,x[0],x[1],x[2],s+3)*(pressure/t)*gradient*spacing.inverse[axis];
         y[s]=at(p.y,x[0],x[1],x[2],s+1);
     }
@@ -127,7 +169,8 @@ extern "C" int astr_single_temperature_transport_properties(void *handle)
     return astr::finish_launch(s);
 }
 
-extern "C" int astr_single_temperature_diffusive_nodes(void *handle,const double inverse_spacing[3],int axis)
+template<bool Swbli>
+static int diffusive_nodes(void *handle,const double inverse_spacing[3],int axis,SwbliEnds ends)
 {
     if(!handle||!inverse_spacing||axis<0||axis>2)return ASTR_DEVICE_INVALID_ARGUMENT;
     auto &s=*static_cast<State *>(handle);
@@ -145,7 +188,33 @@ extern "C" int astr_single_temperature_diffusive_nodes(void *handle,const double
         if(status)return status;
     }
     Extent size{};const size_t count=physical(s,size);
-    nodal_flux<<<(count+threads-1)/threads,threads,0,s.stream>>>(primitives(s),transport,flux.view,
-        size,count,axis,spacing,s.fluid_failure);
+    nodal_flux<Swbli><<<(count+threads-1)/threads,threads,0,s.stream>>>(primitives(s),transport,flux.view,
+        size,count,axis,spacing,ends,s.fluid_failure);
+    return astr::finish_launch(s);
+}
+
+extern "C" int astr_single_temperature_diffusive_nodes(void *handle,const double inverse_spacing[3],int axis)
+{
+    return diffusive_nodes<false>(handle,inverse_spacing,axis,{});
+}
+
+extern "C" int astr_single_temperature_swbli_diffusive_nodes(void *handle,const double inverse_spacing[3],int axis,
+    const int ends[4])
+{
+    return diffusive_nodes<true>(handle,inverse_spacing,axis,swbli_ends(ends));
+}
+
+extern "C" int astr_single_temperature_swbli_gradients(void *handle,const double inverse_spacing[3],const int ends[4])
+{
+    auto &s=*static_cast<State *>(handle);
+    if(!s.gradients_ready) {
+        const int status=astr::allocate_field(s.fields[ASTR_DEVICE_DVELOCITY],s.upper,0,5,3,3,sizeof(double));
+        if(status)return status;
+        s.gradients_ready=true;
+    }
+    Extent size{};const auto count=physical(s,size);
+    velocity_gradients<<<(count+threads-1)/threads,threads,0,s.stream>>>(s.fields[ASTR_DEVICE_VELOCITY].view,
+        s.fields[ASTR_DEVICE_DVELOCITY].view,size,count,{{inverse_spacing[0],inverse_spacing[1],inverse_spacing[2]}},
+        swbli_ends(ends));
     return astr::finish_launch(s);
 }

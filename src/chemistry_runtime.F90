@@ -1,5 +1,5 @@
 module chemistry_flow_runtime
-  use case_model_options, only: get_case_option
+  use case_model_options, only: get_case_option,apply_ode_tolerances,apply_local_activity
   use iso_fortran_env, only: real64
   use chemistry_air5_data, only: air5_num_species
   use chemistry_model, only: chemistry_status_ok
@@ -25,7 +25,11 @@ module chemistry_flow_runtime
   logical, protected, save, public :: air5_history_enabled=.false.
   real(real64), protected, save, public :: air5_chemistry_rtol=1.0e-9_real64
   real(real64), protected, save, public :: air5_chemistry_atol_factor=1.0e-13_real64
+  real(real64), protected, save, public :: air5_chemistry_ev_atol_factor=1.0e-13_real64
+  real(real64), protected, save, public :: air5_profile_ode(3)=[1.0e-9_real64,1.0e-13_real64,1.0e-13_real64]
   real(real64), protected, save, public :: air5_activity_threshold=0.0_real64
+  real(real64), protected, save, public :: air5_local_activity(2)=0.0_real64
+  integer, parameter, public :: air5_local_activity_version=1
   integer, parameter, public :: air5_activity_algorithm_version=1
   real(real64), allocatable, save, public :: air5_step_history(:,:,:)
 
@@ -53,7 +57,8 @@ contains
     integer, intent(in) :: im,jm,km
     character(32) :: value
     integer :: status,ierr,local(5),lowest(5),highest(5),rank
-    real(real64) :: root_threshold
+    real(real64) :: root_threshold,ode(3)
+    logical :: ode_ok
 
     if(integration_control_configured) return
     local=0
@@ -143,6 +148,19 @@ contains
     if(rank==0) write(*,'(A,2ES25.16)') 'AIR5_TEST_REFERENCE rtol/atol_factor=', &
       air5_chemistry_rtol,air5_chemistry_atol_factor
 #endif
+    air5_profile_ode=[air5_chemistry_rtol,air5_chemistry_atol_factor,air5_chemistry_atol_factor]
+    ode=air5_profile_ode
+    call apply_ode_tolerances(ode,ode_ok)
+#ifdef ASTR_AIR5_REFERENCE_LEVEL
+    ode_ok=ode_ok.and.all(ode==air5_profile_ode)
+#endif
+    if(.not.ode_ok) then
+      if(rank==0) write(*,'(A)') 'invalid AIR5 ODE tolerance overrides'
+      call MPI_Abort(MPI_COMM_WORLD,1,ierr)
+    endif
+    air5_chemistry_rtol=ode(1)
+    air5_chemistry_atol_factor=ode(2)
+    air5_chemistry_ev_atol_factor=ode(3)
     air5_history_enabled=local(2)==1
     if(air5_history_enabled) then
       allocate(air5_step_history(0:im,0:jm,0:km))
@@ -151,6 +169,7 @@ contains
     integration_control_configured=.true.
     if(rank==0) write(*,'(A,I0,A,L1)') 'AIR5_INTEGRATION_CONTROL tolerance=', &
       air5_tolerance_choice,' history=',air5_history_enabled
+    if(rank==0) write(*,'(A,3(1x,ES25.16E3))') 'AIR5_ODE rtol/atol_y/atol_ev_factor=',ode
     if(rank==0.and.air5_activity_threshold>0.0_real64) write(*,'(A,ES24.16,A,I0)') &
       'AIR5_LOW_ACTIVITY threshold=',air5_activity_threshold,' algorithm=',air5_activity_algorithm_version
   end subroutine configure_air5_integration_control
@@ -200,8 +219,10 @@ contains
 
   subroutine configure_air5_source_mode()
     use mpi
+    use commvar, only: use_gpu
     character(len=16) :: value
     integer :: choice,lowest,highest,status,ierr,rank
+    logical :: local_ok
 
     if(source_mode_configured) return
     value=''
@@ -234,9 +255,23 @@ contains
         'Invalid or inconsistent ASTR_AIR5_SOURCE_MODE: expected coupled, chemical, vt, or frozen'
       call MPI_Abort(MPI_COMM_WORLD,1,ierr)
     endif
+    call apply_local_activity(air5_local_activity,local_ok)
+    if(air5_local_activity(2)>0.0_real64.and.air5_local_activity(1)==0.0_real64) local_ok=.false.
+    if(air5_local_activity(1)>0.0_real64) then
+#if !defined(ASTR_GPU_CPP) || defined(ASTR_AIR5_REFERENCE_LEVEL)
+      local_ok=.false.
+#endif
+      local_ok=local_ok.and.use_gpu.and.choice==air5_source_mode_coupled.and.air5_activity_threshold==0.0_real64
+    endif
+    if(.not.local_ok) then
+      if(rank==0) write(*,'(A)') 'AIR5 local activity requires C++ GPU coupled chemistry, valid thresholds, and AP6 off'
+      call MPI_Abort(MPI_COMM_WORLD,1,ierr)
+    endif
     active_source_mode=choice
     source_mode_configured=.true.
     if(rank==0) write(*,'(A,A)') 'ASTR_AIR5_SOURCE_MODE=',trim(adjustl(value))
+    if(rank==0.and.air5_local_activity(1)>0.0_real64) write(*,'(A,2(1x,ES25.16E3))') &
+      'AIR5_LOCAL_ACTIVITY chemistry/VT=',air5_local_activity
     if(rank==0.and.choice==air5_source_mode_frozen) &
       write(*,'(A)') 'AIR5 frozen diagnostic: chemistry and V-T sources disabled'
     call configure_air5_convection_limiter()

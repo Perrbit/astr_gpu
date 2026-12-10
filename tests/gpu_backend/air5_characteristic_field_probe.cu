@@ -41,7 +41,7 @@ int main(int argc,char **argv)
         if(debug)check(astr_device_air5_characteristic_top_prepare(handle,spacing.data(),spacing.size()));
         else check(astr_device_air5_symmetric_prepare(handle,floor,1));
         check(astr_device_state_view(handle,ASTR_DEVICE_AIR5_TOP_NORMAL_HIGH,&high));require(high.data==address,"shared high plane reallocated");
-        const AstrAir5ChemistryOptions options{1,0,0,1,1,32,0,1e-9,1e-13,0.};check(astr_device_air5_chemistry_prepare(handle,&options));
+        const AstrAir5ChemistryOptions options{1,0,0,1,1,32,0,1e-9,1e-13,0.,1.e-13};check(astr_device_air5_chemistry_prepare(handle,&options));
         AstrDeviceView q,rhs,jac,carry;check(astr_device_state_view(handle,ASTR_DEVICE_Q,&q));check(astr_device_state_view(handle,ASTR_DEVICE_RHS,&rhs));
         check(astr_device_state_view(handle,ASTR_DEVICE_JACOBIAN,&jac));check(astr_device_state_view(handle,ASTR_DEVICE_AIR5_CARRY,&carry));
         std::vector<double> before(count(q),-777.),authority(count(q)),low(count(carry),1e-30),after_low(count(carry)),

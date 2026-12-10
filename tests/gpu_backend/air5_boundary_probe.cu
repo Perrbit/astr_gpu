@@ -30,7 +30,7 @@ void fields(const std::vector<double> &input,const std::vector<int> &reference_s
         const double *x=input.data()+32*row;const int kind=static_cast<int>(x[31]),failed=reference_status[row]!=0;
         if(covered[kind][failed])continue;covered[kind][failed]=1;
         void *handle=nullptr;check(astr_device_state_create(0,8,7,6,5,0,&handle));check(astr_device_air5_prepare(handle));
-        const AstrAir5ChemistryOptions options{1,0,0,1,1,32,0,1e-9,1e-13,0.};check(astr_device_air5_chemistry_prepare(handle,&options));
+        const AstrAir5ChemistryOptions options{1,0,0,1,1,32,0,1e-9,1e-13,0.,1.e-13};check(astr_device_air5_chemistry_prepare(handle,&options));
         AstrDeviceView q,carry;check(astr_device_state_view(handle,ASTR_DEVICE_Q,&q));check(astr_device_state_view(handle,ASTR_DEVICE_AIR5_CARRY,&carry));
         std::vector<double> initial(size(q),-777.),low(size(carry),1e-30),actual(size(q)),after_low(size(carry));
         for(int k=0;k<=6;++k)for(int j=0;j<=7;++j)for(int i=0;i<=8;++i)for(int c=0;c<11;++c) {
@@ -77,7 +77,7 @@ void hbl_fields(const std::vector<double> &input,const std::vector<int> &rs,cons
         for(int row:selected)if(row<0)std::exit(10);
         const double *base=input.data()+32*selected[0];
         void *handle=nullptr;check(astr_device_state_create(0,8,7,6,5,debug,&handle));check(astr_device_air5_prepare(handle));
-        const AstrAir5ChemistryOptions options{1,0,0,1,1,32,0,1e-9,1e-13,0.};check(astr_device_air5_chemistry_prepare(handle,&options));
+        const AstrAir5ChemistryOptions options{1,0,0,1,1,32,0,1e-9,1e-13,0.,1.e-13};check(astr_device_air5_chemistry_prepare(handle,&options));
         AstrDeviceView q,carry;check(astr_device_state_view(handle,ASTR_DEVICE_Q,&q));check(astr_device_state_view(handle,ASTR_DEVICE_AIR5_CARRY,&carry));
         std::vector<double> initial(size(q),-777.),low(size(carry)),after_low(size(carry)),actual(size(q)),expected(size(q));
         for(size_t a=0;a<low.size();++a)low[a]=1e-30*(a+1);

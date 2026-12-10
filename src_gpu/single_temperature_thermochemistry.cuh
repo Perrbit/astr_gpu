@@ -13,6 +13,9 @@ enum Status { ok, nonfinite, invalid_density, invalid_composition, temperature_o
 
 struct SpeciesThermo { double energy, cv, enthalpy, h_rt, g_rt; };
 struct MixtureThermo { double energy, cv, gas_density; };
+struct ActivityData {
+    double production[num_species],loss[num_species],energy[num_species],cv;
+};
 
 #ifdef ASTR_SINGLE_TEMPERATURE_NASA9
 __device__ inline const double *nasa9_coefficients(int s,double t)
@@ -127,9 +130,9 @@ __device__ inline double concentration_product(const double c[num_species],const
 }
 
 // Column-major active block; the inert densities, momentum and total energy are fixed.
-template<int jacobian_size>
+template<int jacobian_size,bool measure_activity=false>
 __device__ inline int source_at_temperature(double t,const double z[num_species],double source[num_species],
-    double *jacobian,double *reverse_rates=nullptr)
+    double *jacobian,double *reverse_rates=nullptr,ActivityData *activity=nullptr)
 {
     static_assert(jacobian_size==0 || jacobian_size==num_active || jacobian_size==num_species,"invalid Jacobian size");
     if(!isfinite(t)||t<data::temperature_bounds[0]||t>data::temperature_bounds[1]) return temperature_out_of_range;
@@ -139,7 +142,11 @@ __device__ inline int source_at_temperature(double t,const double z[num_species]
         c[s]=z[s]/data::molecular_weights[s];
         h_rt[s]=thermo.h_rt;g_rt[s]=thermo.g_rt;energy[s]=thermo.energy;
         cv+=z[s]*thermo.cv;source[s]=0.;
+        if(measure_activity) {
+            activity->production[s]=0.;activity->loss[s]=0.;activity->energy[s]=thermo.energy;
+        }
     }
+    if(measure_activity) activity->cv=cv;
     for(int i=0;i<jacobian_size*jacobian_size;++i) jacobian[i]=0.;
     const double log_t=log(t),log_reference_c=log(data::reference_pressure/(data::gas_constant*t));
     for(int r=0;r<num_reactions;++r) {
@@ -161,6 +168,11 @@ __device__ inline int source_at_temperature(double t,const double z[num_species]
         const double forward=kf*concentration_product(c,lhs);
         const double reverse=reversible?kr*concentration_product(c,rhs):0.;
         const double base=forward-reverse,progress=collider*base;
+        if(measure_activity) for(int s=0;s<num_species;++s) {
+            const double mass=data::molecular_weights[s]*collider;
+            activity->production[s]+=mass*(rhs[s]*forward+lhs[s]*reverse);
+            activity->loss[s]+=mass*(lhs[s]*forward+rhs[s]*reverse);
+        }
         for(int s=0;s<num_species;++s) if(rhs[s]!=lhs[s])
             source[s]+=(rhs[s]-lhs[s])*data::molecular_weights[s]*progress;
         if(jacobian_size) {
@@ -179,6 +191,29 @@ __device__ inline int source_at_temperature(double t,const double z[num_species]
     }
     for(int s=0;s<num_species;++s) if(!isfinite(source[s])) return nonfinite;
     for(int i=0;i<jacobian_size*jacobian_size;++i) if(!isfinite(jacobian[i])) return nonfinite;
+    return ok;
+}
+
+__device__ inline int activity_index(double rho,double t,const double z[num_species],double duration,double &index)
+{
+    ActivityData a;
+    double source[num_species];
+    const int status=source_at_temperature<0,true>(t,z,source,nullptr,nullptr,&a);
+    if(status!=ok) return status;
+    if(!isfinite(a.cv)||a.cv<=0.) return nonfinite;
+    index=0.;
+    double heat=0.;
+    for(int s=0;s<num_species;++s) {
+        const double generation=a.production[s],loss=a.loss[s];
+        const double scale=1.e-12+1.e-6*fabs(z[s]/rho);
+        const double component=((duration*fmax(generation,loss))/rho)/scale;
+        if(!isfinite(generation)||!isfinite(loss)||!isfinite(component)) return nonfinite;
+        index=fmax(index,component);
+        heat+=fabs(a.energy[s])*(generation+loss);
+    }
+    const double temperature=((duration*heat)/a.cv)/(1.e-5+1.e-7*fabs(t));
+    if(!isfinite(temperature)) return nonfinite;
+    index=fmax(index,temperature);
     return ok;
 }
 

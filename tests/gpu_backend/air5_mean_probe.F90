@@ -144,7 +144,7 @@ contains
     code=device_state_view(handle,device_air5_mean_sum,view)
     if(code/=device_not_allocated)error stop 'mean array allocated without request'
     options=air5_device_options(1_c_int,1_c_int,0_c_int,0_c_int,1_c_int,32_c_int,0_c_int, &
-      1e-9_c_double,1e-13_c_double,0._c_double)
+      1e-9_c_double,1e-13_c_double,0._c_double,1e-13_c_double)
     call check(air5_chemistry_prepare(handle,options))
     call check(air5_geometry_prepare(handle));call check(air5_transport_prepare(handle,0_c_int))
     call check(air5_mean_prepare(handle))

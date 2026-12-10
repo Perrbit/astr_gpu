@@ -694,7 +694,7 @@ module readwrite
 #ifdef ASTR_FIXED_SINGLE_TEMPERATURE
       endif
 #endif
-      if(trim(flowtype)=='swbli'.and.any(bctype==51)) then
+      if((trim(flowtype)=='swbli'.or.trim(flowtype)=='swbli_prescribed').and.any(bctype==51)) then
         if(.not.all(ieee_is_finite([xrhjump,angshk]))) &
           call reject_case_input(inputfile,'swbli bctype=51 requires xrhjump and angshk')
       endif
@@ -717,7 +717,12 @@ module readwrite
         if(min(ia,ja,ka)<hm.or. &
            any([spg_i0,spg_im,spg_j0,spg_jm,spg_k0,spg_km]/=0)) &
           call reject_case_input(inputfile,'fixed single-temperature transport requires a 3D mesh without a sponge')
-        if(premixed_boundary_enabled) then
+        if(trim(flowtype)=='singleswbli') then
+          if(premixed_boundary_enabled.or.lihomo.or.ljhomo.or..not.lkhomo.or..not.lreadgrid.or. &
+            any(bctype/=[11,50,41,51,1,1]).or.recon_schem/=3.or. &
+            .not.ieee_is_finite(twall(3)).or.twall(3)<=0._real_kind) &
+            call reject_case_input(inputfile,'single-temperature SWBLI requires 11/50/41/51, periodic z, wall T and MP7')
+        else if(premixed_boundary_enabled) then
           if(lihomo.or..not.(ljhomo.and.lkhomo).or.any(bctype/=[11,21,1,1,1,1]).or..not.lreadgrid) &
             call reject_case_input(inputfile,'premixed_boundary requires a read grid with open x and periodic y/z')
           if(.not.all(ieee_is_finite([inlet_temperature,inlet_mass_flux,outlet_pressure,inlet_mass_fractions])).or. &

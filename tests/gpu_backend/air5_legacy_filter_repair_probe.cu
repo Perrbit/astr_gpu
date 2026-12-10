@@ -25,7 +25,7 @@ int main(int argc,char **argv)
         check(astr_device_state_create(0,0,0,0,1,comp,&handle[comp]));
         check(astr_device_air5_prepare(handle[comp]));
         if(comp) {
-            const AstrAir5ChemistryOptions options{1,0,0,1,1,32,0,1e-9,1e-13,0.};
+            const AstrAir5ChemistryOptions options{1,0,0,1,1,32,0,1e-9,1e-13,0.,1.e-13};
             check(astr_device_air5_chemistry_prepare(handle[comp],&options));
         }
     }

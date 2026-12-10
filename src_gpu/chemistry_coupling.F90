@@ -6,11 +6,14 @@ module chemistry_device_coupling
     integer(c_int) :: compensated,history_enabled,source_mode,source_only,preserve_all
     integer(c_int) :: block_size,specialized_dispatch
     real(c_double) :: rtol,atol_factor,activity_threshold
+    real(c_double) :: ev_atol_factor
+    real(c_double) :: local_activity(2)=0.0_c_double
   end type
   type,bind(C),public :: air5_device_report
     integer(c_int) :: status,max_counts(4),failure(6)
     integer(c_int64_t) :: skipped,total,minimum_bits(3),maximum_bits(2)
     real(c_double) :: failure_q(11),failure_carry(6)
+    integer(c_int64_t) :: vibration_only
 #ifdef ASTR_AIR5_WORKLOAD_PROBE
     integer(c_int64_t) :: sum_counts(4)
 #endif
@@ -18,7 +21,7 @@ module chemistry_device_coupling
   type,public :: air5_chemistry_global_report
     logical :: collected
     integer(c_int) :: status,max_counts(4)
-    integer(c_int64_t) :: skipped,total
+    integer(c_int64_t) :: skipped,total,vibration_only
     real(c_double) :: minimums(3),maximums(2)
   end type
   public :: air5_chemistry_prepare,air5_chemistry_begin,air5_chemistry_region
@@ -67,17 +70,19 @@ contains
     type(air5_device_report),intent(out) :: local
     type(air5_chemistry_global_report),intent(out) :: global
     integer(c_int) :: local_status,local_status_counts(5),global_status_counts(5),region
-    integer(c_int64_t) :: local_activity(2),global_activity(2)
+    integer(c_int64_t) :: local_activity(3),global_activity(3)
     real(c_double) :: local_minimums(3),local_maximums(2),local_extrema(5),global_extrema(5)
     integer :: ierr
 
     local%status=0;local%max_counts=0;local%failure=0;local%skipped=0;local%total=0
+    local%vibration_only=0
     local%minimum_bits=0;local%maximum_bits=0;local%failure_q=0;local%failure_carry=0
 #ifdef ASTR_AIR5_WORKLOAD_PROBE
     local%sum_counts=0
 #endif
     global%collected=.false.;global%status=0;global%max_counts=0
     global%skipped=0;global%total=0;global%minimums=0;global%maximums=0
+    global%vibration_only=0
     call check_phase_api(air5_chemistry_begin(handle),comm)
     do region=1,regions
       call check_phase_api(air5_chemistry_region(handle,first(:,region),last(:,region),duration, &
@@ -106,10 +111,11 @@ contains
     endif
     if(.not.collect)return
     if(activity)then
-      local_activity=[local%skipped,local%total]
-      call MPI_Allreduce(local_activity,global_activity,2,MPI_INTEGER8,MPI_SUM,int(comm),ierr)
+      local_activity=[local%skipped,local%total,local%vibration_only]
+      call MPI_Allreduce(local_activity,global_activity,3,MPI_INTEGER8,MPI_SUM,int(comm),ierr)
       call check_phase_api(int(ierr,c_int),comm)
       global%skipped=global_activity(1);global%total=global_activity(2)
+      global%vibration_only=global_activity(3)
     endif
     local_minimums=transfer(local%minimum_bits,local_minimums)
     local_maximums=transfer(local%maximum_bits,local_maximums)

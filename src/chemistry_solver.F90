@@ -2018,7 +2018,7 @@ contains
 
   subroutine air5_chemistry_half_step(duration,half_index)
     use chemistry_compensation, only: air5_compensated,air5_carry
-    use chemistry_flow_runtime, only: air5_chemistry_rtol,air5_chemistry_atol_factor, &
+    use chemistry_flow_runtime, only: air5_chemistry_rtol,air5_chemistry_atol_factor,air5_chemistry_ev_atol_factor, &
       air5_history_enabled,air5_step_history,air5_activity_threshold
     use mpi
     use commvar, only: is,ie,js,je,ks,ke,nstep,feqchkpt,im,jm,km
@@ -2070,7 +2070,7 @@ contains
           density=q(i,j,k,air5_idx_density)
           state=q(i,j,k,air5_idx_species_first:air5_idx_ev)
           atol(1:air5_num_species)=air5_chemistry_atol_factor*density
-          atol(6)=air5_chemistry_atol_factor*max(abs(state(6)),1.0_real64)
+          atol(6)=air5_chemistry_ev_atol_factor*max(abs(state(6)),1.0_real64)
           if(air5_history_enabled) trial_history=air5_step_history(i,j,k)
           if(air5_compensated) then
             trial_carry=air5_carry(i,j,k,air5_idx_species_first:air5_idx_ev)

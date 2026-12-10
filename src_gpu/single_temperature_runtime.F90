@@ -13,17 +13,23 @@ module single_temperature_runtime
   use output_input_resources, only: initial_source_path
   use single_temperature_mechanism_data, only: mechanism_digest,mechanism_species=>num_species
   use insitu_checkpoint_batch, only: file_fingerprint
+  use case_model_options, only: apply_ode_tolerances,apply_local_activity
   implicit none
   private
   public :: read_single_temperature_initial,configure_single_temperature_spacing,single_temperature_inverse_spacing
   public :: single_temperature_checkpoint_metadata
+  public :: configure_single_temperature_ode,single_temperature_ode,single_temperature_activity
   public :: premixed_boundary_enabled,inlet_temperature,inlet_mass_flux,inlet_mass_fractions,outlet_pressure
   public :: single_temperature_open_ends,single_temperature_open_targets,single_temperature_metadata_size
+  public :: single_temperature_swbli_ends,read_single_temperature_swbli_targets
   real(c_double),save :: single_temperature_inverse_spacing(3)
   logical,save :: premixed_boundary_enabled=.false.
   real(c_double),save :: inlet_temperature=0._c_double,inlet_mass_flux=0._c_double,outlet_pressure=0._c_double
   real(c_double),save :: inlet_mass_fractions(mechanism_species)=0._c_double
-  integer,parameter :: single_temperature_metadata_size=14+mechanism_species
+  integer,parameter :: single_temperature_boundary_end=14+mechanism_species
+  integer,parameter :: single_temperature_metadata_size=single_temperature_boundary_end+3
+  real(c_double),protected,save :: single_temperature_ode(2)=[1.e-6_c_double,1.e-17_c_double]
+  real(c_double),protected,save :: single_temperature_activity(1)=0._c_double
   integer(int64),save :: build_identity(2)
   logical,save :: build_identity_ready=.false.
 contains
@@ -31,6 +37,17 @@ contains
     logical,intent(in) :: condition
     character(*),intent(in) :: label
     call checkpoint_state_require(condition,MPI_COMM_WORLD,'fixed single temperature: '//label)
+  end subroutine
+
+  subroutine configure_single_temperature_ode()
+    logical :: ok
+    call apply_ode_tolerances(single_temperature_ode,ok)
+    call require(ok,'expected positive ode_rtol and ode_atol_y; ode_atol_ev_factor requires two temperatures')
+    if(lio) write(*,'(a,2(1x,es25.16e3))') 'ASTR_SINGLE_TEMPERATURE_ODE rtol/atol_y=',single_temperature_ode
+    call apply_local_activity(single_temperature_activity,ok)
+    call require(ok,'expected nonnegative local_activity_threshold; local_vt_threshold requires two temperatures')
+    if(lio.and.single_temperature_activity(1)>0._c_double) write(*,'(a,1x,es25.16e3)') &
+      'ASTR_SINGLE_TEMPERATURE_ACTIVITY threshold=',single_temperature_activity(1)
   end subroutine
 
   subroutine single_temperature_checkpoint_metadata(metadata)
@@ -46,7 +63,7 @@ contains
       call require(err==MPI_SUCCESS,'checkpoint executable identity broadcast')
       build_identity_ready=.true.
     endif
-    metadata(1)=2_int64
+    metadata(1)=4_int64
     do i=1,4
       hex_word=mechanism_digest(16*i-15:16*i)
       read(hex_word,'(Z16)') metadata(i+1)
@@ -54,13 +71,57 @@ contains
     metadata(6:7)=build_identity
     metadata(8:10)=transfer(single_temperature_inverse_spacing,metadata(8:10))
     metadata(11)=merge(1_int64,0_int64,premixed_boundary_enabled)
-    metadata(12:)=transfer(single_temperature_open_targets(),metadata(12:))
+    metadata(12:single_temperature_boundary_end)=transfer(single_temperature_open_targets(),metadata(12:))
+    metadata(single_temperature_boundary_end+1:)=transfer([single_temperature_ode,single_temperature_activity], &
+      metadata(12:))
   end subroutine
 
   function single_temperature_open_ends() result(ends)
     integer(c_int) :: ends(2)
     ends=int(merge(1,0,[ig0==0,ig0+im==ia]),c_int)
   end function
+
+  function single_temperature_swbli_ends() result(ends)
+    integer(c_int) :: ends(4)
+    ends=int(merge(1,0,[ig0==0,ig0+im==ia,jg0==0,jg0+jm==ja]),c_int)
+  end function
+
+  subroutine read_single_temperature_swbli_targets(inlet,top)
+    real(c_double),intent(out) :: inlet(0:jm,numq),top(0:im,numq)
+    integer :: err
+    call h5io_init(trim(initial_source_path(3)),'read')
+    call read_target('swbli_inlet_q',ja,jg0,inlet)
+    call read_target('swbli_top_q',ia,ig0,top)
+    call h5fclose_f(h5file_id,err)
+    call require(err==0,'close SWBLI target file')
+  contains
+    subroutine read_target(name,intervals,start,part)
+      character(*),intent(in) :: name
+      integer,intent(in) :: intervals,start
+      real(c_double),intent(out),contiguous :: part(:,:)
+      integer(hid_t) :: dataset,filespace,memory
+      integer(hsize_t) :: dims(2),maximum(2),shape_part(2)
+      integer :: rank,stat
+      call h5dopen_f(h5file_id,name,dataset,stat)
+      call require(stat==0,'missing SWBLI target: '//name)
+      call h5dget_space_f(dataset,filespace,stat)
+      call require(stat==0,'read SWBLI target dataspace')
+      call h5sget_simple_extent_ndims_f(filespace,rank,stat)
+      call require(stat==0.and.rank==2,'SWBLI target must have node and conserved axes')
+      call h5sget_simple_extent_dims_f(filespace,dims,maximum,stat)
+      call require(stat==2.and.all(dims==[int(intervals+1,hsize_t),int(numq,hsize_t)]),'SWBLI target dimensions')
+      shape_part=int(shape(part),hsize_t)
+      call h5sselect_hyperslab_f(filespace,H5S_SELECT_SET_F,[int(start,hsize_t),0_hsize_t],shape_part,stat)
+      call require(stat==0,'SWBLI target hyperslab')
+      call h5screate_simple_f(2,shape_part,memory,stat)
+      call require(stat==0,'SWBLI target memory dataspace')
+      call h5dread_f(dataset,H5T_NATIVE_DOUBLE,part,shape_part,stat,mem_space_id=memory,file_space_id=filespace)
+      call require(stat==0.and.all(ieee_is_finite(part)),'read SWBLI target values')
+      call h5sclose_f(memory,stat)
+      call h5sclose_f(filespace,stat)
+      call h5dclose_f(dataset,stat)
+    end subroutine
+  end subroutine
 
   function single_temperature_open_targets() result(targets)
     real(c_double) :: targets(3+mechanism_species)

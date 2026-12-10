@@ -95,7 +95,7 @@ int main(int argc,char **argv)
     for(int compensated=0;compensated<2;++compensated)for(int debug=0;debug<2;++debug) {
         void *handle=nullptr;check(astr_device_state_create(std::atoi(local)%devices,upper[0],upper[1],upper[2],halo,debug,&handle));
         check(astr_device_air5_prepare(handle));
-        if(compensated) {const AstrAir5ChemistryOptions options{1,0,0,1,debug,32,0,1e-9,1e-13,0.};check(astr_device_air5_chemistry_prepare(handle,&options));}
+        if(compensated) {const AstrAir5ChemistryOptions options{1,0,0,1,debug,32,0,1e-9,1e-13,0.,1.e-13};check(astr_device_air5_chemistry_prepare(handle,&options));}
         check(astr_device_state_view(handle,ASTR_DEVICE_Q,&qview));
         if(compensated)check(astr_device_state_view(handle,ASTR_DEVICE_AIR5_CARRY,&cview));
         else {cview={};require(astr_device_air5_compensation_axis(handle,1,0)==ASTR_DEVICE_NOT_ALLOCATED,"unprepared carry not rejected");}

@@ -75,7 +75,7 @@ program air5_convection_abi
   allocate(data(product(view%extent)));data=0.0_c_double
   call check(device_state_upload(handle,device_air5_top_normal_high,data,int(size(data),c_size_t)*8_c_size_t));deallocate(data)
   boundary_options=air5_device_options(1_c_int,0_c_int,0_c_int,1_c_int,1_c_int,32_c_int,0_c_int, &
-    1e-9_c_double,1e-13_c_double,0.0_c_double)
+    1e-9_c_double,1e-13_c_double,0.0_c_double,1e-13_c_double)
   call check(air5_chemistry_prepare(handle,boundary_options))
   ! Explicit component sequence, not the old all-periodic fast controller.
   do axis=1,3
@@ -214,7 +214,7 @@ program air5_convection_abi
       call check(air5_farfield_upper_y(handle,0_c_int,1_c_int))
       call check(air5_check(handle,status));if(status/=0)error stop 'HBL incident copy ABI status'
       boundary_options=air5_device_options(1_c_int,0_c_int,0_c_int,1_c_int,1_c_int,32_c_int,0_c_int, &
-        1e-9_c_double,1e-13_c_double,0.0_c_double)
+        1e-9_c_double,1e-13_c_double,0.0_c_double,1e-13_c_double)
       call check(air5_chemistry_prepare(handle,boundary_options))
       call check(device_state_view(handle,device_air5_carry,view));allocate(data(product(view%extent)));data=0.125_c_double
       call check(device_state_upload(handle,device_air5_carry,data,int(size(data),c_size_t)*8_c_size_t))

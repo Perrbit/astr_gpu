@@ -12,6 +12,9 @@ struct Ros2Counts {
     double first_negative_value=0.,first_negative_step=0.;
     int projected=0;
     double max_projection_error=0.;
+    double max_projection_mass_fraction=0.;
+    double activity_score=0.;
+    bool skipped=false;
 };
 
 // GPUFusion/DCU does not reliably execute the large per-thread ROS-2 local
@@ -59,7 +62,8 @@ __device__ inline void lu_solve(const double *a,const int *pivot,double *x)
 template<int n=num_active>
 __device__ inline int ros2_advance(double rho,const double momentum[3],double total,const double z[num_species],
     double duration,double initial_step,double rtol,const double atol[num_species],int max_attempts,
-    double &temperature,double result[num_species],double &next_step,Ros2Counts &counts,Ros2Workspace &workspace)
+    double &temperature,double result[num_species],double &next_step,Ros2Counts &counts,Ros2Workspace &workspace,
+    double activity_threshold=0.)
 {
     counts=Ros2Counts{};next_step=0.;
     if(!isfinite(duration)||!isfinite(initial_step)||!isfinite(rtol)||duration<=0.||initial_step<=0.||rtol<=0.)
@@ -71,6 +75,18 @@ __device__ inline int ros2_advance(double rho,const double momentum[3],double to
     }
     int status=temperature_from_state(rho,momentum,total,current,temperature,t);
     if(status!=ok)return status;
+    if(activity_threshold>0.) {
+        double index;
+        status=activity_index(rho,t,current,duration,index);
+        ++counts.source;
+        if(status!=ok) return status;
+        counts.activity_score=index;
+        if(index<=activity_threshold) {
+            for(int s=0;s<num_species;++s) result[s]=current[s];
+            counts.skipped=true;counts.elapsed=duration;next_step=duration;temperature=t;
+            return ok;
+        }
+    }
     double elapsed=0.,step=initial_step;
     bool previous_rejected=false;
     for(int attempt=0;attempt<max_attempts;++attempt) {
@@ -88,7 +104,7 @@ __device__ inline int ros2_advance(double rho,const double momentum[3],double to
             lu[i+n*i]+=1.;k1[i]=scale*source[n==num_species?i:data::active_species[i]];
         }
         status=lu_factor<n>(lu,pivot);
-        double accepted_error=HUGE_VAL,t_trial=0.,correction=0.;
+        double accepted_error=HUGE_VAL,t_trial=0.,correction=0.,mass_fraction_change=0.;
         bool projected=false;
         int phase=0;
         if(status==ok) {
@@ -124,7 +140,7 @@ __device__ inline int ros2_advance(double rho,const double momentum[3],double to
             accepted_error=sqrt(squares/num_active);
             if(!isfinite(accepted_error))accepted_error=HUGE_VAL;
             if(accepted_error<=1.&&negative) {
-                projected=project_final_candidate(current,work,atol,rtol,rho,correction);
+                projected=project_final_candidate(current,work,atol,rtol,rho,correction,mass_fraction_change);
                 if(projected) accepted_error+=correction;
                 else status=invalid_composition;
             }
@@ -134,7 +150,11 @@ __device__ inline int ros2_advance(double rho,const double momentum[3],double to
         }
         if(accepted_error<=1.) {
             ++counts.accepted;
-            if(projected) {++counts.projected;counts.max_projection_error=fmax(counts.max_projection_error,correction);}
+            if(projected) {
+                ++counts.projected;
+                counts.max_projection_error=fmax(counts.max_projection_error,correction);
+                counts.max_projection_mass_fraction=fmax(counts.max_projection_mass_fraction,mass_fraction_change);
+            }
             double growth=accepted_error==0.?5.:fmin(5.,fmax(.2,.9/sqrt(accepted_error)));
             if(previous_rejected) growth=fmin(growth,1.);
             next_step=step*growth;

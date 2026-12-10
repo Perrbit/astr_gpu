@@ -80,7 +80,7 @@ int main(int argc,char **argv)
     for(int a=0;a<3;++a) {check(MPI_Cart_shift(cart,a,1,&low[a],&high[a]));if(global[a]%sizes[a])check(1);upper[a]=global[a]/sizes[a];first[a]=upper[a]*coordinates[a];}
     void *handle=nullptr;check(astr_device_state_create(device,upper[0],upper[1],upper[2],5,debug,&handle));
     check(astr_device_air5_prepare(handle));
-    if(compensated) {const AstrAir5ChemistryOptions options{1,0,0,1,1,32,0,1e-9,1e-13,0.};check(astr_device_air5_chemistry_prepare(handle,&options));}
+    if(compensated) {const AstrAir5ChemistryOptions options{1,0,0,1,1,32,0,1e-9,1e-13,0.,1.e-13};check(astr_device_air5_chemistry_prepare(handle,&options));}
     check(astr_device_air5_geometry_prepare(handle));check(astr_device_air5_rk_prepare(handle));
     check(astr_device_transport_prepare(handle,static_cast<int>(MPI_Comm_c2f(cart)),low,high,sizes,11,mode,1,periodic));
     if(legacy)check(astr_device_air5_legacy_linear_prepare(handle,scalar));

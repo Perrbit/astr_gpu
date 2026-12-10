@@ -70,7 +70,9 @@ module output_runtime
   use commarray, only: tve,spc
   use chemistry_compensation, only: air5_carry,air5_compensated
   use chemistry_flow_runtime, only: air5_step_history,air5_history_enabled,air5_tolerance_choice, &
-    air5_conservative_filter,air5_filter_identity,air5_activity_threshold,air5_activity_algorithm_version
+    air5_conservative_filter,air5_filter_identity,air5_activity_threshold,air5_activity_algorithm_version, &
+    air5_chemistry_rtol,air5_chemistry_atol_factor,air5_chemistry_ev_atol_factor,air5_profile_ode, &
+    air5_local_activity,air5_local_activity_version
   use chemistry_hbl_boundary, only: complete_air5_top_contract
 #endif
 #ifdef _CUDA
@@ -1276,6 +1278,11 @@ contains
         call checkpoint_state_header(path,header,comm=MPI_COMM_WORLD)
         call check(header(13)==checkpoint_single_temperature_role,'fixed single-temperature checkpoint state role')
         call checkpoint_state_header(path,header,metadata=metadata,comm=MPI_COMM_WORLD)
+        call check(all(metadata(single_temperature_metadata_size-2:single_temperature_metadata_size-1)== &
+          manifest(single_temperature_metadata_size-2:single_temperature_metadata_size-1)), &
+          'fixed single-temperature ODE tolerances do not match')
+        call check(metadata(single_temperature_metadata_size)==manifest(single_temperature_metadata_size), &
+          'fixed single-temperature local activity threshold does not match')
         call check(all(metadata==manifest), &
           'fixed single-temperature mechanism, executable, grid or boundary targets do not match')
       else
@@ -1433,9 +1440,9 @@ contains
     integer(int64) :: bits(40),root_bits(40),saved_bits(40),legacy_crc(4)
     integer(int64) :: integration_control(2),saved_integration_control(2)
     integer(int64) :: filter_control(5),saved_filter_control(5)
-    integer(int64) :: saved_activity_version
-    real(real64) :: saved_activity_threshold
-    logical :: filter_seen,activity_seen
+    integer(int64) :: saved_activity_version,saved_local_version
+    real(real64) :: saved_activity_threshold,ode(3),saved_ode(3),saved_local_activity(2)
+    logical :: filter_seen,activity_seen,ode_seen,ode_override,local_seen
     integer :: i,status,unit,err,closed,ierr,count
     count=air5_resource_count()
     expected_magic='ASTRA503'
@@ -1458,6 +1465,8 @@ contains
     call check(source_evaluation=='joint'.or.source_evaluation=='source-only','invalid AIR5 source evaluation')
     call check(use_gpu.or.source_evaluation=='joint','AIR5 source-only evaluation is GPU-only')
     integration_control=[int(air5_tolerance_choice,int64),merge(1_int64,0_int64,air5_history_enabled)]
+    ode=[air5_chemistry_rtol,air5_chemistry_atol_factor,air5_chemistry_ev_atol_factor]
+    ode_override=any(ode/=air5_profile_ode)
     filter_control=0
     if(air5_conservative_filter) filter_control=int(air5_filter_identity,int64)
     call complete_air5_top_contract(top)
@@ -1478,11 +1487,15 @@ contains
           convert='little_endian',action='write',iostat=err)
         if(err==0) then
           write(unit,iostat=err) expected_magic,values,bits,source_evaluation
-          if(err==0.and.(any(integration_control/=0).or.air5_conservative_filter.or.air5_activity_threshold>0.0_real64)) &
+          if(err==0.and.(any(integration_control/=0).or.air5_conservative_filter.or. &
+            air5_activity_threshold>0.0_real64.or.ode_override.or.air5_local_activity(1)>0.0_real64)) &
             write(unit,iostat=err) integration_control
           if(err==0.and.air5_conservative_filter) write(unit,iostat=err) 'ASTRF001',filter_control
           if(err==0.and.air5_activity_threshold>0.0_real64) write(unit,iostat=err) &
             'ASTRACT1',int(air5_activity_algorithm_version,int64),air5_activity_threshold
+          if(err==0.and.ode_override) write(unit,iostat=err) 'ASTROTOL',ode
+          if(err==0.and.air5_local_activity(1)>0.0_real64) write(unit,iostat=err) &
+            'ASTRACT2',int(air5_local_activity_version,int64),air5_local_activity
           close(unit,iostat=closed)
         endif
       endif
@@ -1505,7 +1518,10 @@ contains
       saved_filter_control=0
       saved_activity_version=air5_activity_algorithm_version
       saved_activity_threshold=0.0_real64
-      filter_seen=.false.; activity_seen=.false.
+      saved_ode=air5_profile_ode
+      saved_local_version=air5_local_activity_version
+      saved_local_activity=0.0_real64
+      filter_seen=.false.; activity_seen=.false.; ode_seen=.false.; local_seen=.false.
       do while(.not.checkpoint_stream_at_end(unit))
         read(unit,iostat=err) filter_magic
         call check(err==0,'AIR5 configuration size/tail')
@@ -1521,6 +1537,16 @@ contains
           read(unit,iostat=err) saved_activity_version,saved_activity_threshold
           call check(err==0,'AIR5 activity control version/size')
           activity_seen=.true.
+        case('ASTROTOL')
+          call check(.not.ode_seen,'duplicate AIR5 ODE tolerances')
+          read(unit,iostat=err) saved_ode
+          call check(err==0,'AIR5 ODE tolerance control size')
+          ode_seen=.true.
+        case('ASTRACT2')
+          call check(.not.local_seen,'duplicate AIR5 local activity control')
+          read(unit,iostat=err) saved_local_version,saved_local_activity
+          call check(err==0,'AIR5 local activity control size')
+          local_seen=.true.
         case default
           call check(.false.,'AIR5 configuration unknown numerical tail')
         end select
@@ -1531,10 +1557,13 @@ contains
       call canonical_air5_modes(saved_values)
       call check(saved_source_evaluation==source_evaluation,'AIR5 source evaluation contract mismatch')
       call check(all(saved_integration_control==integration_control),'AIR5 integration control contract mismatch')
+      call check(all(saved_ode==ode),'AIR5 ODE tolerances do not match')
       call check(all(saved_filter_control==filter_control),'AIR5 filter control contract mismatch')
       call check(saved_activity_version==air5_activity_algorithm_version,'AIR5 activity algorithm version mismatch')
       call check(ieee_is_finite(saved_activity_threshold),'AIR5 activity threshold is nonfinite')
       call check(saved_activity_threshold==air5_activity_threshold,'AIR5 activity control contract mismatch')
+      call check(saved_local_version==air5_local_activity_version.and.all(saved_local_activity==air5_local_activity), &
+        'AIR5 local activity control contract mismatch')
       call check((magic==expected_magic.or.(count==3.and.magic=='ASTRA501').or. &
         (count==4.and.magic=='ASTRA502')).and.all(saved_values==values).and.all(saved_bits==bits), &
         'AIR5 source/limiter/compensation/top contract mismatch')

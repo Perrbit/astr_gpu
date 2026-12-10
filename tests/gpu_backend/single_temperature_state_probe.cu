@@ -42,12 +42,123 @@ struct Field {
     void upload(void *h)const {check(astr_device_state_upload(h,id,values.data(),values.size()*sizeof(double)));}
     void download(void *h) {check(astr_device_state_download(h,id,values.data(),values.size()*sizeof(double)));}
 };
+
+void check_mp_shock(const char *path)
+{
+    FILE *input=std::fopen(path,"r");require(input!=nullptr,"cannot open the frozen shock input");
+    double states[2][num_conserved],pressure[2];
+    for(int side=0;side<2;++side) {
+        for(double &v:states[side])require(std::fscanf(input,"%lf",&v)==1,"incomplete shock state");
+        require(std::fscanf(input,"%lf",&pressure[side])==1,"missing shock pressure");
+    }
+    std::fclose(input);
+    void *handle=nullptr;
+    constexpr int mx=16,my=5,mz=5,depth=4,front=8;
+    check(astr_single_temperature_create(0,mx,my,mz,depth,1,&handle));
+    Field q(handle,ASTR_DEVICE_Q);
+    for(int k=0;k<=mz;++k)for(int j=0;j<=my;++j)for(int i=-depth;i<=mx+depth;++i)
+        for(int c=0;c<num_conserved;++c)
+            q.at(i,j,k,c)=j==1?(1.+.01*i)*states[0][c]:states[i>=front][c];
+    q.upload(handle);
+    const int first[]={-depth,0,0},last[]={mx+depth,my,mz};
+    check(astr_single_temperature_refresh(handle,first,last));
+    int status=0;check(astr_single_temperature_check(handle,&status));check(status);
+    check(astr_single_temperature_convective_faces(handle,0,7));
+    Field face(handle,ASTR_DEVICE_INTERFACE_FLUX);face.download(handle);
+    double error=0.,linear_error=0.,closure=0.,trace=0.;
+    for(int i=0;i<mx;++i) {
+        double mass=0.;
+        for(int c=0;c<num_conserved;++c) {
+            const double result=face.at(i,2,2,c);
+            require(std::isfinite(result),"nonfinite MP7 flux");
+            if(c>=5)mass+=result;
+            if(c>=7)trace=std::max(trace,std::fabs(result));
+            const double u0=states[0][1]/states[0][0];
+            const double linear=(1.+.01*(i+.5))*(states[0][c]*u0+(c==1?pressure[0]:c==4?pressure[0]*u0:0.));
+            linear_error=std::max(linear_error,std::fabs(face.at(i,1,2,c)-linear)/std::max(1.,std::fabs(linear)));
+            if(i!=0&&i!=mx-1)continue;
+            const int side=i==0?0:1;
+            const double u=states[side][1]/states[side][0];
+            const double exact=states[side][c]*u+(c==1?pressure[side]:c==4?pressure[side]*u:0.);
+            error=std::max(error,std::fabs(result-exact)/std::max(1.,std::fabs(exact)));
+        }
+        closure=std::max(closure,std::fabs(mass-face.at(i,2,2,0))/std::max(1.,std::fabs(mass)));
+    }
+    require(error<=2.e-12&&linear_error<=2.e-12&&closure<=2.e-12&&trace==0.,
+        "MP7 constant/linear flux or frozen species closure");
+    require(face.at(front-1,2,2,0)!=face.at(0,2,2,0),"MP7 probe did not exercise a nonuniform flux");
+    std::printf("SINGLE_TEMPERATURE_MP7 frozen-front constant_flux=%.6e linear_flux=%.6e species_closure=%.6e zero_species=%.6e\n",
+        error,linear_error,closure,trace);
+
+    const int ends[]={1,1,1,1};
+    double inlet[(my+1)*num_conserved],top[(mx+1)*num_conserved];
+    for(int c=0;c<num_conserved;++c) {
+        for(int j=0;j<=my;++j)inlet[j+(my+1)*c]=states[0][c];
+        for(int i=0;i<=mx;++i)top[i+(mx+1)*c]=states[i>=front][c];
+    }
+    check(astr_single_temperature_swbli_prepare(handle,ends,inlet,top));
+    check(astr_single_temperature_swbli_boundaries(handle,ends,3000.));
+    check(astr_single_temperature_check(handle,&status));check(status);
+    const int all_first[]={-depth,-depth,0},all_last[]={mx+depth,my+depth,mz};
+    check(astr_single_temperature_refresh(handle,all_first,all_last));
+    check(astr_single_temperature_check(handle,&status));check(status);
+    Field t(handle,ASTR_DEVICE_TEMPERATURE),p(handle,ASTR_DEVICE_PRESSURE);
+    t.download(handle);p.download(handle);q.download(handle);
+    for(int c=0;c<num_conserved;++c) {
+        require(q.at(0,my,2,c)==inlet[my+(my+1)*c],"inlet must own the top-left corner");
+        require(q.at(mx,my,2,c)==top[mx+(mx+1)*c],"top must own the top-right corner");
+        require(q.at(front-1,my+depth,2,c)==top[front-1+(mx+1)*c],"incorrect upstream top halo");
+        require(q.at(front,my+depth,2,c)==top[front+(mx+1)*c],"incorrect downstream top halo");
+        require(std::fabs(q.at(mx+depth,2,2,c)-states[1][c])<=1.e-14*std::fabs(states[1][c]),"incorrect outlet halo");
+    }
+    double wall_t_error=0.,wall_p_error=0.;
+    for(int i=1;i<=mx;++i) {
+        require(q.at(i,0,2,1)==0.&&q.at(i,0,2,2)==0.&&q.at(i,0,2,3)==0.,"wall no-slip failed");
+        wall_t_error=std::max(wall_t_error,std::fabs(t.at(i,0,2,0)-3000.));
+        const double extrap=(4.*p.at(i,1,2,0)-p.at(i,2,2,0))/3.;
+        wall_p_error=std::max(wall_p_error,std::fabs(p.at(i,0,2,0)-extrap)/extrap);
+        for(int c=5;c<num_conserved;++c)
+            require(std::fabs(q.at(i,0,2,c)/q.at(i,0,2,0)-q.at(i,1,2,c)/q.at(i,1,2,0))<=1.e-15,
+                "wall composition must match first interior node");
+    }
+    require(wall_t_error<=1.e-8&&wall_p_error<=2.e-12,"wall reconstruction outside thermodynamic budget");
+    std::printf("SINGLE_TEMPERATURE_SWBLI wall_T_error=%.6e wall_pressure_scaled=%.6e corner_owners=matched\n",
+        wall_t_error,wall_p_error);
+
+    const int peers[]={MPI_PROC_NULL,MPI_PROC_NULL,0},sizes[]={1,1,1},periodic[]={0,0,1};
+    check(astr_device_transport_prepare(handle,MPI_Comm_c2f(MPI_COMM_WORLD),peers,peers,sizes,num_conserved,
+        ASTR_HALO_PINNED,0,periodic));
+    const double inverse[]={2100.,28000.,20000.};
+    check(astr_single_temperature_swbli_refresh(handle,ends,3000.,&status));check(status);
+    const double before=q.at(front-1,2,2,4);
+    double atol[num_species];for(double &value:atol)value=1.e-17;
+    for(int step=0;step<4;++step) {
+        check(astr_single_temperature_swbli_step(handle,inverse,2.5e-10,1.e-6,atol,1000,0.,ends,3000.,.05,&status));
+        check(status);
+    }
+    q.download(handle);
+    require(q.at(front-1,2,2,4)!=before,"SWBLI Strang/RK did not update the interior");
+    check(astr_single_temperature_transport_properties(handle));
+    check(astr_single_temperature_swbli_diffusive_nodes(handle,inverse,1,ends));
+    check(astr_single_temperature_check(handle,&status));check(status);
+    Field diffusive(handle,ASTR_DEVICE_SINGLE_TEMPERATURE_DIFFUSIVE_FLUX);diffusive.download(handle);
+    for(int i=0;i<=mx;++i)for(int c=4;c<num_conserved;++c)
+        require(diffusive.at(i,0,2,c)==0.,"noncatalytic wall species flux or carried enthalpy is not zero");
+    std::printf("SINGLE_TEMPERATURE_SWBLI steps=4 center_energy_change=%.6e wall_species_flux=0\n",
+        q.at(front-1,2,2,4)-before);
+    check(astr_device_state_destroy(&handle));
+}
 }
 
 int main(int argc,char **argv)
 {
     check(MPI_Init(&argc,&argv));
     int ranks=0;check(MPI_Comm_rank(MPI_COMM_WORLD,&rank));check(MPI_Comm_size(MPI_COMM_WORLD,&ranks));
+    if(argc==3&&std::strcmp(argv[1],"--mp-shock")==0) {
+        require(ranks==1,"MP7 component probe requires one rank");
+        check_mp_shock(argv[2]);
+        return MPI_Finalize();
+    }
     require(argc==6,"expected reference file, pinned/device mode, axis and two snapshot paths");
     const int mode=std::strcmp(argv[2],"device")==0?ASTR_HALO_DEVICE:ASTR_HALO_PINNED;
     const int axis=std::atoi(argv[3]);require(axis>=0&&axis<3,"invalid decomposition axis");
@@ -245,7 +356,7 @@ int main(int argc,char **argv)
     if(rank==0)std::printf("SINGLE_TEMPERATURE_DIFFUSION nodal_flux_scaled=%.6e\n",max_diffusion_error);
     const int origin[]={0,0,0},end[]={im,jm,km};double atol[num_species];
     for(double &v:atol)v=1.e-13;
-    check(astr_single_temperature_advance(handle,origin,end,duration,duration,1.e-6,atol,1000));
+    check(astr_single_temperature_advance(handle,origin,end,duration,duration,1.e-6,atol,1000,0.));
     check(astr_single_temperature_check(handle,&status));check(status);
     update_halos_and_cache();q.download(handle);t.download(handle);p.download(handle);y.download(handle);a.download(handle);
     compare(true);
@@ -342,14 +453,14 @@ int main(int argc,char **argv)
     };
     initialize();
     double metrics[6];check(astr_device_transport_metrics(handle,metrics,1));
-    check(astr_single_temperature_strang_step(handle,inverse,2.*duration,duration,1.e-6,atol,1000,&status));check(status);
+    check(astr_single_temperature_strang_step(handle,inverse,2.*duration,duration,1.e-6,atol,1000,&status,0.));check(status);
     check(astr_device_transport_metrics(handle,metrics,0));
     if(ranks>1)require(metrics[4]>0.&&metrics[5]==(mode==ASTR_HALO_PINNED?2.*metrics[4]:0.),
         "unexpected application staging in the Strang step");
     q.download(handle);const auto coupled=q.values;
     initialize();
     check(astr_single_temperature_refresh(handle,origin,end));check(astr_single_temperature_check(handle,&status));check(status);
-    check(astr_single_temperature_advance(handle,origin,end,duration,duration,1.e-6,atol,1000));
+    check(astr_single_temperature_advance(handle,origin,end,duration,duration,1.e-6,atol,1000,0.));
     check(astr_single_temperature_check(handle,&status));check(status);
     q.download(handle);
     constexpr int invariant_count=5+num_elements;
@@ -357,7 +468,7 @@ int main(int argc,char **argv)
     for(int k=0;k<km;++k)for(int j=0;j<jm;++j)for(int i=0;i<im;++i)
         for(int c=5;c<num_conserved;++c)half_change=std::max(half_change,std::fabs(q.at(i,j,k,c)-ref(i,j,k)[c]));
     check(astr_single_temperature_rk_transport(handle,inverse,2.*duration,&status));check(status);
-    check(astr_single_temperature_advance(handle,origin,end,duration,duration,1.e-6,atol,1000));
+    check(astr_single_temperature_advance(handle,origin,end,duration,duration,1.e-6,atol,1000,0.));
     check(astr_single_temperature_check(handle,&status));check(status);
     q.download(handle);
     for(int k=0;k<km;++k)for(int j=0;j<jm;++j)for(int i=0;i<im;++i) {

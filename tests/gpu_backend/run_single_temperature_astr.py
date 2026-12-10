@@ -48,11 +48,18 @@ def copy_initial(source, target, cells, manifest):
     copyfile(source, target)
 
 
-def configure(path, steps, restore, automatic, write_fields, volume=True, cells=CELLS, list_steps=1):
+def configure(path, steps, restore, automatic, write_fields, volume=True, cells=CELLS, list_steps=1, ode=None,
+              local_activity=None):
     datin = path / "datin"
     datin.mkdir(parents=True)
     (path / "outdat" / "production").mkdir(parents=True)
     nx, ny, nz = cells
+    chemistry = []
+    if ode is not None:
+        chemistry.append(f"ode_rtol={ode[0]:.17e}, ode_atol_y={ode[1]:.17e}")
+    if local_activity is not None:
+        chemistry.append(f"local_activity_threshold={local_activity:.17e}")
+    chemistry = "\n".join(["&chemistry", *chemistry, "/", ""]) if chemistry else ""
     (datin / "input.case").write_text(f"""&case_options
  flowtype='reacting-box', use_gpu=.true., iomode='h'
 /
@@ -72,7 +79,7 @@ def configure(path, steps, restore, automatic, write_fields, volume=True, cells=
 &initialization
  ninit=3, lrestart=.false.
 /
-""", encoding="ascii")
+{chemistry}""", encoding="ascii")
     timestep = ("mode='auto', cfl_target=.5, initial_dt=1.e-9, max_dt=2.e-9, growth_factor=1.1" if automatic
                 else f"mode='fixed', fixed_dt={DT}")
     (datin / "input.run").write_text(f"""&run_control
@@ -128,6 +135,8 @@ def main():
     parser.add_argument("--ranks", type=int, choices=(1, 2), default=1)
     parser.add_argument("--transport", choices=("pinned", "device"), default="pinned")
     parser.add_argument("--checkpoint-only", action="store_true")
+    parser.add_argument("--ode", nargs=2, type=float, metavar=("RTOL", "ATOL_Y"))
+    parser.add_argument("--local-activity", type=float)
     args = parser.parse_args()
     manifest = json.loads(args.manifest.read_text())
     species = manifest["data"]["species"]
@@ -142,10 +151,15 @@ def main():
         copy_initial(args.initial, initial, CELLS, manifest)
     env = os.environ | {"ASTR_FORCE_MPI_TOPOLOGY": f"{args.ranks},1,1", "ASTR_GPU_HALO_TRANSPORT": args.transport}
     command = [str(args.mpiexec.resolve()), "--bind-to", "none", "-n", str(args.ranks), str(args.astr.resolve()), "run"]
+    if args.local_activity is not None:
+        command.insert(1, "--tag-output")
 
-    def run(name, steps, restore=None, automatic=False):
+    def run(name, steps, restore=None, automatic=False, different_ode=False, different_activity=False):
         case = root / name
-        datin = configure(case, steps, restore, automatic, not automatic, volume=not args.checkpoint_only)
+        ode = (args.ode[0], 2.*args.ode[1]) if different_ode else args.ode
+        threshold = 0. if different_activity else args.local_activity
+        datin = configure(case, steps, restore, automatic, not automatic, volume=not args.checkpoint_only, ode=ode,
+                          local_activity=threshold)
         if restore is None and args.initial:
             (datin / "flowini3d.h5").hardlink_to(initial)
         elif restore is None:
@@ -153,8 +167,17 @@ def main():
         with (case / "run.log").open("w") as log:
             done = subprocess.run(command, cwd=case, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
         log = (case / "run.log").read_text()
+        if different_ode:
+            assert done.returncode != 0 and "fixed single-temperature ODE tolerances do not match" in log, log[-6000:]
+            return
+        if different_activity:
+            assert done.returncode != 0 and "fixed single-temperature local activity threshold does not match" in log, log[-6000:]
+            return
         assert done.returncode == 0, log[-6000:]
         assert f"mechanism={manifest['mechanism_digest']}" in log and "ASTR_SINGLE_TEMPERATURE_CFL" in log
+        if ode:
+            observed = re.search(r"ASTR_SINGLE_TEMPERATURE_ODE rtol/atol_y=([^\n]+)", log).group(1)
+            np.testing.assert_array_equal(np.array(observed.split(), dtype=float), ode)
         records = re.findall(r"ASTR_TIMESTEP complete_step=(\d+) .*?dt_used=\s*(\S+).*?dt_next=\s*(\S+)", log)
         expected = list(range(3 if restore else 1, steps + 1))
         assert [int(row[0]) for row in records] == expected, records
@@ -166,6 +189,10 @@ def main():
 
     continuous = run("continuous", 4)
     restarted = run("restart", 4, restore=checkpoint(continuous, 2))
+    if args.ode:
+        run("reject_changed_ode", 4, restore=checkpoint(continuous, 2), different_ode=True)
+    if args.local_activity:
+        run("reject_changed_activity", 4, restore=checkpoint(continuous, 2), different_activity=True)
     q = state(continuous, 4, 5 + len(species))
     assert np.any(q != state(continuous, 2, 5 + len(species)))
     np.testing.assert_array_equal(q, state(restarted, 4, 5 + len(species)))

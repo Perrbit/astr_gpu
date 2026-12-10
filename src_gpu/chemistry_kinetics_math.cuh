@@ -7,6 +7,7 @@ enum SourceMode { coupled=0, chemical=1, vt_only=2, frozen=3 };
 struct ActivityData {
     double production[5],loss[5],energy[2],temperatures[2];
 };
+enum ActivityBranch { activity_full,activity_vibration,activity_skip };
 
 template<bool derivatives>
 __device__ inline int vt_source(const double z[5],double t,double tv,const double dt[6],
@@ -251,6 +252,47 @@ __device__ inline double activity_index(double rho,const double state[6],double 
     double index=0;
     for(int i=0;i<9;++i) { if(!finite(components[i])) return DBL_MAX;index=fmax(index,components[i]); }
     return index;
+}
+
+__device__ inline int local_activity_branch(double rho,const double momentum[3],double q5,const double state[6],
+    double duration,double chemistry_threshold,double vibration_threshold,ActivityBranch &branch)
+{
+    branch=activity_full;
+    const int valid=validate_state(rho,state);
+    if(valid!=ok) return valid;
+    double source[6],progress[12];ActivityData a;
+    const int status=instantaneous_source<false,true>(rho,momentum,q5,state,source,nullptr,progress,coupled,&a);
+    if(status!=ok) return status;
+    const double t=a.temperatures[0],tv=a.temperatures[1];
+    double cv=0.,cvv=0.,thermal=0.,vibrational=0.,species=0.;
+    for(int s=0;s<5;++s) {
+        const double generation=a.production[s],loss=a.loss[s];
+        const double scale=1.e-12+1.e-6*fabs(state[s]/rho);
+        const double index=((duration*fmax(generation,loss))/rho)/scale;
+        if(!finite(generation)||!finite(loss)||!finite(index)) return nonfinite;
+        species=fmax(species,index);
+        cv+=state[s]*cv_tr(s);cvv+=state[s]*species_cvv(s,tv);
+        const double exchange=generation+loss;
+        thermal+=fabs(data::formation_energy[s]+cv_tr(s)*t)*exchange;
+        vibrational+=fabs(species_ev(s,tv))*exchange;
+    }
+    if(!finite(cv)||!finite(cvv)||!finite(thermal)||!finite(vibrational)) return nonfinite;
+    // With no vibrational heat capacity, no temperature-based screening is possible.
+    if(cv<=0. || cvv<=0.) return ok;
+    const double ev=state[5]/rho,ev_scale=1.e-10*fmax(fabs(ev),1.)+1.e-7*fabs(ev);
+    const double t_scale=1.e-5+1.e-7*fabs(t),tv_scale=1.e-5+1.e-7*fabs(tv);
+    const double chemical=fabs(a.energy[0]),vt=fabs(a.energy[1]);
+    const double chem_ev=((duration*chemical)/rho)/ev_scale;
+    const double chem_t=((duration*(thermal+chemical))/cv)/t_scale;
+    const double chem_tv=((duration*(vibrational+chemical))/cvv)/tv_scale;
+    const double vt_ev=((duration*vt)/rho)/ev_scale;
+    const double vt_t=((duration*vt)/cv)/t_scale,vt_tv=((duration*vt)/cvv)/tv_scale;
+    if(!finite(chem_ev)||!finite(chem_t)||!finite(chem_tv)||!finite(vt_ev)||!finite(vt_t)||!finite(vt_tv))
+        return nonfinite;
+    if(fmax(fmax(species,chem_ev),fmax(chem_t,chem_tv))<=chemistry_threshold)
+        branch=vibration_threshold>0. && fmax(vt_ev,fmax(vt_t,vt_tv))<=vibration_threshold?
+            activity_skip:activity_vibration;
+    return ok;
 }
 
 __device__ inline int lu_factor_6_in_place(double lu[36],int pivots[6])

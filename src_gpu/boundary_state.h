@@ -79,6 +79,7 @@ int astr_device_dynamic_inflow_x(void *parent,const int slots[4],astr_numerical_
 int astr_device_profile_inflow_x(void *parent,int mach_pressure,astr_numerical_real mach,astr_numerical_real c2,astr_numerical_real c6);
 /* Actual legacy bc51 y-upper rule, not a characteristic farfield condition. */
 int astr_device_farfield51_upper_basic(void *parent,astr_numerical_real c2,astr_numerical_real c6);
+int astr_device_swbli_prescribed_top(void *parent,int inlet,astr_numerical_real c2,astr_numerical_real c6);
 /* Original x-upper bc21: supersonic extrapolation or prescribed-pressure
  * subsonic outlet, retaining its boundary-temperature and x-velocity rules. */
 int astr_device_outflow21_x_basic(void *parent,astr_numerical_real mach,astr_numerical_real c2,astr_numerical_real c6,astr_numerical_real pressure_target);

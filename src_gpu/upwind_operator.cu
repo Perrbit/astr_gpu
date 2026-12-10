@@ -1,4 +1,5 @@
 #include <cmath>
+#include "mp_face_reconstruction.cuh"
 #include "device_state_internal.cuh"
 #include "upwind_operator.h"
 #include "shock_sensor_internal.cuh"
@@ -213,6 +214,55 @@ __device__ void roe(AstrDeviceView q,AstrDeviceView rho,AstrDeviceView velocity,
     return;
 }
 
+__device__ void swbli_face(AstrDeviceView q,AstrDeviceView velocity,AstrDeviceView pressure,AstrDeviceView metric,
+    AstrDeviceView jac,const int p[3],int axis,Box box,bool shock,Real gamma,Real result[5])
+{
+    const int face=p[axis],last=box.upper[axis];
+    const int left=box.low[axis]?face:3,right=box.high[axis]?last-1-face:3;
+    const int order=shock?1+2*min(3,min(left,right)):0;
+    const bool lower=!shock&&left<2,upper=!shock&&right<2;
+    const int first=shock?face-(order-1)/2:lower?0:upper?last-5:face-2,count=shock?order+1:6;
+    Real f[8][5],state[8][5],alpha=0.;
+    int x[]={p[0],p[1],p[2]};
+    for(int n=0;n<count;++n) {
+        x[axis]=first+n;
+        const int i=x[0],j=x[1],k=x[2];
+        const Real jacobian=at(jac,i,j,k),p0=at(pressure,i,j,k);
+        Real speed=0.,norm=0.,dx[3];
+        for(int d=0;d<3;++d) {
+            dx[d]=at(metric,i,j,k,axis+1,d+1);
+            speed+=dx[d]*at(velocity,i,j,k,d+1);norm+=dx[d]*dx[d];
+        }
+        for(int c=0;c<5;++c)state[n][c]=jacobian*at(q,i,j,k,c+1);
+        if(shock)alpha=fmax(alpha,fabs(speed)+sqrt(gamma*p0*norm/at(q,i,j,k,1)));
+        f[n][0]=state[n][0]*speed;
+        for(int d=0;d<3;++d)f[n][d+1]=state[n][d+1]*speed+jacobian*dx[d]*p0;
+        f[n][4]=(state[n][4]+jacobian*p0)*speed;
+    }
+    for(int c=0;c<5;++c) {
+        if(shock) {
+            if(order==1) {result[c]=Real(.5)*(f[0][c]+f[1][c]+alpha*(state[0][c]-state[1][c]));continue;}
+            double plus[7],minus[7];
+            for(int n=0;n<order;++n) {
+                plus[n]=.5*(f[n][c]+alpha*state[n][c]);
+                minus[n]=.5*(f[order-n][c]-alpha*state[order-n][c]);
+            }
+            result[c]=astr::mp_face::polynomial(plus,order)+astr::mp_face::polynomial(minus,order);
+        } else {
+            const Real anchor=(Real(37.)/60)*(f[2][c]+f[3][c])-(Real(2.)/15)*(f[1][c]+f[4][c])+
+                (Real(1.)/60)*(f[0][c]+f[5][c]);
+            result[c]=anchor;
+            if(lower) {
+                result[c]-=(Real(2.)/3)*(f[3][c]-f[1][c])-(Real(1.)/12)*(f[4][c]-f[0][c]);
+                if(left==0)result[c]-=Real(.5)*(f[2][c]-f[0][c]);
+            } else if(upper) {
+                result[c]+=(Real(2.)/3)*(f[4][c]-f[2][c])-(Real(1.)/12)*(f[5][c]-f[1][c]);
+                if(right==0)result[c]+=Real(.5)*(f[5][c]-f[3][c]);
+            }
+        }
+    }
+}
+
 template<bool high_order,bool positivity_faces> __global__ __launch_bounds__(threads)
 void interface_kernel(AstrDeviceView q,AstrDeviceView rho,AstrDeviceView velocity,AstrDeviceView pressure,
     AstrDeviceView temperature,AstrDeviceView metric,AstrDeviceView jac,const int8_t *mask,const int8_t *faces,
@@ -241,6 +291,11 @@ void interface_kernel(AstrDeviceView q,AstrDeviceView rho,AstrDeviceView velocit
         }
         bool shock=true;
         if(mask) shock=astr::shock_interface_active(mask,faces,box.upper,p,axis);
+        if(scheme==7) {
+            Real result[5];swbli_face(q,velocity,pressure,metric,jac,p,axis,box,shock,gamma,result);
+            for(int m=0;m<5;++m)astr::store_value(flux,p[0],p[1],p[2],result[m],m+1);
+            return;
+        }
         bool high_dissipation=false;
         if(critical) {
             int left[3]={p[0],p[1],p[2]},right[3]={p[0],p[1],p[2]};++right[axis];
@@ -375,7 +430,8 @@ int apply_axis(void *handle,int axis,int reconstruction,int characteristic,
     const int low[3],const int high[3],const int first[3],const int last[3],bool high_order,bool faces_only=false)
 {
     if(!handle || axis<0 || axis>2 ||
-       (reconstruction!=-1 && reconstruction!=1 && reconstruction!=2 && reconstruction!=3 && reconstruction!=5) ||
+       (reconstruction!=-1 && reconstruction!=1 && reconstruction!=2 && reconstruction!=3 && reconstruction!=5 &&
+        reconstruction!=7) ||
        (characteristic!=0 && characteristic!=1) || (metric_consistent!=0 && metric_consistent!=1) ||
        !std::isfinite(gamma) || gamma<=Real(1.0) || !std::isfinite(mach) || mach<=Real(0.0) || !std::isfinite(weight) ||
        !low || !high || !first || !last) return ASTR_DEVICE_INVALID_ARGUMENT;
@@ -390,7 +446,8 @@ int apply_axis(void *handle,int axis,int reconstruction,int characteristic,
         if(first_order && (low[a] || high[a])) return ASTR_DEVICE_INVALID_ARGUMENT;
         box.low[a]=low[a];box.high[a]=high[a];box.upper[a]=s.upper[a];box.first[a]=first[a];box.last[a]=last[a];
     }
-    if(!s.fields[ASTR_DEVICE_INTERFACE_FLUX].view.data || ((characteristic || reconstruction==5) && !s.shock_mask))
+    if(!s.fields[ASTR_DEVICE_INTERFACE_FLUX].view.data ||
+       ((characteristic || reconstruction==5 || reconstruction==7) && !s.shock_mask))
         return ASTR_DEVICE_NOT_ALLOCATED;
     if(s.upwind_storage==1) {
         if(characteristic || (reconstruction!=1 && reconstruction!=3)) return ASTR_DEVICE_INVALID_ARGUMENT;

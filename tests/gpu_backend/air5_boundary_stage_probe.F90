@@ -301,7 +301,7 @@ contains
     call check(air5_device_prepare(handle))
     if(compensated/=0)then
       options=air5_device_options(1_c_int,0_c_int,0_c_int,1_c_int,int(preserve,c_int),32_c_int,0_c_int, &
-        1e-9_c_double,1e-13_c_double,0.0_c_double)
+        1e-9_c_double,1e-13_c_double,0.0_c_double,1e-13_c_double)
       call check(air5_chemistry_prepare(handle,options))
     else
       call require(device_state_view(handle,device_air5_carry,view)==device_not_allocated,'unused carry allocated')

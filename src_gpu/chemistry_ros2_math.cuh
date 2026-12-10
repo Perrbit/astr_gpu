@@ -27,7 +27,7 @@ __device__ inline int validate_ros2_candidate(double rho,const double momentum[3
 }
 __device__ inline int ros2_fixed_step(double rho,const double momentum[3],double q5,const double state[6],
     double step,double candidate[6],double estimate[6],bool &retryable,int &rhs_evaluations,
-    int &jacobian_evaluations,int mode,bool source_only,double *compensation=nullptr)
+    int &jacobian_evaluations,int mode,bool source_only,double *compensation=nullptr,bool hold_species=false)
 {
     for(int v=0;v<6;++v) { candidate[v]=state[v];estimate[v]=0; }
     retryable=false;rhs_evaluations=0;jacobian_evaluations=0;
@@ -48,7 +48,7 @@ __device__ inline int ros2_fixed_step(double rho,const double momentum[3],double
     if(status!=ok) return status;
     status=lu_solve_6(lu,pivots,rhs,k1);
     if(status!=ok) return status;
-    for(int v=0;v<6;++v) stage[v]=state[v]+ros2_a21*k1[v];
+    for(int v=0;v<6;++v) stage[v]=hold_species && v<5?state[v]:state[v]+ros2_a21*k1[v];
     status=source_only?instantaneous_source<false>(rho,momentum,q5,stage,stage_source,nullptr,progress,mode):
         instantaneous_source<true>(rho,momentum,q5,stage,stage_source,jacobian,progress,mode);
     rhs_evaluations=2;
@@ -57,6 +57,10 @@ __device__ inline int ros2_fixed_step(double rho,const double momentum[3],double
     status=lu_solve_6(lu,pivots,rhs,k2);
     if(status!=ok) return status;
     for(int v=0;v<6;++v) {
+        if(hold_species && v<5) {
+            if(compensation) carry[v]=compensation[v];
+            continue;
+        }
         candidate[v]=state[v]+ros2_m1*k1[v]+ros2_m2*k2[v];
         if(compensation) {
             candidate[v]=state[v];carry[v]=compensation[v];
@@ -91,7 +95,8 @@ __device__ inline double ros2_weighted_error(const double state[6],const double 
 __device__ inline int ros2_advance(double rho,const double momentum[3],double q5,const double state[6],
     double duration,double initial_step,double rtol,const double atol[6],int max_attempts,
     double final_state[6],double &suggested_step,Ros2Counts &counts,int mode,bool source_only,
-    double *compensation=nullptr,double *history=nullptr,const double *activity_threshold=nullptr,bool *skipped=nullptr)
+    double *compensation=nullptr,double *history=nullptr,const double *activity_threshold=nullptr,bool *skipped=nullptr,
+    bool hold_species=false)
 {
     for(int v=0;v<6;++v) final_state[v]=state[v];
     if(skipped) *skipped=false;
@@ -139,7 +144,7 @@ __device__ inline int ros2_advance(double rho,const double momentum[3],double q5
         if(compensation) for(int v=0;v<6;++v) trial_carry[v]=current_carry[v];
         double candidate[6],estimate[6];bool retryable;int rhs,jac;
         status=ros2_fixed_step(rho,momentum,q5,current,step,candidate,estimate,retryable,rhs,jac,
-                              mode,source_only,compensation?trial_carry:nullptr);
+                              mode,source_only,compensation?trial_carry:nullptr,hold_species);
         counts.rhs+=rhs;counts.jacobian+=jac;
         if(status==ok) {
             const double error=ros2_weighted_error(current,candidate,estimate,rtol,atol);

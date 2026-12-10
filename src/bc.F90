@@ -2897,7 +2897,8 @@ module bc
       call mixlayerinflow
     elseif(trim(flowtype)=='channel') then
       call channelinflow
-    elseif(trim(flowtype)=='bl'.or.trim(flowtype)=='swbli'.or.trim(flowtype)=='1dflame') then
+    elseif(trim(flowtype)=='bl'.or.trim(flowtype)=='swbli'.or.trim(flowtype)=='swbli_prescribed'.or. &
+      trim(flowtype)=='1dflame') then
       call profileinflow
     else
       call freestreaminflow

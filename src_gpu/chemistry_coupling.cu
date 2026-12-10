@@ -65,6 +65,7 @@ __global__ void half_step_kernel(AstrDeviceView q,AstrDeviceView rho,AstrDeviceV
     AstrDeviceView tv,AstrDeviceView p,AstrDeviceView y,AstrDeviceView carry,AstrDeviceView history,
     ChemistryBox box,double duration,AstrAir5ChemistryOptions options,bool collect_flag,AstrAir5ChemistryReport *report)
 {
+    using namespace astr::air5;
     const size_t id=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;
     if(id>=box.count) return;
     const int i=id%box.size[0]+box.first[0],j=(id/box.size[0])%box.size[1]+box.first[1];
@@ -74,13 +75,31 @@ __global__ void half_step_kernel(AstrDeviceView q,AstrDeviceView rho,AstrDeviceV
     for(int c=0;c<6;++c) {
         input[c]=local_q[5+c];
         original_carry[c]=options.compensated?at(carry,i,j,k,6+c):0.;trial_carry[c]=original_carry[c];
-        atol[c]=options.atol_factor*(c<5?local_q[0]:fmax(fabs(input[5]),1.));
+        atol[c]=c<5?options.atol_factor*local_q[0]:options.ev_atol_factor*fmax(fabs(input[5]),1.);
     }
-    if(options.history_enabled) trial_history=at(history,i,j,k);
-    astr::air5::Ros2Counts counts;bool skipped;
-    int status=astr::air5::ros2_advance(local_q[0],local_q+1,local_q[4],input,duration,duration,
-        options.rtol,atol,200000,final_state,suggested,counts,options.source_mode,options.source_only!=0,
-        options.compensated?trial_carry:nullptr,options.history_enabled?&trial_history:nullptr,&options.activity_threshold,&skipped);
+    ActivityBranch branch=activity_full;
+    int status=ok;
+    const bool local=options.local_activity[0]>0.;
+    if(local)
+        status=local_activity_branch(local_q[0],local_q+1,local_q[4],input,duration,
+            options.local_activity[0],options.local_activity[1],branch);
+    const bool use_history=options.history_enabled && branch==activity_full;
+    Ros2Counts counts;
+    bool skipped=branch==activity_skip;
+    if(status==ok && branch==activity_skip) {
+        for(int c=0;c<6;++c) {
+            if(options.compensated && !astr::air5::finite(original_carry[c])) status=nonfinite;
+            final_state[c]=input[c];
+        }
+    } else if(status==ok) {
+        if(use_history) trial_history=at(history,i,j,k);
+        const bool vibration_only=branch==activity_vibration;
+        status=ros2_advance(local_q[0],local_q+1,local_q[4],input,duration,duration,
+            options.rtol,atol,200000,final_state,suggested,counts,vibration_only?vt_only:options.source_mode,
+            options.source_only!=0,options.compensated?trial_carry:nullptr,use_history?&trial_history:nullptr,
+            &options.activity_threshold,&skipped,vibration_only);
+    }
+    if(local) ++counts.rhs;
     if(status!=0) {
         record_failure(report,i,j,k,status,1,local_q,original_carry,options.compensated!=0);
         return;
@@ -95,11 +114,12 @@ __global__ void half_step_kernel(AstrDeviceView q,AstrDeviceView rho,AstrDeviceV
         record_failure(report,i,j,k,status,2,local_q,original_carry,options.compensated!=0);
         return;
     }
-    for(int c=0;c<6;++c) {
+    const int write_from=branch==activity_skip?6:(branch==activity_vibration?5:0);
+    for(int c=write_from;c<6;++c) {
         at(q,i,j,k,6+c)=final_state[c];
         if(options.compensated) at(carry,i,j,k,6+c)=trial_carry[c];
     }
-    if(options.history_enabled) at(history,i,j,k)=trial_history;
+    if(use_history) at(history,i,j,k)=trial_history;
     at(rho,i,j,k)=density;at(t,i,j,k)=temperature;at(tv,i,j,k)=vibration;at(p,i,j,k)=pressure;
     for(int c=0;c<3;++c) at(vel,i,j,k,c+1)=velocity[c];
     for(int c=0;c<5;++c) at(y,i,j,k,c+1)=fractions[c];
@@ -117,6 +137,7 @@ __global__ void half_step_kernel(AstrDeviceView q,AstrDeviceView rho,AstrDeviceV
         minimum_bits(report->minimum_bits+2,vibration);
         maximum_bits(report->maximum_bits,temperature);maximum_bits(report->maximum_bits+1,vibration);
         if(skipped) atomicAdd(reinterpret_cast<unsigned long long *>(&report->skipped),1ULL);
+        if(branch==activity_vibration) atomicAdd(reinterpret_cast<unsigned long long *>(&report->vibration_only),1ULL);
     }
 }
 }

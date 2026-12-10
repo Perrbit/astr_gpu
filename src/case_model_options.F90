@@ -4,8 +4,8 @@ module case_model_options
   implicit none
   private
   public :: reset_model_options,read_model_group,publish_model_options,get_case_option
-  public :: write_model_option_receipt
-  integer,parameter :: count=32,token_length=1024
+  public :: write_model_option_receipt,apply_ode_tolerances,apply_local_activity
+  integer,parameter :: count=37,token_length=1024
   real(real64),parameter :: unset=-huge(0.0_real64)
   character(40),parameter :: keys(count)=[character(40) :: &
     'profile_inflow_mode','wall_blowing_mode','nscbc_farfield_mode','high_order_wall_mode', &
@@ -15,7 +15,8 @@ module case_model_options
     'shuosher_shock_x','gpu_precision_mode','gpu_mixed_candidate','gpu_mp_positivity', &
     'source_mode','chemistry_tolerance','filter_mode','convection_limiter','diffusion_limiter', &
     'top_mode','top_tau','compensation','compensation_restart','step_history', &
-    'low_activity_threshold','source_evaluation']
+    'low_activity_threshold','source_evaluation','ode_rtol','ode_atol_y','ode_atol_ev_factor', &
+    'local_activity_threshold','local_vt_threshold']
   character(48),parameter :: retired(count)=[character(48) :: &
     'ASTR_PROFILE_INFLOW_MODE','ASTR_WALL_BLOWING_MODE','ASTR_NSCBC_FARFIELD_MODE','ASTR_HIGH_ORDER_WALL_MODE', &
     'ASTR_CONSERVATIVE_BOUNDARY_FILE','ASTR_NSCBC_FARFIELD_RHO','ASTR_NSCBC_FARFIELD_U','ASTR_NSCBC_FARFIELD_V', &
@@ -26,7 +27,7 @@ module case_model_options
     'ASTR_AIR5_SOURCE_MODE','ASTR_AIR5_CHEMISTRY_TOLERANCE','ASTR_AIR5_FILTER_MODE', &
     'ASTR_AIR5_CONVECTION_LIMITER','ASTR_AIR5_DIFFUSION_LIMITER','ASTR_AIR5_TOP_MODE','ASTR_AIR5_TOP_TAU', &
     'ASTR_AIR5_COMPENSATION','ASTR_AIR5_COMPENSATION_RESTART','ASTR_AIR5_STEP_HISTORY', &
-    'ASTR_AIR5_LOW_ACTIVITY','ASTR_AIR5_SOURCE_EVALUATION']
+    'ASTR_AIR5_LOW_ACTIVITY','ASTR_AIR5_SOURCE_EVALUATION','','','','','']
   character(token_length),save :: tokens(count)=''
   character(64) :: profile_inflow_mode='',wall_blowing_mode='',nscbc_farfield_mode='',high_order_wall_mode=''
   character(token_length) :: conservative_boundary_file=''
@@ -37,6 +38,8 @@ module case_model_options
   real(real64) :: nscbc_farfield_t=unset,nscbc_farfield_shock_x=unset,nscbc_farfield_shock_angle_deg=unset
   real(real64) :: perfect_gas_prandtl=unset,sutherland_temperature_k=unset,channel_force_fixed=unset
   real(real64) :: shuosher_shock_x=unset,top_tau=unset,low_activity_threshold=unset
+  real(real64) :: ode_rtol=unset,ode_atol_y=unset,ode_atol_ev_factor=unset
+  real(real64) :: local_activity_threshold=unset,local_vt_threshold=unset
 contains
   subroutine reset_model_options()
     tokens=''
@@ -48,6 +51,8 @@ contains
     nscbc_farfield_t=unset;nscbc_farfield_shock_x=unset;nscbc_farfield_shock_angle_deg=unset
     perfect_gas_prandtl=unset;sutherland_temperature_k=unset;channel_force_fixed=unset
     shuosher_shock_x=unset;top_tau=unset;low_activity_threshold=unset
+    ode_rtol=unset;ode_atol_y=unset;ode_atol_ev_factor=unset
+    local_activity_threshold=unset;local_vt_threshold=unset
   end subroutine
 
   subroutine read_model_group(unit,group,status,message)
@@ -62,7 +67,8 @@ contains
     namelist /initial_conditions/ shuosher_shock_x
     namelist /precision_options/ gpu_precision_mode,gpu_mixed_candidate,gpu_mp_positivity
     namelist /chemistry/ source_mode,chemistry_tolerance,filter_mode,convection_limiter,diffusion_limiter, &
-      top_mode,top_tau,compensation,compensation_restart,step_history,low_activity_threshold,source_evaluation
+      top_mode,top_tau,compensation,compensation_restart,step_history,low_activity_threshold,source_evaluation, &
+      ode_rtol,ode_atol_y,ode_atol_ev_factor,local_activity_threshold,local_vt_threshold
     message=''
     select case(group)
     case('boundary_options');read(unit,nml=boundary_options,iostat=status,iomsg=message)
@@ -95,6 +101,8 @@ contains
       call number(27,top_tau)
       tokens(28:30)=[character(token_length) :: compensation,compensation_restart,step_history]
       call number(31,low_activity_threshold);tokens(32)=source_evaluation
+      call number(33,ode_rtol);call number(34,ode_atol_y);call number(35,ode_atol_ev_factor)
+      call number(36,local_activity_threshold);call number(37,local_vt_threshold)
       ! No physical value is ever fetched from the process environment.
       do i=1,count
         if(len_trim(retired(i))==0) cycle
@@ -116,6 +124,38 @@ contains
       if(value/=unset) write(tokens(index),'(ES26.17E3)') value
       tokens(index)=adjustl(tokens(index))
     end subroutine
+  end subroutine
+
+  subroutine apply_ode_tolerances(values,ok)
+    real(real64),intent(inout) :: values(:)
+    logical,intent(out) :: ok
+    call apply_chemistry_real_options(values,tokens(33:35),.false.,ok)
+  end subroutine
+
+  subroutine apply_local_activity(values,ok)
+    real(real64),intent(inout) :: values(:)
+    logical,intent(out) :: ok
+    call apply_chemistry_real_options(values,tokens(36:37),.true.,ok)
+  end subroutine
+
+  subroutine apply_chemistry_real_options(values,options,allow_zero,ok)
+    real(real64),intent(inout) :: values(:)
+    character(*),intent(in) :: options(:)
+    logical,intent(in) :: allow_zero
+    logical,intent(out) :: ok
+    integer :: i,status
+    real(real64) :: value
+    ok=.false.
+    do i=1,size(options)
+      if(len_trim(options(i))==0) cycle
+      if(i>size(values)) return
+      read(options(i),*,iostat=status) value
+      if(status/=0) return
+      if(.not.ieee_is_finite(value).or.value<0.0_real64) return
+      if(.not.allow_zero.and.value==0.0_real64) return
+      values(i)=value
+    enddo
+    ok=.true.
   end subroutine
 
   subroutine get_case_option(name,value,length,status)

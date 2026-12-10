@@ -4,6 +4,10 @@
 #include "single_temperature_thermochemistry.cuh"
 #include "single_temperature_contact_projection.cuh"
 #include "single_temperature_rk_density.cuh"
+#include "mp_face_reconstruction.cuh"
+#include "single_temperature_swbli.cuh"
+#include "shock_sensor.h"
+#include "shock_sensor_internal.cuh"
 #include <cmath>
 #include <cstdio>
 
@@ -108,6 +112,45 @@ __global__ void convective_faces(ConvectiveFields f,AstrDeviceView faces,Extent 
         at(faces,x[0],x[1],x[2],c)=stencil.value(f,x,axis,c);
 }
 
+struct MpFaceStencil {
+    int order;
+    double u[8],alpha=0.;
+    __device__ MpFaceStencil(ConvectiveFields f,int x[3],int axis,int degree):order(degree)
+    {
+        const int left=x[axis];
+        for(int s=0;s<=order;++s) {
+            x[axis]=left+s-(order-1)/2;
+            u[s]=at(f.velocity,x[0],x[1],x[2],axis+1);
+            alpha=fmax(alpha,fabs(u[s])+at(f.sound,x[0],x[1],x[2]));
+        }
+        x[axis]=left;
+    }
+    __device__ double value(ConvectiveFields f,int x[3],int axis,int c) const
+    {
+        const int left=x[axis];
+        double plus[7],minus[7];
+        for(int s=0;s<=order;++s) {
+            x[axis]=left+s-(order-1)/2;
+            const double flux=euler_flux(f,x,axis,c,u[s]);
+            const double dissipation=alpha*at(f.q,x[0],x[1],x[2],c);
+            if(s<order)plus[s]=.5*(flux+dissipation);
+            if(s>0)minus[order-s]=.5*(flux-dissipation);
+        }
+        x[axis]=left;
+        if(order==1)return plus[0]+minus[0];
+        return astr::mp_face::polynomial(plus,order)+astr::mp_face::polynomial(minus,order);
+    }
+};
+
+__global__ void mp7_convective_faces(ConvectiveFields f,AstrDeviceView faces,Extent size,size_t count,int axis)
+{
+    const size_t id=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;
+    if(id>=count)return;
+    int x[3];index(id,size,x);
+    const MpFaceStencil stencil(f,x,axis,7);
+    for(int c=1;c<=num_conserved;++c)at(faces,x[0],x[1],x[2],c)=stencil.value(f,x,axis,c);
+}
+
 __global__ void rk_combine(AstrDeviceView q,AstrDeviceView save,AstrDeviceView base,
     Extent size,size_t count,double a)
 {
@@ -141,12 +184,14 @@ __global__ void physical_euler_faces(ConvectiveFields f,AstrDeviceView face,Exte
     }
 }
 
+template<bool Swbli>
 __global__ void low_residual(AstrDeviceView base,AstrDeviceView face,Extent size,size_t count,int axis,double scale,
-    EndCells ends)
+    EndCells ends,SwbliEnds fixed)
 {
     const size_t id=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;
     if(id>=count)return;
     int x[3];index(id,size,x);
+    if(Swbli&&prescribed_node(x,size.n,fixed))return;
     int prev[]={x[0],x[1],x[2]};--prev[axis];
     if(half_cell(axis,x[0],size.n[0]-1,ends))scale*=2.;
     for(int c=1;c<=num_conserved;++c)at(base,x[0],x[1],x[2],c)+=
@@ -282,13 +327,72 @@ __device__ bool limit_addition(const double l[],const double r[],double delta[],
     return weight<1.;
 }
 
-template<bool Diffusion>
+template<bool Convective>
+__device__ double swbli_centered_face(ConvectiveFields f,AstrDeviceView flux,int x[3],int axis,int c,int last,
+    SwbliEnds ends)
+{
+    const int left=x[axis];
+    const bool lower=ends.lower[axis]&&left<=1,upper=ends.upper[axis]&&left>=last-2;
+    const int first=lower?0:upper?last-5:left-2;
+    double v[6];
+    for(int r=0;r<6;++r) {
+        x[axis]=first+r;
+        v[r]=Convective?euler_flux(f,x,axis,c,at(f.velocity,x[0],x[1],x[2],axis+1)):
+            at(flux,x[0],x[1],x[2],c);
+    }
+    x[axis]=left;
+    const double anchor=(37./60.)*(v[2]+v[3])-(2./15.)*(v[1]+v[4])+(1./60.)*(v[0]+v[5]);
+    if(lower) {
+        const double d2=(2./3.)*(v[3]-v[1])-(1./12.)*(v[4]-v[0]);
+        return left==1?anchor-d2:anchor-d2-.5*(v[2]-v[0]);
+    }
+    if(upper) {
+        const double d0=(2./3.)*(v[4]-v[2])-(1./12.)*(v[5]-v[1]);
+        return left==last-2?anchor+d0:anchor+d0+.5*(v[5]-v[3]);
+    }
+    return anchor;
+}
+
+// Bound rounding by the terms actually evaluated, including one-sided
+// increments, not by the magnitude remaining after cancellation.
+__device__ double swbli_diffusion_roundoff_scale(AstrDeviceView flux,const int x[3],int axis,int last,SwbliEnds ends)
+{
+    const int face=x[axis];
+    const bool lower=ends.lower[axis]&&face<=1,upper=ends.upper[axis]&&face>=last-2;
+    const int first=lower?0:upper?last-5:face-2;
+    double w[]={1./60.,2./15.,37./60.,37./60.,2./15.,1./60.};
+    if(lower) {
+        w[0]+=1./12.;w[1]+=2./3.;w[3]+=2./3.;w[4]+=1./12.;
+        if(face==0) {w[0]+=.5;w[2]+=.5;}
+    } else if(upper) {
+        w[1]+=1./12.;w[2]+=2./3.;w[4]+=2./3.;w[5]+=1./12.;
+        if(face==last-1) {w[3]+=.5;w[5]+=.5;}
+    }
+    double result=0.;int p[]={x[0],x[1],x[2]};
+    for(int n=0;n<6;++n) {
+        p[axis]=first+n;
+        for(int c=6;c<=num_conserved;++c)result+=w[n]*fabs(at(flux,p[0],p[1],p[2],c));
+    }
+    return result;
+}
+
+template<bool Diffusion,bool Swbli=false>
 __global__ void limited_faces(ConvectiveFields f,AstrDeviceView base,AstrDeviceView face,AstrDeviceView diffusive,
-    Extent size,size_t count,int axis,double scale,EndCells ends,int *failure)
+    Extent size,size_t count,int axis,double scale,EndCells ends,SwbliEnds fixed,const int8_t *mask,int *failure)
 {
     const size_t id=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;
     if(id>=count)return;
     int x[3];index(id,size,x);
+    const int upper[]={size.n[0]-1+(axis==0),size.n[1]-1+(axis==1),size.n[2]-1+(axis==2)};
+    int order=1;
+    const bool shock=Swbli&&astr::shock_interface_active(mask,nullptr,upper,x,axis);
+    if(shock) {
+        const int left=fixed.lower[axis]?x[axis]:3;
+        const int right=fixed.upper[axis]?upper[axis]-1-x[axis]:3;
+        const int depth=min(3,min(left,right));
+        order=1+2*depth;
+    }
+    const MpFaceStencil mp(f,x,axis,order);
     const FaceStencil<false> low(f,x,axis);const FaceStencil<true> high(f,x,axis);
     int xp[]={x[0],x[1],x[2]};++xp[axis];
     double l[num_conserved],r[num_conserved],delta[num_conserved],lsum=0.,rsum=0.;
@@ -297,12 +401,14 @@ __global__ void limited_faces(ConvectiveFields f,AstrDeviceView base,AstrDeviceV
         l[c]=at(base,x[0],x[1],x[2],c+1);r[c]=at(base,xp[0],xp[1],xp[2],c+1);
         if(left_half)l[c]*=.5;
         if(right_half)r[c]*=.5;
-        delta[c]=scale*(high.value(f,x,axis,c+1)-low.value(f,x,axis,c+1));
+        const double flux=Swbli?(shock?(order>1?mp.value(f,x,axis,c+1):low.value(f,x,axis,c+1)):
+            swbli_centered_face<true>(f,{},x,axis,c+1,upper[axis],fixed)):high.value(f,x,axis,c+1);
+        delta[c]=scale*(flux-low.value(f,x,axis,c+1));
         if(!isfinite(delta[c])) {atomicMax(failure,static_cast<int>(nonfinite));return;}
         if(c>=5) {lsum+=l[c];rsum+=r[c];}
     }
-    const double upper=nextafter(fmin(l[0],lsum),0.),lower=-nextafter(fmin(r[0],rsum),0.);
-    const double mass=fmin(upper,fmax(lower,delta[0]));
+    const double mass_upper=nextafter(fmin(l[0],lsum),0.),mass_lower=-nextafter(fmin(r[0],rsum),0.);
+    const double mass=fmin(mass_upper,fmax(mass_lower,delta[0]));
     if(mass!=delta[0]) {
 #ifdef ASTR_ST4_COUNTS
         atomicAdd(st4_limiter+0,1ULL);
@@ -327,11 +433,13 @@ __global__ void limited_faces(ConvectiveFields f,AstrDeviceView base,AstrDeviceV
 #endif
     if(Diffusion) {
         double core[num_conserved]{},species[num_conserved]{};
-        for(int c=1;c<5;++c)core[c]=scale*diffusive_face(diffusive,x,axis,c);
+        for(int c=1;c<5;++c)core[c]=scale*(Swbli?swbli_centered_face<false>(f,diffusive,x,axis,c,upper[axis],fixed):
+            diffusive_face(diffusive,x,axis,c));
         // Same factor on the nodal reconstruction of J_s and h_s*J_s.
         // Do not replace the reconstruction of the product by a product
         // of face averages, which would change the 643e operator.
-        for(int c=4;c<num_conserved;++c)species[c]=scale*diffusive_face(diffusive,x,axis,c+1);
+        for(int c=4;c<num_conserved;++c)species[c]=scale*(Swbli?swbli_centered_face<false>(f,diffusive,x,axis,c+1,upper[axis],fixed):
+            diffusive_face(diffusive,x,axis,c+1));
         for(int c=1;c<num_conserved;++c)if(!isfinite(core[c])||!isfinite(species[c])) {
             atomicMax(failure,static_cast<int>(invalid_transport));return;
         }
@@ -349,10 +457,17 @@ __global__ void limited_faces(ConvectiveFields f,AstrDeviceView base,AstrDeviceV
         at(face,x[0],x[1],x[2],c+1)=value;
         if(c>=5) {sum+=value;magnitude+=fabs(value);}
     }
-    if(fabs(sum-correction[0])>128.*DBL_EPSILON*magnitude&&
-        atomicMax(failure,static_cast<int>(invalid_composition))==ok)
-        printf("ASTR_SINGLE_TEMPERATURE face closure axis=%d i=%d j=%d k=%d residual=%.17e magnitude=%.17e\n",
-            axis,x[0],x[1],x[2],sum-correction[0],magnitude);
+    const double residual=sum-correction[0];
+    if(fabs(residual)>128.*DBL_EPSILON*magnitude) {
+        if(Swbli&&Diffusion) {
+            const double bound=scale*swbli_diffusion_roundoff_scale(diffusive,x,axis,upper[axis],fixed);
+            magnitude+=bound;
+        }
+        if((!isfinite(magnitude)||fabs(residual)>128.*DBL_EPSILON*magnitude)&&
+            atomicMax(failure,static_cast<int>(invalid_composition))==ok)
+            printf("ASTR_SINGLE_TEMPERATURE face closure axis=%d i=%d j=%d k=%d residual=%.17e magnitude=%.17e\n",
+                axis,x[0],x[1],x[2],residual,magnitude);
+    }
 }
 
 __global__ void physical_diffusive_faces(AstrDeviceView base,AstrDeviceView face,AstrDeviceView diffusive,
@@ -387,12 +502,17 @@ __global__ void physical_diffusive_faces(AstrDeviceView base,AstrDeviceView face
         for(int c=1;c<=num_conserved;++c)at(face,size.n[0]-1,j,k,c)=0.;
 }
 
+template<bool Swbli>
 __global__ void average_impulses(AstrDeviceView base,AstrDeviceView face,AstrDeviceView candidate,
-    Extent size,size_t count,int axis,EndCells ends)
+    Extent size,size_t count,int axis,EndCells ends,SwbliEnds fixed)
 {
     const size_t id=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;
     if(id>=count)return;
     int x[3];index(id,size,x);
+    if(Swbli&&prescribed_node(x,size.n,fixed)) {
+        if(axis==0)for(int c=1;c<=num_conserved;++c)at(candidate,x[0],x[1],x[2],c)=at(base,x[0],x[1],x[2],c);
+        return;
+    }
     int prev[]={x[0],x[1],x[2]};--prev[axis];
     const double volume=half_cell(axis,x[0],size.n[0]-1,ends)?2.:1.;
     for(int c=1;c<=num_conserved;++c) {
@@ -446,6 +566,31 @@ int refresh_transported_state(void *handle,const int ends[2],const double *targe
 }
 }
 
+extern "C" int astr_single_temperature_swbli_refresh(void *handle,const int ends[4],double wall_temperature,int *state_status)
+{
+    const auto &s=*static_cast<State *>(handle);
+    int status=astr_single_temperature_swbli_boundaries(handle,ends,wall_temperature);if(status)return status;
+    status=stage_check(handle,state_status,"SWBLI physical boundaries");if(status||*state_status)return status;
+    for(int d=0;d<3;++d) {
+        status=astr_device_exchange_axis(handle,ASTR_DEVICE_Q,d,0);if(status)return status;
+    }
+    const int first[]={-s.halo,-s.halo,-s.halo};
+    const int last[]={s.upper[0]+s.halo,s.upper[1]+s.halo,s.upper[2]+s.halo};
+    status=astr_single_temperature_refresh(handle,first,last);if(status)return status;
+    return stage_check(handle,state_status,"SWBLI state refresh");
+}
+
+int swbli_mask(void *handle,const double inverse_spacing[3],const int ends[4],SwbliEnds fixed,double threshold)
+{
+    int status=astr_single_temperature_swbli_gradients(handle,inverse_spacing,ends);if(status)return status;
+    status=astr_device_shock_prepare(handle);if(status)return status;
+    status=astr_device_shock_raw(handle,fixed.lower,fixed.upper);if(status)return status;
+    for(int d=0;d<3;++d) {
+        status=astr_device_exchange_axis(handle,ASTR_DEVICE_SHOCK_SENSOR,d,0);if(status)return status;
+    }
+    return astr_device_shock_expand(handle,fixed.lower,fixed.upper,threshold);
+}
+
 static int cfl_rates(void *handle,const double inverse_spacing[3],EndCells ends,double rates[3])
 {
     if(!handle||!rates||!inverse_spacing)return ASTR_DEVICE_INVALID_ARGUMENT;
@@ -488,13 +633,14 @@ extern "C" int astr_single_temperature_open_cfl_rates(void *handle,const double 
     return cfl_rates(handle,inverse_spacing,{ends[0]!=0,ends[1]!=0},rates);
 }
 
-extern "C" int astr_single_temperature_convective_faces(void *handle,int axis,int sixth_order)
+extern "C" int astr_single_temperature_convective_faces(void *handle,int axis,int reconstruction)
 {
-    if(!handle||axis<0||axis>2||(sixth_order!=0&&sixth_order!=1))return ASTR_DEVICE_INVALID_ARGUMENT;
+    if(!handle||axis<0||axis>2||(reconstruction!=0&&reconstruction!=1&&reconstruction!=7))
+        return ASTR_DEVICE_INVALID_ARGUMENT;
     auto &s=*static_cast<State *>(handle);
     const auto f=convection_fields(s);
     if(!f.sound.data)return ASTR_DEVICE_NOT_ALLOCATED;
-    if(s.upper[axis]<1||s.halo<(sixth_order?2:1))return ASTR_DEVICE_INVALID_ARGUMENT;
+    if(s.upper[axis]<1||s.halo<(reconstruction==7?3:reconstruction==1?2:1))return ASTR_DEVICE_INVALID_ARGUMENT;
     auto &faces=s.fields[ASTR_DEVICE_INTERFACE_FLUX];
     if(!faces.view.data) {
         const int status=astr::allocate_field(faces,s.upper,1,4,num_conserved);
@@ -503,15 +649,18 @@ extern "C" int astr_single_temperature_convective_faces(void *handle,int axis,in
     Extent size{{s.upper[0]+1,s.upper[1]+1,s.upper[2]+1}};
     --size.n[axis];
     const size_t count=static_cast<size_t>(size.n[0])*size.n[1]*size.n[2];
-    if(sixth_order)
+    if(reconstruction==7)
+        mp7_convective_faces<<<(count+threads-1)/threads,threads,0,s.stream>>>(f,faces.view,size,count,axis);
+    else if(reconstruction==1)
         convective_faces<true><<<(count+threads-1)/threads,threads,0,s.stream>>>(f,faces.view,size,count,axis);
     else
         convective_faces<false><<<(count+threads-1)/threads,threads,0,s.stream>>>(f,faces.view,size,count,axis);
     return astr::finish_launch(s);
 }
 
+template<bool Swbli=false>
 static int rk_transport(void *handle,const double inverse_spacing[3],double dt,int *state_status,bool diffusion,
-    const int ends[2],const double *targets)
+    const int ends[2],const double *targets,const int *swbli_faces=nullptr,double wall_temperature=0.,double shock_threshold=0.)
 {
     if(!handle||!inverse_spacing||!state_status||!(dt>0.)||!std::isfinite(dt))
         return ASTR_DEVICE_INVALID_ARGUMENT;
@@ -531,12 +680,20 @@ static int rk_transport(void *handle,const double inverse_spacing[3],double dt,i
     const Extent size{{s.upper[0]+1,s.upper[1]+1,s.upper[2]+1}};
     const size_t count=static_cast<size_t>(size.n[0])*size.n[1]*size.n[2],blocks=(count+threads-1)/threads;
     const EndCells open{ends[0]!=0,ends[1]!=0};
+    const SwbliEnds fixed=Swbli?swbli_ends(swbli_faces):SwbliEnds{};
+    const auto refresh=[&]() {
+        return Swbli?astr_single_temperature_swbli_refresh(handle,swbli_faces,wall_temperature,state_status):
+            refresh_transported_state(handle,ends,targets,state_status);
+    };
     const size_t end_blocks=(static_cast<size_t>(size.n[1])*size.n[2]+threads-1)/threads;
     constexpr double a[]={0.,.75,1./3.},b[]={1.,.25,2./3.};
     copy_physical<<<blocks,threads,0,s.stream>>>(f.q,save,size,count);
     status=astr::finish_launch(s);if(status)return status;
     for(int rk=0;rk<3;++rk) {
-        status=refresh_transported_state(handle,ends,targets,state_status);if(status||*state_status)return status;
+        status=refresh();if(status||*state_status)return status;
+        if(Swbli) {
+            status=swbli_mask(handle,inverse_spacing,swbli_faces,fixed,shock_threshold);if(status)return status;
+        }
         rk_combine<<<blocks,threads,0,s.stream>>>(f.q,save,base,size,count,a[rk]);
         status=astr::finish_launch(s);if(status)return status;
         for(int d=0;d<3;++d) {
@@ -546,8 +703,8 @@ static int rk_transport(void *handle,const double inverse_spacing[3],double dt,i
                 status=astr::finish_launch(s);if(status)return status;
             }
             status=astr_single_temperature_exchange_faces(handle,d);if(status)return status;
-            low_residual<<<blocks,threads,0,s.stream>>>(base,s.fields[ASTR_DEVICE_INTERFACE_FLUX].view,
-                size,count,d,b[rk]*dt*inverse_spacing[d],open);
+            low_residual<Swbli><<<blocks,threads,0,s.stream>>>(base,s.fields[ASTR_DEVICE_INTERFACE_FLUX].view,
+                size,count,d,b[rk]*dt*inverse_spacing[d],open,fixed);
             status=astr::finish_launch(s);if(status)return status;
         }
         validate_cells<false><<<blocks,threads,0,s.stream>>>(base,temp,size,count,s.fluid_failure);
@@ -569,14 +726,17 @@ static int rk_transport(void *handle,const double inverse_spacing[3],double dt,i
             if(reset!=cudaSuccess)return static_cast<int>(reset);
 #endif
             if(diffusion) {
-                status=astr_single_temperature_diffusive_nodes(handle,inverse_spacing,d);if(status)return status;
+                status=Swbli?astr_single_temperature_swbli_diffusive_nodes(handle,inverse_spacing,d,swbli_faces):
+                    astr_single_temperature_diffusive_nodes(handle,inverse_spacing,d);
+                if(status)return status;
                 status=stage_check(handle,state_status,"nodal diffusion",rk+1,d);if(status||*state_status)return status;
                 status=astr_device_exchange_axis(handle,ASTR_DEVICE_SINGLE_TEMPERATURE_DIFFUSIVE_FLUX,d,0);if(status)return status;
-                limited_faces<true><<<(faces+threads-1)/threads,threads,0,s.stream>>>(f,base,face,
-                    s.fields[ASTR_DEVICE_SINGLE_TEMPERATURE_DIFFUSIVE_FLUX].view,face_size,faces,d,scale,open,s.fluid_failure);
+                limited_faces<true,Swbli><<<(faces+threads-1)/threads,threads,0,s.stream>>>(f,base,face,
+                    s.fields[ASTR_DEVICE_SINGLE_TEMPERATURE_DIFFUSIVE_FLUX].view,face_size,faces,d,scale,open,fixed,
+                    s.shock_mask,s.fluid_failure);
             } else {
                 limited_faces<false><<<(faces+threads-1)/threads,threads,0,s.stream>>>(f,base,face,{},
-                    face_size,faces,d,scale,open,s.fluid_failure);
+                    face_size,faces,d,scale,open,{},nullptr,s.fluid_failure);
             }
             status=astr::finish_launch(s);if(status)return status;
             status=stage_check(handle,state_status,"interior face limitation",rk+1,d);if(status||*state_status)return status;
@@ -592,7 +752,7 @@ static int rk_transport(void *handle,const double inverse_spacing[3],double dt,i
                 status=astr::finish_launch(s);if(status)return status;
             }
             status=astr_single_temperature_exchange_faces(handle,d);if(status)return status;
-            average_impulses<<<blocks,threads,0,s.stream>>>(base,face,rhs,size,count,d,open);
+            average_impulses<Swbli><<<blocks,threads,0,s.stream>>>(base,face,rhs,size,count,d,open,fixed);
             status=astr::finish_launch(s);if(status)return status;
         }
         validate_cells<true><<<blocks,threads,0,s.stream>>>(rhs,temp,size,count,s.fluid_failure);
@@ -601,7 +761,7 @@ static int rk_transport(void *handle,const double inverse_spacing[3],double dt,i
         copy_physical<<<blocks,threads,0,s.stream>>>(rhs,f.q,size,count);
         status=astr::finish_launch(s);if(status)return status;
     }
-    return refresh_transported_state(handle,ends,targets,state_status);
+    return refresh();
 }
 
 extern "C" int astr_single_temperature_rk_convection(void *handle,const double inverse_spacing[3],double dt,int *state_status)
@@ -628,7 +788,8 @@ extern "C" int astr_single_temperature_rk_transport_open(void *handle,const doub
 }
 
 static int strang_step(void *handle,const double inverse_spacing[3],double dt,double initial_chemistry_step,
-    double rtol,const double *atol_mass_fraction,int max_attempts,int *state_status,const int ends[2],const double *targets)
+    double rtol,const double *atol_mass_fraction,int max_attempts,int *state_status,const int ends[2],const double *targets,
+    double activity_threshold)
 {
     if(!handle||!inverse_spacing||!atol_mass_fraction||!state_status||!(dt>0.)||!std::isfinite(dt))
         return ASTR_DEVICE_INVALID_ARGUMENT;
@@ -638,7 +799,8 @@ static int strang_step(void *handle,const double inverse_spacing[3],double dt,do
     int status=astr_single_temperature_refresh(handle,origin,s.upper);if(status)return status;
     status=stage_check(handle,state_status,"initial chemistry state");if(status||*state_status)return status;
     for(int half=0;half<2;++half) {
-        status=astr_single_temperature_advance(handle,origin,s.upper,.5*dt,initial_chemistry_step,rtol,atol_mass_fraction,max_attempts);
+        status=astr_single_temperature_advance(handle,origin,s.upper,.5*dt,initial_chemistry_step,rtol,atol_mass_fraction,
+            max_attempts,activity_threshold);
         if(status)return status;
         status=stage_check(handle,state_status,half==0?"first chemistry half":"second chemistry half");
         if(status||*state_status)return status;
@@ -651,17 +813,42 @@ static int strang_step(void *handle,const double inverse_spacing[3],double dt,do
 }
 
 extern "C" int astr_single_temperature_strang_step(void *handle,const double inverse_spacing[3],double dt,
-    double initial_chemistry_step,double rtol,const double *atol_mass_fraction,int max_attempts,int *state_status)
+    double initial_chemistry_step,double rtol,const double *atol_mass_fraction,int max_attempts,int *state_status,
+    double activity_threshold)
 {
     const int ends[]={0,0};
     return strang_step(handle,inverse_spacing,dt,initial_chemistry_step,rtol,atol_mass_fraction,max_attempts,
-        state_status,ends,nullptr);
+        state_status,ends,nullptr,activity_threshold);
 }
 
 extern "C" int astr_single_temperature_strang_open_step(void *handle,const double inverse_spacing[3],double dt,
     double initial_chemistry_step,double rtol,const double *atol_mass_fraction,int max_attempts,
-    const int ends[2],const double *targets,int *state_status)
+    const int ends[2],const double *targets,int *state_status,double activity_threshold)
 {
     return strang_step(handle,inverse_spacing,dt,initial_chemistry_step,rtol,atol_mass_fraction,max_attempts,
-        state_status,ends,targets);
+        state_status,ends,targets,activity_threshold);
+}
+
+extern "C" int astr_single_temperature_swbli_step(void *handle,const double inverse_spacing[3],double dt,double rtol,
+    const double *atol,int max_attempts,double activity_threshold,const int ends[4],double wall_temperature,
+    double shock_threshold,int *state_status)
+{
+    if(!handle||!ends||!state_status||!(dt>0.)||!std::isfinite(dt))return ASTR_DEVICE_INVALID_ARGUMENT;
+    const auto &s=*static_cast<State *>(handle);
+    const int first[]={ends[0],ends[2],0};
+    const int last[]={s.upper[0]-ends[1],s.upper[1]-ends[3],s.upper[2]};
+    int status=astr_single_temperature_swbli_refresh(handle,ends,wall_temperature,state_status);
+    if(status||*state_status)return status;
+    for(int half=0;half<2;++half) {
+        status=astr_single_temperature_advance(handle,first,last,.5*dt,.5*dt,rtol,atol,max_attempts,activity_threshold);
+        if(status)return status;
+        status=stage_check(handle,state_status,half==0?"SWBLI first chemistry half":"SWBLI second chemistry half");
+        if(status||*state_status)return status;
+        if(half==0) {
+            const int open[]={0,0};
+            status=rk_transport<true>(handle,inverse_spacing,dt,state_status,true,open,nullptr,ends,wall_temperature,shock_threshold);
+            if(status||*state_status)return status;
+        }
+    }
+    return astr_single_temperature_swbli_refresh(handle,ends,wall_temperature,state_status);
 }

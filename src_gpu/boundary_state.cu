@@ -1558,6 +1558,41 @@ extern "C" int astr_device_farfield51_upper_basic(void *parent,Real c2,Real c6)
     return extrapolate_basic(parent,1,1,c2,c6,false);
 }
 
+namespace {
+__global__ void prescribed_incident_top(AstrDeviceView target,AstrDeviceView q,AstrDeviceView rho,
+    AstrDeviceView velocity,AstrDeviceView pressure,AstrDeviceView temperature,AstrDeviceView rhs,
+    int nx,int j,int inlet,size_t count,Real c2,Real c6,int *failure)
+{
+    const size_t id=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;
+    if(id>=count)return;
+    const int i=id%nx,k=id/nx;
+    if(i<inlet)return;
+    const Real den=at(target,i,0,k,1);
+    Real kinetic=0.;
+    for(int c=2;c<=4;++c) {
+        const Real m=at(target,i,0,k,c);
+        at(velocity,i,j,k,c-1)=m/den;kinetic+=m*m;
+    }
+    const Real p=(at(target,i,0,k,5)-Real(.5)*kinetic/den)/c6,t=p*c2/den;
+    if(!(den>0.&&p>0.&&t>0.&&isfinite(den)&&isfinite(p)&&isfinite(t))) {atomicCAS(failure,0,1);return;}
+    at(rho,i,j,k)=den;at(pressure,i,j,k)=p;at(temperature,i,j,k)=t;
+    for(int c=1;c<=5;++c) {at(q,i,j,k,c)=at(target,i,0,k,c);at(rhs,i,j,k,c)=0.;}
+}
+}
+
+extern "C" int astr_device_swbli_prescribed_top(void *parent,int inlet,Real c2,Real c6)
+{
+    auto &s=*static_cast<astr::State *>(parent);
+    const auto target=s.nscbc_top_target.view;
+    if(!target.data)return ASTR_DEVICE_NOT_ALLOCATED;
+    const int nx=s.upper[0]+1;
+    const size_t count=static_cast<size_t>(nx)*(s.upper[2]+1);
+    prescribed_incident_top<<<(count+255)/256,256,0,s.stream>>>(target,s.fields[ASTR_DEVICE_Q].view,
+        s.fields[ASTR_DEVICE_RHO].view,s.fields[ASTR_DEVICE_VELOCITY].view,s.fields[ASTR_DEVICE_PRESSURE].view,
+        s.fields[ASTR_DEVICE_TEMPERATURE].view,s.fields[ASTR_DEVICE_RHS].view,nx,s.upper[1],inlet,count,c2,c6,s.fluid_failure);
+    return astr::finish_launch(s);
+}
+
 extern "C" int astr_device_outflow21_x_basic(void *parent,Real mach,Real c2,Real c6,Real pressure_target)
 {
     if(!parent || !(mach>Real(0.0))) return ASTR_DEVICE_INVALID_ARGUMENT;

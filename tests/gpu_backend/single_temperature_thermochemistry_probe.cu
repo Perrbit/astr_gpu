@@ -18,7 +18,6 @@ constexpr int output_width=rates_offset+num_reactions;
 constexpr int output_width=rates_offset;
 #endif
 constexpr int advance_input_width=9+2*num_species,advance_diagnostics=16;
-constexpr int advance_output_width=2*(advance_diagnostics+num_species);
 constexpr int reactor_probe_attempt_limit=120000;
 constexpr int trace_input_width=5+num_species+data::num_conserved;
 constexpr int trace_output_width=2*data::num_conserved;
@@ -48,31 +47,36 @@ __global__ void evaluate(int n,const double *input,double *output,int *status)
 }
 
 template<int block_size>
-__device__ int advance_model(const double *q,double *out)
+__device__ int advance_model(const double *q,double *out,int diagnostics,double threshold)
 {
     const double *z=q+6,*options=z+num_species;
     Ros2Counts counts;
+    Ros2Workspace workspace;
     out[0]=q[5];
     const int status=ros2_advance<block_size>(q[0],q+1,q[4],z,options[0],options[1],options[2],options+3,
         reactor_probe_attempt_limit,
-        out[0],out+advance_diagnostics,out[1],counts);
+        out[0],out+diagnostics,out[1],counts,workspace,threshold);
     out[2]=counts.accepted;out[3]=counts.rejected;out[4]=counts.source;out[5]=counts.jacobian;
     out[6]=counts.state_rejected;out[7]=counts.elapsed;
     out[8]=counts.last_state_rejection;out[9]=counts.terminal_closure;
     out[10]=counts.first_negative_species;out[11]=counts.first_negative_phase;
     out[12]=counts.first_negative_value;out[13]=counts.first_negative_step;
     out[14]=counts.projected;out[15]=counts.max_projection_error;
+    if(diagnostics>advance_diagnostics) {
+        out[16]=counts.skipped;
+        out[17]=counts.max_projection_mass_fraction;
+    }
     return status;
 }
 
-__global__ void advance(int n,const double *input,double *output,int *status)
+__global__ void advance(int n,const double *input,double *output,int *status,int diagnostics,double threshold)
 {
     const int i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i>=n)return;
     const double *q=input+advance_input_width*i;
-    double *out=output+advance_output_width*i;
-    status[2*i]=advance_model<num_active>(q,out);
-    status[2*i+1]=advance_model<num_species>(q,out+advance_diagnostics+num_species);
+    double *out=output+2*(diagnostics+num_species)*i;
+    status[2*i]=advance_model<num_active>(q,out,diagnostics,threshold);
+    status[2*i+1]=advance_model<num_species>(q,out+diagnostics+num_species,diagnostics,threshold);
 }
 
 __global__ void boundary_traces(int n,const double *input,double *output,int *status)
@@ -105,7 +109,15 @@ void check(cudaError_t result)
 
 int main(int argc,char **argv)
 {
-    const bool integrate=argc==4&&std::strcmp(argv[3],"advance")==0;
+    const bool extended=argc==5&&std::strcmp(argv[3],"activity")==0;
+    const bool integrate=extended||(argc==4&&std::strcmp(argv[3],"advance")==0);
+    double threshold=0.;
+    if(extended) {
+        char *end;
+        threshold=std::strtod(argv[4],&end);
+        if(end==argv[4]||*end!='\0'||!std::isfinite(threshold)||threshold<0.) return 2;
+    }
+    const int diagnostics=advance_diagnostics+2*int(extended);
     const bool traces=argc==4&&std::strcmp(argv[3],"boundary-trace")==0;
     const bool density=argc==4&&std::strcmp(argv[3],"rk-density")==0;
     if(argc!=3&&!integrate&&!traces&&!density)return 2;
@@ -118,7 +130,7 @@ int main(int argc,char **argv)
     int n=0;
     if(std::fread(&n,sizeof(n),1,f)!=1||n<=0) return 2;
     std::vector<double> input(size_t(n)*(integrate?advance_input_width:traces?trace_input_width:input_width));
-    std::vector<double> output(size_t(n)*(integrate?advance_output_width:traces?trace_output_width:density?2:output_width));
+    std::vector<double> output(size_t(n)*(integrate?2*(diagnostics+num_species):traces?trace_output_width:density?2:output_width));
     std::vector<int> statuses(integrate||traces?2*size_t(n):size_t(n));
     if(std::fread(input.data(),sizeof(double),input.size(),f)!=input.size()||std::fclose(f)!=0) return 2;
     double *xd,*od;int *sd;
@@ -127,7 +139,7 @@ int main(int argc,char **argv)
     check(cudaMalloc(&sd,statuses.size()*sizeof(int)));
     check(cudaMemcpy(xd,input.data(),input.size()*sizeof(double),cudaMemcpyHostToDevice));
     check(cudaMemset(od,0,output.size()*sizeof(double)));
-    if(integrate) advance<<<(n+127)/128,128>>>(n,xd,od,sd);
+    if(integrate) advance<<<(n+127)/128,128>>>(n,xd,od,sd,diagnostics,threshold);
     else if(traces) boundary_traces<<<(n+127)/128,128>>>(n,xd,od,sd);
     else if(density) rk_density<<<(n+127)/128,128>>>(n,xd,od,sd);
     else evaluate<<<(n+127)/128,128>>>(n,xd,od,sd);

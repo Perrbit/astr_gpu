@@ -11,7 +11,7 @@ module chemistry_coupling_gpu
   use chemistry_ros2_gpu, only: air5_ros2_advance_gpu
   use chemistry_source_gpu, only: set_air5_source_only_gpu
   use chemistry_flow_runtime, only: configure_air5_source_mode,air5_active_source_mode, &
-    air5_symmetric_species_convection,air5_chemistry_rtol,air5_chemistry_atol_factor, &
+    air5_symmetric_species_convection,air5_chemistry_rtol,air5_chemistry_atol_factor,air5_chemistry_ev_atol_factor, &
     air5_history_enabled,air5_step_history,air5_activity_threshold
   implicit none
   private
@@ -28,7 +28,7 @@ module chemistry_coupling_gpu
   logical, save :: source_only=.false.
   logical, save :: specialized_dispatch=.false.
   integer, save :: chemistry_block_size=128
-  real(real64), device, save :: chemistry_rtol_d,chemistry_atol_factor_d
+  real(real64), device, save :: chemistry_rtol_d,chemistry_atol_factor_d,chemistry_ev_atol_factor_d
   real(real64), device, save :: activity_threshold_d
   logical, device, save :: history_enabled_d
   real(real64), device, allocatable, save, public :: air5_step_history_d(:,:,:)
@@ -42,6 +42,7 @@ contains
     use commvar, only: im,jm,km
     chemistry_rtol_d=air5_chemistry_rtol
     chemistry_atol_factor_d=air5_chemistry_atol_factor
+    chemistry_ev_atol_factor_d=air5_chemistry_ev_atol_factor
     activity_threshold_d=air5_activity_threshold
     history_enabled_d=air5_history_enabled
     if(air5_history_enabled) then

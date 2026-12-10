@@ -88,7 +88,10 @@ __global__ void point_reference(const double *input,AstrAir5ChemistryOptions opt
     if(id>=cells) return;
     input+=18*id;out+=point_words*id;
     double final_state[6],carry[6],atol[6],history=input[17],suggested;
-    for(int c=0;c<6;++c) {carry[c]=input[11+c];atol[c]=options.atol_factor*(c<5?input[0]:fmax(fabs(input[10]),1.));}
+    for(int c=0;c<6;++c) {
+        carry[c]=input[11+c];
+        atol[c]=c<5?options.atol_factor*input[0]:options.ev_atol_factor*fmax(fabs(input[10]),1.);
+    }
     astr::air5::Ros2Counts counts;bool skipped;
     const int status=astr::air5::ros2_advance(input[0],input+1,input[4],input+5,duration,duration,
         options.rtol,atol,200000,final_state,suggested,counts,options.source_mode,options.source_only!=0,
@@ -122,7 +125,7 @@ int main(int argc,char **argv)
     check(cudaMemcpy(id,nodal.data(),nodal.size()*sizeof(double),cudaMemcpyHostToDevice));
     std::vector<double> primary_q,primary_c,primary_h;
     for(int test=0;test<8;++test) {
-        AstrAir5ChemistryOptions options{1,1,0,1,1,32,test==0?0:1,1.e-9,1.e-13,0.};
+        AstrAir5ChemistryOptions options{1,1,0,1,1,32,test==0?0:1,1.e-9,1.e-13,0.,1.e-13};
         const int collect=test!=2;
         if(test==3) {options.compensated=0;options.history_enabled=0;options.source_only=0;options.block_size=128;options.preserve_all=0;}
         if(test==4) options.compensated=0;

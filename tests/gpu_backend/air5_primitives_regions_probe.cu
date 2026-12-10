@@ -34,7 +34,7 @@ int main(int argc,char **argv)
     require(std::fread(base,8,11,f)==11,"base data");require(std::fclose(f)==0,"input close");int failure_checks=0,shell_checks=0;
     for(int debug=0;debug<2;++debug)for(int preserve=0;preserve<2;++preserve) {
         void *handle=nullptr;check(astr_device_state_create(0,upper[0],upper[1],upper[2],halo,debug,&handle));check(astr_device_air5_prepare(handle));
-        const AstrAir5ChemistryOptions options{1,1,0,1,preserve,32,0,1e-9,1e-13,0.};check(astr_device_air5_chemistry_prepare(handle,&options));
+        const AstrAir5ChemistryOptions options{1,1,0,1,preserve,32,0,1e-9,1e-13,0.,1.e-13};check(astr_device_air5_chemistry_prepare(handle,&options));
         AstrDeviceView q,carry,history;check(astr_device_state_view(handle,ASTR_DEVICE_Q,&q));
         check(astr_device_state_view(handle,ASTR_DEVICE_AIR5_CARRY,&carry));check(astr_device_state_view(handle,ASTR_DEVICE_AIR5_HISTORY,&history));
         std::vector<double> initial(size(q)),input(size(q)),actual(size(q)),low(size(carry),1e-30),low_after(size(carry)),steps(size(history),1e-7),steps_after(size(history));

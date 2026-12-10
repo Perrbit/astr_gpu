@@ -61,7 +61,7 @@ program air5_chemistry_phase_probe
     collect=test/=3.and.test/=9;packed=test/=1.and.test/=6
     activity=test==4
     options=air5_device_options(1_c_int,1_c_int,0_c_int,0_c_int,1_c_int,32_c_int, &
-      int(modulo(test,2),c_int),1e-9_c_double,1e-13_c_double,0._c_double)
+      int(modulo(test,2),c_int),1e-9_c_double,1e-13_c_double,0._c_double,1e-13_c_double)
     options%specialized_dispatch=merge(1_c_int,0_c_int,specialized)
     if(activity)options%activity_threshold=1e30_c_double
     if(test==5)then

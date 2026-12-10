@@ -117,13 +117,17 @@ contains
     chemistry%history_enabled=merge(1,0,air5_history_enabled)
     chemistry%preserve_all=options%preserve
     chemistry%rtol=air5_chemistry_rtol;chemistry%atol_factor=air5_chemistry_atol_factor
+    chemistry%ev_atol_factor=air5_chemistry_ev_atol_factor
     chemistry%activity_threshold=air5_activity_threshold
+    chemistry%local_activity=air5_local_activity
+    call require(chemistry%activity_threshold==0.0_c_double.or.air5_local_activity(1)==0.0_c_double, &
+      'AIR5 local activity cannot be combined with AP6')
     chemistry%block_size=merge(128,32,env_choice('ASTR_AIR5_CHEMISTRY_BLOCK_SIZE',[character(3)::'128','32'])==0)
     chemistry%specialized_dispatch=env_choice('ASTR_AIR5_CHEMISTRY_DISPATCH',[character(11)::'general','specialized'])
     reports_only=env_choice('ASTR_AIR5_CHEMISTRY_DIAGNOSTICS',[character(12)::'every-step','report-steps'])==1
     options%phase_timing=env_choice('ASTR_AIR5_PHASE_TIMING',['0','1'])==1
     packed=env_choice('ASTR_AIR5_CHEMISTRY_REDUCTIONS',[character(8)::'baseline','packed'])==1
-    activity=chemistry%activity_threshold>0.0_c_double
+    activity=chemistry%activity_threshold>0.0_c_double.or.air5_local_activity(1)>0.0_c_double
     call check(air5_device_prepare(handle),'resident AIR5 fields')
     call check(air5_geometry_prepare(handle),'AIR5 geometry')
     call check(air5_chemistry_prepare(handle,chemistry),'AIR5 chemistry workspace')
@@ -287,8 +291,12 @@ contains
       write(*,'(a,i0,a,5(es12.4,1x),a,4(i0,1x))') 'AIR5_CHEMISTRY half=',half, &
         ' min_rhos/min_T/max_T/min_Tv/max_Tv=',global%minimums(1:2),global%maximums(1), &
         global%minimums(3),global%maximums(2),' max_acc/rej/rhs/jac=',global%max_counts
-      if(activity)write(*,'(a,i0,a,i0,a,i0)') 'AIR5_ACTIVITY half=',half,' skipped_calls=',global%skipped, &
+      if(air5_activity_threshold>0.0_c_double)write(*,'(a,i0,a,i0,a,i0)') &
+        'AIR5_ACTIVITY half=',half,' skipped_calls=',global%skipped, &
         ' total_calls=',global%total
+      if(air5_local_activity(1)>0.0_c_double)write(*,'(a,i0,a,3(1x,i0))') &
+        'AIR5_LOCAL_ACTIVITY half=',half,' full/VT/skip=',global%total-global%vibration_only-global%skipped, &
+        global%vibration_only,global%skipped
     endif
   end subroutine
 

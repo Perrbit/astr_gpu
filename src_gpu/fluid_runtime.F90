@@ -32,9 +32,13 @@ module fluid_runtime
 #ifdef ASTR_FIXED_SINGLE_TEMPERATURE
   use single_temperature_device_state, only: single_temperature_create,single_temperature_refresh,single_temperature_check, &
     single_temperature_cfl_rates,single_temperature_strang_step,single_temperature_refresh_open, &
-    single_temperature_open_cfl_rates,single_temperature_strang_open_step
+    single_temperature_open_cfl_rates,single_temperature_strang_open_step, &
+    single_temperature_swbli_prepare,single_temperature_swbli_refresh,single_temperature_swbli_step
   use single_temperature_runtime, only: configure_single_temperature_spacing,single_temperature_inverse_spacing, &
-    premixed_boundary_enabled,single_temperature_open_ends,single_temperature_open_targets
+    premixed_boundary_enabled,single_temperature_open_ends,single_temperature_open_targets, &
+    configure_single_temperature_ode,single_temperature_ode,single_temperature_activity, &
+    single_temperature_swbli_ends,read_single_temperature_swbli_targets
+  use bc, only: single_temperature_twall=>twall
   use single_temperature_mechanism_data, only: mechanism_species=>num_species,species_names,mechanism_digest
 #endif
 #ifdef ASTR_AIR5_CHEMISTRY
@@ -62,6 +66,7 @@ module fluid_runtime
   integer(c_int),save :: physical_low(3)=0,physical_high(3)=0,axis_types(3)=3,body_first(3)=0,body_last(3)=0
   logical,save :: physical_boundaries=.false.
   logical,save :: upwind_convection=.false.,upwind_sensor=.false.
+  logical,save :: prescribed_swbli=.false.
   logical,save :: mp_positivity=.false.
   logical,save :: profile_mach_pressure=.false.
   logical,save :: x_characteristic_boundaries=.false.
@@ -208,6 +213,7 @@ contains
     character(32) :: sync,value,precision,candidate
 #ifdef ASTR_FIXED_SINGLE_TEMPERATURE
     if(lcomb) then
+      call configure_single_temperature_ode()
       call configure_single_temperature_spacing()
       call create_solver_context(transport_mode,local_rank,sync)
       call check(device_transport_prepare(context,int(MPI_COMM_WORLD,c_int), &
@@ -215,6 +221,15 @@ contains
         int([isize,jsize,ksize],c_int),int(numq,c_int),transport_mode,0_c_int, &
         int(merge(1,0,[lihomo,ljhomo,lkhomo]),c_int)), &
         'prepare single-temperature halo transport')
+      if(trim(flowtype)=='singleswbli')then
+        block
+          real(c_double),allocatable :: inlet(:,:),top(:,:)
+          allocate(inlet(0:jm,numq),top(0:im,numq))
+          call read_single_temperature_swbli_targets(inlet,top)
+          call check(single_temperature_swbli_prepare(context,single_temperature_swbli_ends(),inlet,top), &
+            'upload prescribed single-temperature SWBLI boundary states')
+        end block
+      endif
       if(.not.restore_fixed_state) call upload_single_temperature_state()
       if(lio) then
         write(*,'(a,i0,a,a)') 'ASTR_SINGLE_TEMPERATURE n_species=',num_species,' mechanism=',mechanism_digest
@@ -272,13 +287,18 @@ contains
       return
     endif
 #endif
-    call require((trim(flowtype)=='tgv'.or.trim(flowtype)=='hit'.or.trim(flowtype)=='2dvort'.or. &
+    prescribed_swbli=trim(flowtype)=='swbli_prescribed'
+    call require((trim(flowtype)=='tgv'.or.trim(flowtype)=='hit'.or.trim(flowtype)=='2dvort'.or.prescribed_swbli.or. &
       trim(flowtype)=='sod'.or.trim(flowtype)=='channel'.or.trim(flowtype)=='bl'.or. &
       trim(flowtype)=='openshock'.or.trim(flowtype)=='shuosher'.or.trim(flowtype)=='rti'.or.trim(flowtype)=='ldcavity').and.ndims==3.and.nondimen.and. &
       numq==5.and.num_species==0.and.num_modequ==0.and..not.lcomb.and.trim(turbmode)=='none', &
       'C++ flow requires nonreacting 3D TGV/HIT, vortex, Sod, channel, profile plate, OpenShock, Shu-Osher, RTI or LDC')
     if(trim(flowtype)=='bl') call require(turbinf=='prof'.or.turbinf=='intp', &
       'C++ plate inlet supports profile or existing time-series interpolation')
+    if(prescribed_swbli) call require(lreadgrid.and.all(bctype==[11,50,41,51,1,1]).and.turbinf=='prof'.and. &
+      real_bytes==8.and.conschm=='643e'.and.difschm=='643e'.and.recon_schem==3.and.diffterm.and. &
+      convection_form=='standard'.and.viscous_form=='standard'.and..not.lchardecomp.and..not.lfilter, &
+      'prescribed SWBLI requires a read grid, 11/50/41/51, FP64 643e/643e LLF/MP7 and no main filter')
     x_characteristic_boundaries=all(bctype==[12,22,1,1,1,1])
     high_open=high_order_boundary_enabled
     profile_characteristic_outlet=profile_nonreflecting_corner_enabled()
@@ -332,8 +352,8 @@ contains
     where(physical_low/=0.and.physical_high/=0) axis_types=4
     body_first=int([is,js,ks],c_int);body_last=int([ie,je,ke],c_int)
     if(convection_form=='keep') call validate_keep_wall_geometry()
-    upwind_convection=conschm=='543e'.or.conschm=='743e'
-    upwind_sensor=upwind_convection.and.(lchardecomp.or.recon_schem==5)
+    upwind_convection=conschm=='543e'.or.conschm=='743e'.or.prescribed_swbli
+    upwind_sensor=upwind_convection.and.(lchardecomp.or.recon_schem==5.or.prescribed_swbli)
     call require((conschm=='643e'.or.conschm=='643c'.or.upwind_convection).and.(difschm=='643e'.or.difschm=='643c').and.rkscheme=='rk3'.and. &
       (convection_form=='standard'.or.convection_form=='keep').and. &
       (viscous_form=='standard'.or.viscous_form=='me6_opti').and. &
@@ -428,7 +448,7 @@ contains
       conschm=='643e'.and.difschm=='643e'.and.convection_form=='standard'.and.viscous_form=='standard'.and. &
       .not.compact_filter_selected(conschm,difschm).and..not.lcracon.and..not.evolved_wall.and..not.keep_sbp63_enabled.and. &
       .not.x_characteristic_boundaries.and..not.profile_staged_outlet.and..not.profile_characteristic_outlet.and. &
-      .not.any(bctype==52).and..not.wall_forcing_enabled.and..not.dynamic_inflow_requested_cpp()
+      .not.any(bctype==52).and..not.wall_forcing_enabled.and..not.dynamic_inflow_requested_cpp().and..not.prescribed_swbli
     if(standard_explicit_stage.and.lio) write(*,'(a)') 'ASTR_GPU_CPP stage_q_average=plane'
     filter_components=0
     if(lfilter) then
@@ -631,8 +651,9 @@ contains
     use bc, only: bctype,configure_nscbc_farfield,nscbc_farfield_policy,nscbc_farfield_target_state, &
       nscbc_farfield_sbli_shock_enabled,nscbc_farfield_target_states,profile_nonreflecting_corner_enabled, &
       nscbc_farfield_viscous_source_enabled,NSCBC_FARFIELD_POLICY_NONREFLECTING, &
-      nscbc_farfield_grcbc_enabled,low_order_incident_enabled,nscbc_incident_parameters,weno_grcbc_enabled
-    use nscbc_incident, only: incident_reference
+      nscbc_farfield_grcbc_enabled,low_order_incident_enabled,nscbc_incident_parameters,weno_grcbc_enabled,xrhjump,angshk, &
+      rho_prof,vel_prof,prs_prof
+    use nscbc_incident, only: incident_reference,incident_shock_states
     use commvar, only: ymax
     real(real_kind) :: density,u,v,w,temperature,shock_x
     real(real_kind) :: pre(5),post(5),entry,beta,normal(3),hn,position(3),external(5),face_reference(5)
@@ -640,6 +661,23 @@ contains
     integer :: i,k,s
     logical :: shock,crosses_front
     top_characteristic_boundary=bctype(4)==52
+    if(prescribed_swbli.and.physical_high(2)/=0) then
+      pre(1)=rho_prof(jm)
+      pre(2:4)=pre(1)*vel_prof(jm,:)
+      pre(5)=prs_prof(jm)*const6+0.5_real_kind*sum(pre(2:4)**2)/pre(1)
+      beta=abs(angshk)*acos(-1._real_kind)/180._real_kind
+      call incident_shock_states(pre,gamma,beta,post,s)
+      call check(s,'prescribed SWBLI frozen shock jump')
+      allocate(plane(0:im,0:km,5))
+      do k=0,km
+      do i=0,im
+        plane(i,k,:)=merge(pre,post,x(i,jm,k,1)<xrhjump)
+      enddo
+      enddo
+      call check(nscbc_top_target_upload(context,plane,bytes(size(plane,kind=c_size_t))),'prescribed SWBLI top targets')
+      if(lio) write(*,'(a,2(1x,es16.8))') 'ASTR_CPP_SWBLI prescribed_top pressure_ratio and entry=', &
+        (post(5)-.5_real_kind*sum(post(2:4)**2)/post(1))/(const6*prs_prof(jm)),xrhjump
+    endif
     if(.not.top_characteristic_boundary) return
     call configure_nscbc_farfield()
     top_policy=int(nscbc_farfield_policy,c_int)
@@ -1035,7 +1073,10 @@ contains
     integer :: d
     integer(c_int) :: status
     call check(device_state_upload(context,device_q,q,bytes(size(q,kind=c_size_t))),'single-temperature conserved upload')
-    if(premixed_boundary_enabled) then
+    if(trim(flowtype)=='singleswbli')then
+      call check(single_temperature_swbli_refresh(context,single_temperature_swbli_ends(), &
+        single_temperature_twall(3),status),'single-temperature initial SWBLI boundaries and halos')
+    else if(premixed_boundary_enabled) then
       call check(single_temperature_refresh_open(context,single_temperature_open_ends(), &
         single_temperature_open_targets(),status),'single-temperature initial open halos and thermodynamics')
     else
@@ -1086,15 +1127,21 @@ contains
       block
         real(c_double) :: atol(mechanism_species)
         integer(c_int) :: state_status
-        atol=1.e-17_c_double
+        atol=single_temperature_ode(2)
         host_primitives_current=.false.
-        if(premixed_boundary_enabled) then
+        if(trim(flowtype)=='singleswbli') then
+          call check(single_temperature_swbli_step(context,single_temperature_inverse_spacing,deltat, &
+            single_temperature_ode(1),atol,120000_c_int,single_temperature_activity(1),single_temperature_swbli_ends(), &
+            single_temperature_twall(3),shkcrt,state_status),'single-temperature SWBLI Strang step API')
+        else if(premixed_boundary_enabled) then
           call check(single_temperature_strang_open_step(context,single_temperature_inverse_spacing,deltat, &
-            0.5_c_double*deltat,1.e-6_c_double,atol,120000_c_int,single_temperature_open_ends(), &
-            single_temperature_open_targets(),state_status),'single-temperature open Strang step API')
+            0.5_c_double*deltat,single_temperature_ode(1),atol,120000_c_int,single_temperature_open_ends(), &
+            single_temperature_open_targets(),state_status,single_temperature_activity(1)), &
+            'single-temperature open Strang step API')
         else
           call check(single_temperature_strang_step(context,single_temperature_inverse_spacing,deltat,0.5_c_double*deltat, &
-            1.e-6_c_double,atol,120000_c_int,state_status),'single-temperature Strang step API')
+            single_temperature_ode(1),atol,120000_c_int,state_status,single_temperature_activity(1)), &
+            'single-temperature Strang step API')
         endif
         call check(state_status,'single-temperature Strang step rejected')
       end block
@@ -1203,6 +1250,7 @@ contains
       call snapshot_updated_stage()
 #endif
     enddo
+    if(prescribed_swbli) call check(basic_boundaries(context),'commit prescribed SWBLI physical boundaries')
     if(timing) then
       call check(device_state_synchronize(context),'timing complete RK')
       elapsed=MPI_Wtime()-started-statistics_seconds
@@ -1727,7 +1775,13 @@ contains
         status=zeroextrap_basic(handle,int(a-1,c_int),int(side,c_int),const2,const6)
       case(51)
         status=device_invalid_argument
-        if(face==4) status=farfield51_upper_basic(handle,const2,const6)
+        if(face==4) then
+          if(prescribed_swbli) then
+            status=swbli_prescribed_top(handle,physical_low(1),const2,const6)
+          else
+            status=farfield51_upper_basic(handle,const2,const6)
+          endif
+        endif
       case(52)
         status=merge(0_c_int,device_invalid_argument,face==4)
       case(60)
@@ -1874,7 +1928,7 @@ contains
       if(.not.profile_staged_outlet) status=fluid_rhs_clear(handle)
       do axis=0,2
         if(status/=0) exit
-        status=upwind_axis_cpp(handle,axis,int(recon_schem,c_int),int(merge(1,0,lchardecomp),c_int), &
+        status=upwind_axis_cpp(handle,axis,int(merge(7,recon_schem,prescribed_swbli),c_int),int(merge(1,0,lchardecomp),c_int), &
           gamma,mach,bfacmpld,0_c_int,physical_low,physical_high,body_first,body_last)
       enddo
     elseif(convection_form=='keep') then
@@ -1930,7 +1984,7 @@ contains
       if(status/=0) return
     enddo
     status=shock_expand_cpp(handle,physical_low,physical_high,shkcrt)
-    if(status==0.and.conschm=='743e'.and.difschm=='643c') status=shock_mask_exchange_cpp(handle)
+    if(status==0.and.((conschm=='743e'.and.difschm=='643c').or.prescribed_swbli)) status=shock_mask_exchange_cpp(handle)
 #ifdef ASTR_BUILD_TESTING
     if(status==0) call snapshot_current_sensor(handle)
 #endif

@@ -133,7 +133,7 @@ int main(int argc,char **argv)
         int status=0;
         if(open_strang)
             check(astr_single_temperature_strang_open_step(handle,scalars+1,scalars[0],
-                .5*scalars[0],1.e-6,atol,120000,ends,target,&status),"advance open Strang API");
+                .5*scalars[0],1.e-6,atol,120000,ends,target,&status,0.),"advance open Strang API");
         else if(open_transport)
             check(astr_single_temperature_rk_transport_open(handle,scalars+1,scalars[0],ends,target,&status),
                 "advance open transport API");

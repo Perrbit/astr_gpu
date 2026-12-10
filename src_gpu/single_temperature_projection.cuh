@@ -6,7 +6,7 @@ namespace astr { namespace single_temperature {
 // Minimize the ROS-2 weighted increment to the raw candidate subject to
 // active element totals and nonnegative species. Only called for a negative final candidate.
 static __device__ bool project_final_candidate(const double current[num_species],double candidate[num_species],
-    const double atol[num_species],double rtol,double rho,double &correction)
+    const double atol[num_species],double rtol,double rho,double &correction,double &mass_fraction_change)
 {
     static_assert(num_active<32,"bounded fixed-mechanism face search requires fewer than 32 active species");
     constexpr int count=data::num_invariants;
@@ -90,7 +90,11 @@ static __device__ bool project_final_candidate(const double current[num_species]
         if(optimal&&rank==count)break;
     }
     if(!isfinite(best_score))return false;
-    for(int i=0;i<num_active;++i)candidate[data::active_species[i]]=best[i];
+    mass_fraction_change=0.;
+    for(int i=0;i<num_active;++i) {
+        mass_fraction_change=fmax(mass_fraction_change,fabs(best[i]-raw[i])/rho);
+        candidate[data::active_species[i]]=best[i];
+    }
     correction=sqrt(best_score/num_active);
     return true;
 }

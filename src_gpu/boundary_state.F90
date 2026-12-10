@@ -4,7 +4,7 @@ module boundary_state_cpp
   implicit none
   private
   public :: wall41_basic_state,wall42_basic_state,zeroextrap_basic,symmetry_basic
-  public :: profile_inflow_prepare,profile_inflow_x,farfield51_upper_basic
+  public :: profile_inflow_prepare,profile_inflow_x,farfield51_upper_basic,swbli_prescribed_top
   public :: outflow21_x_basic
   public :: nscbc_outlet_x,nscbc_inlet_x
   public :: nscbc_outlet_prepare,nscbc_outlet_filter
@@ -229,6 +229,12 @@ module boundary_state_cpp
     integer(c_int) function farfield51_upper_basic(parent,c2,c6) bind(C,name='astr_device_farfield51_upper_basic')
       import c_int,c_ptr,c_device_real_kind
       type(c_ptr),value :: parent
+      real(c_device_real_kind),value :: c2,c6
+    end function
+    integer(c_int) function swbli_prescribed_top(parent,inlet,c2,c6) bind(C,name='astr_device_swbli_prescribed_top')
+      import c_ptr,c_int,c_device_real_kind
+      type(c_ptr),value :: parent
+      integer(c_int),value :: inlet
       real(c_device_real_kind),value :: c2,c6
     end function
     integer(c_int) function symmetry_basic(parent,axis,side,c2,c6) bind(C,name='astr_device_symmetry_basic')

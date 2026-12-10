@@ -35,7 +35,7 @@ int main(int argc,char **argv)
     std::fclose(file);
     const int comp=std::atoi(argv[3]);void *handle=nullptr;
     check(astr_device_state_create(0,im,jm,km,halo,0,&handle));check(astr_device_air5_prepare(handle));
-    AstrAir5ChemistryOptions options{comp,0,3,1,1,32,0,1.e-9,1.e-13,0.};
+    AstrAir5ChemistryOptions options{comp,0,3,1,1,32,0,1.e-9,1.e-13,0.,1.e-13};
     check(astr_device_air5_chemistry_prepare(handle,&options));check(astr_device_air5_geometry_prepare(handle));
     check(astr_device_air5_rk_prepare(handle));
     AstrDeviceView q,rhs,saved,jac,metric,carry,origin,origin_carry;

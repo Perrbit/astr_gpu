@@ -22,7 +22,7 @@
     momentum=q_d(i,j,k,air5_idx_momentum_first:air5_idx_momentum_last)
     state=q_d(i,j,k,air5_idx_species_first:air5_idx_ev)
     atol(1:air5_num_species)=chemistry_atol_factor_d*density
-    atol(6)=chemistry_atol_factor_d*max(abs(state(6)),1.0_real64)
+    atol(6)=chemistry_ev_atol_factor_d*max(abs(state(6)),1.0_real64)
     if(history_enabled_d) trial_history=air5_step_history_d(i,j,k)
     if(air5_compensated_d) then
       trial_carry=air5_carry_d(i,j,k,air5_idx_species_first:air5_idx_ev)

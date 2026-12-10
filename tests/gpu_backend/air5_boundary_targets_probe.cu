@@ -58,7 +58,7 @@ int main(int argc,char **argv)
         }
         require(success>=0 && failure>=0,"missing pressure success/failure cases");const double *base=input.data()+32*success;
         void *handle=nullptr;check(astr_device_state_create(device,upper[0],upper[1],upper[2],halo,debug,&handle));
-        check(astr_device_air5_prepare(handle));const AstrAir5ChemistryOptions options{1,0,0,1,1,32,0,1e-9,1e-13,0.};
+        check(astr_device_air5_prepare(handle));const AstrAir5ChemistryOptions options{1,0,0,1,1,32,0,1e-9,1e-13,0.,1.e-13};
         check(astr_device_air5_chemistry_prepare(handle,&options));AstrDeviceView q,carry;
         check(astr_device_state_view(handle,ASTR_DEVICE_Q,&q));check(astr_device_state_view(handle,ASTR_DEVICE_AIR5_CARRY,&carry));
         require(q.element_bytes==8 && carry.element_bytes==8,"AIR5 field precision");
