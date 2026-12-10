@@ -23,8 +23,12 @@ def initial_file(path, gas, digest, cells=CELLS):
     for k, z in enumerate(phase[2]):
         for j, y in enumerate(phase[1]):
             for i, x in enumerate(phase[0]):
-                gas.TPX = (1325. + 30. * np.sin(x), 101325. * (1. + .01 * np.cos(y)),
-                           f"H2:{2. + .1 * np.cos(z)},O2:1,N2:3.76")
+                pressure = 101325. * (1. + .01 * np.cos(y))
+                if gas.name == "air5":
+                    gas.TPY = (4200. + 30. * np.sin(x), pressure,
+                               f"N2:.767,O2:.233,O:{.001 * (1. + .5 * np.cos(z))}")
+                else:
+                    gas.TPX = (1325. + 30. * np.sin(x), pressure, f"H2:{2. + .1 * np.cos(z)},O2:1,N2:3.76")
                 u = np.array([6. + np.sin(y), .5 * np.sin(z), .5 * np.sin(x)])
                 rho = gas.density
                 q[:, k, j, i] = np.r_[rho, rho * u, rho * (gas.int_energy_mass + .5 * (u @ u)), rho * gas.Y]

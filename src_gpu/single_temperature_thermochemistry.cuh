@@ -14,18 +14,55 @@ enum Status { ok, nonfinite, invalid_density, invalid_composition, temperature_o
 struct SpeciesThermo { double energy, cv, enthalpy, h_rt, g_rt; };
 struct MixtureThermo { double energy, cv, gas_density; };
 
-__device__ inline double nasa_cp_over_r(const double *a,double t)
+#ifdef ASTR_SINGLE_TEMPERATURE_NASA9
+__device__ inline const double *nasa9_coefficients(int s,double t)
 {
+    int row=data::nasa9_offsets[s+1]-1;
+    for(;row>data::nasa9_offsets[s] && t<data::nasa9[10*row];--row) {}
+    return data::nasa9+10*row+1;
+}
+#else
+__device__ inline const double *nasa7_coefficients(int s,double t)
+{
+    const double *r=data::nasa7+15*s;
+    return r+1+(t<=r[0]?7:0);
+}
+#endif
+
+__device__ inline double fit_cp_over_r(const double *a,double t)
+{
+#ifdef ASTR_SINGLE_TEMPERATURE_NASA9
+    const double inv=1./t;
+    return (((a[6]*t+a[5])*t+a[4])*t+a[3])*t+a[2]+(a[0]*inv+a[1])*inv;
+#else
     return (((a[4]*t+a[3])*t+a[2])*t+a[1])*t+a[0];
+#endif
+}
+
+__device__ inline double species_cp_over_r(int s,double t)
+{
+#ifdef ASTR_SINGLE_TEMPERATURE_NASA9
+    return fit_cp_over_r(nasa9_coefficients(s,t),t);
+#else
+    return fit_cp_over_r(nasa7_coefficients(s,t),t);
+#endif
 }
 
 __device__ inline SpeciesThermo species_thermo(int s,double t)
 {
-    const double *r=data::nasa7+15*s;
-    const double *a=r+1+(t<=r[0]?7:0);
-    const double cp_rt=nasa_cp_over_r(a,t);
+#ifdef ASTR_SINGLE_TEMPERATURE_NASA9
+    const double *a=nasa9_coefficients(s,t);
+    const double inv=1./t,log_t=log(t);
+    const double h_rt=(((a[6]*.2*t+a[5]*.25)*t+a[4]/3.)*t+a[3]*.5)*t+a[2]
+        +(-a[0]*inv+a[1]*log_t+a[7])*inv;
+    const double s_r=(((a[6]*.25*t+a[5]/3.)*t+a[4]*.5)*t+a[3])*t+a[2]*log_t+a[8]
+        -(a[0]*.5*inv+a[1])*inv;
+#else
+    const double *a=nasa7_coefficients(s,t);
     const double h_rt=(((a[4]*.2*t+a[3]*.25)*t+a[2]/3.)*t+a[1]*.5)*t+a[0]+a[5]/t;
     const double s_r=(((a[4]*.25*t+a[3]/3.)*t+a[2]*.5)*t+a[1])*t+a[0]*log(t)+a[6];
+#endif
+    const double cp_rt=fit_cp_over_r(a,t);
     const double r_s=data::gas_constant/data::molecular_weights[s];
     return {(h_rt-1.)*r_s*t,(cp_rt-1.)*r_s,h_rt*r_s*t,h_rt,h_rt-s_r};
 }
@@ -92,7 +129,7 @@ __device__ inline double concentration_product(const double c[num_species],const
 // Column-major active block; the inert densities, momentum and total energy are fixed.
 template<int jacobian_size>
 __device__ inline int source_at_temperature(double t,const double z[num_species],double source[num_species],
-    double *jacobian)
+    double *jacobian,double *reverse_rates=nullptr)
 {
     static_assert(jacobian_size==0 || jacobian_size==num_active || jacobian_size==num_species,"invalid Jacobian size");
     if(!isfinite(t)||t<data::temperature_bounds[0]||t>data::temperature_bounds[1]) return temperature_out_of_range;
@@ -120,6 +157,7 @@ __device__ inline int source_at_temperature(double t,const double z[num_species]
         const double activation_t=rate[2]/data::gas_constant;
         const double kf=rate[0]*exp(rate[1]*log_t-activation_t/t);
         const double kr=reversible?kf*exp(delta_g-delta_n*log_reference_c):0.;
+        if(reverse_rates) reverse_rates[r]=kr;
         const double forward=kf*concentration_product(c,lhs);
         const double reverse=reversible?kr*concentration_product(c,rhs):0.;
         const double base=forward-reverse,progress=collider*base;

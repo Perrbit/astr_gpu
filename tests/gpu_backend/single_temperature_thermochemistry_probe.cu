@@ -11,7 +11,12 @@ extern "C" void single_temperature_metadata_probe(int counts[4],char digest[64])
 
 namespace {
 using namespace astr::single_temperature;
-constexpr int input_width=6+num_species,output_width=5+3*num_species+num_active*num_active;
+constexpr int input_width=6+num_species, rates_offset=5+3*num_species+num_active*num_active;
+#ifdef ASTR_SINGLE_TEMPERATURE_NASA9
+constexpr int output_width=rates_offset+num_reactions;
+#else
+constexpr int output_width=rates_offset;
+#endif
 constexpr int advance_input_width=9+2*num_species,advance_diagnostics=16;
 constexpr int advance_output_width=2*(advance_diagnostics+num_species);
 constexpr int reactor_probe_attempt_limit=120000;
@@ -31,7 +36,13 @@ __global__ void evaluate(int n,const double *input,double *output,int *status)
         out[0]=t;out[1]=t*prop.gas_density;out[2]=(prop.cv+prop.gas_density)/q[0];
         for(int s=0;s<num_species;++s)out[5+s]=species_thermo(s,t).enthalpy;
         result=mixture_transport(t,out[1],z,out[3],out[4],out+5+num_species);
-        if(!result) result=source_at_temperature<num_active>(t,z,out+5+2*num_species,out+5+3*num_species);
+        if(!result) {
+#ifdef ASTR_SINGLE_TEMPERATURE_NASA9
+            result=source_at_temperature<num_active>(t,z,out+5+2*num_species,out+5+3*num_species,out+rates_offset);
+#else
+            result=source_at_temperature<num_active>(t,z,out+5+2*num_species,out+5+3*num_species);
+#endif
+        }
     }
     status[i]=result;
 }

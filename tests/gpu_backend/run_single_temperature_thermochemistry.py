@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 
+import cantera as ct
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -16,6 +17,16 @@ from generate_single_temperature_mechanism import load_phase
 
 def samples(gas):
     ns = gas.n_species
+    if isinstance(gas.species(0).thermo, ct.Nasa9PolyMultiTempRegion):
+        air = np.zeros(ns)
+        air[[gas.species_index(s) for s in ("O2", "N2")]] = [.233, .767]
+        interior = np.full(ns, 1. / ns)
+        return [(650., 5.e4, air, False), (3300., 2.e5, interior, True),
+                (4500., 1.e5, air, True), (8000., 9.e4, interior, True)] + [
+            (join + offset, 1.e5, interior, False)
+            for join in temperature_joins(gas) for offset in (-.1, .1)
+            if gas.min_temp < join + offset < gas.max_temp
+        ]
     h2, o2, n2 = (gas.species_index(s) for s in ("H2", "O2", "N2"))
     premix = np.zeros(ns)
     premix[[h2, o2, n2]] = [.028, .226, .746]
@@ -34,8 +45,19 @@ def samples(gas):
     ]
 
 
+def temperature_joins(gas):
+    joins = set()
+    for species in gas.species():
+        thermo = species.thermo
+        if isinstance(thermo, ct.Nasa9PolyMultiTempRegion):
+            joins.update(thermo.input_data["temperature-ranges"][1:-1])
+        else:
+            joins.add(thermo.coeffs[0])
+    return sorted(joins)
+
+
 def directional_reference(gas, rho, u_int, t, z, direction, donor, receiver):
-    joins = [species.thermo.coeffs[0] for species in gas.species()]
+    joins = temperature_joins(gas)
     low = max([gas.min_temp] + [join for join in joins if join < t])
     high = min([gas.max_temp] + [join for join in joins if join > t])
     gas.TDY = t, rho, z / rho
@@ -93,7 +115,10 @@ def main():
     ns, na = gas.n_species, len(active)
     velocity = np.array([120., -7., 3.])
     kinetic = .5 * np.dot(velocity, velocity)
-    inputs, expected, directions, source_limits = [], [], [], []
+    nasa9 = "nasa9" in data
+    jacobian_offset = 5 + 3 * ns
+    rates_offset = jacobian_offset + na * na
+    inputs, expected, directions, source_limits, reverse_rates = [], [], [], [], []
     for t, p, y, compare_j in samples(gas):
         gas.TPY = t, p, y
         rho = gas.density
@@ -105,6 +130,8 @@ def main():
                               gas.net_production_rates * gas.molecular_weights])
         turnover = (gas.creation_rates + gas.destruction_rates) * gas.molecular_weights
         source_limits.append(np.maximum(turnover, 1.))
+        if nasa9:
+            reverse_rates.append(gas.reverse_rate_constants)
         if compare_j:
             donor = active[np.argmax(z[active])]
             for receiver in active:
@@ -132,7 +159,7 @@ def main():
         subprocess.run([args.candidate.resolve(), inp, result], check=True)
     with result.open("rb") as stream:
         status = np.fromfile(stream, "<i4", count=len(x))
-        y = np.fromfile(stream, "<f8").reshape(len(x), 5 + 3 * ns + na * na)
+        y = np.fromfile(stream, "<f8").reshape(len(x), rates_offset + (gas.n_reactions if nasa9 else 0))
     np.testing.assert_array_equal(status[:-1], 0)
     assert status[-1] == 3, status
     assert np.isfinite(y[:-1]).all(), "nonfinite property, source or Jacobian in an admissible state"
@@ -145,7 +172,7 @@ def main():
     mass_residual = float(np.max(np.abs(source.sum(axis=1)) / np.maximum(np.abs(source).sum(axis=1), 1.)))
     jvp_errors = {"interior": 0., "one_sided": 0.}
     for i, vector, ref, one_sided in directions:
-        jac = y[i, 5 + 3 * ns:].reshape((na, na), order="F")
+        jac = y[i, jacobian_offset:rates_offset].reshape((na, na), order="F")
         ratio = float(np.max(np.abs(jac @ vector - ref)) / max(np.max(np.abs(ref)), 1.))
         category = "one_sided" if one_sided else "interior"
         jvp_errors[category] = max(jvp_errors[category], ratio)
@@ -153,12 +180,17 @@ def main():
                   property_scaled=primitive_error, source_scaled_by_turnover=source_error,
                   source_mass_relative=mass_residual, jacobian_direction_scaled=jvp_errors,
                   invalid_composition_status=int(status[-1]))
+    if nasa9:
+        kr = np.asarray(reverse_rates)
+        report["reverse_rate_scaled"] = float(np.max(np.abs(y[:-1, rates_offset:] - kr) / np.maximum(np.abs(kr), 1.)))
     if args.probe_output:
         report.update(probe_input=str(args.probe_input.resolve()), probe_output=str(result))
     (out / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report, indent=2))
     assert primitive_error <= 5.e-10, report
     assert source_error <= 5.e-10 and mass_residual <= 5.e-14, report
+    if nasa9:
+        assert report["reverse_rate_scaled"] <= 5.e-10, report
     assert max(jvp_errors.values()) <= 3.e-7, report
 
 

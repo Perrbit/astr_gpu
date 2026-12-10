@@ -68,9 +68,8 @@ __device__ int store_primitives(Fields fields,int i,int j,int k,double rho,const
     double rho_r=0.,rho_cv=0.;
     for(int s=0;s<num_species;++s) {
         const double r=z[s]*(data::gas_constant/data::molecular_weights[s]);
-        const double *record=data::nasa7+15*s;
         rho_r+=r;
-        rho_cv+=r*(nasa_cp_over_r(record+1+(t<=record[0]?7:0),t)-1.);
+        rho_cv+=r*(species_cp_over_r(s,t)-1.);
     }
     const double p=rho_r*t;
     if(!(rho_cv>0.&&p>0.)||!isfinite(p))return nonfinite;

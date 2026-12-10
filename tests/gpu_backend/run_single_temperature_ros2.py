@@ -27,12 +27,23 @@ def main():
     inactive = np.setdiff1d(np.arange(ns), model["active_species"])
     conserved = np.array([[gas.n_atoms(s, e)/gas.molecular_weights[s] for s in range(ns)]
                           for e in range(gas.n_elements)])
-    cases = [(900., 101325., (1.e-6, 2.e-5)),
-             (1350., 101325., (1.e-9, 5.e-6, 2.e-5, 5.e-5, 3.e-4)),
-             (2100., 2.e5, (1.e-6, 5.e-6, 5.e-5))]
+    air5 = gas.name == "air5"
+    if air5:
+        cases = [
+            (4200., 101325., (1.e-8, 1.e-6, 2.e-5), "N2:.767,O2:.233"),
+            (2400., 2.e5, (1.e-8, 1.e-6, 2.e-5), "N2:.73,O2:.19,O:.07,NO:.01"),
+        ]
+    else:
+        premix = "H2:2,O2:1,N2:3.76"
+        cases = [(900., 101325., (1.e-6, 2.e-5), premix),
+                 (1350., 101325., (1.e-9, 5.e-6, 2.e-5, 5.e-5, 3.e-4), premix),
+                 (2100., 2.e5, (1.e-6, 5.e-6, 5.e-5), premix)]
     inputs, references, states = [], [], []
-    for t, p, endpoints in cases:
-        gas.TPX = t, p, "H2:2,O2:1,N2:3.76"
+    for t, p, endpoints, composition in cases:
+        if air5:
+            gas.TPY = t, p, composition
+        else:
+            gas.TPX = t, p, composition
         rho, e, z = gas.density, gas.int_energy_mass, gas.density * gas.Y
         reactor = ct.IdealGasReactor(gas, clone=True)
         net = ct.ReactorNet([reactor])
@@ -90,7 +101,12 @@ def main():
     assert report["full_vs_reduced_temperature_max_k"] <= 2.e-6, report
     assert report["full_vs_reduced_mass_fraction_max"] <= 1.e-9, report
     assert mass <= 128. * np.finfo(float).eps and elements <= 1.e-13 and energy <= 2.e-12, report
-    assert np.any(y[:, :, 3] > 0.), "the test did not exercise local rejection"
+    if air5:
+        oxygen = gas.species_index("O")
+        assert fractions[2, 0, oxygen] > z_initial[2, oxygen] / rho[2], "no oxygen dissociation"
+        assert fractions[-1, 0, oxygen] < z_initial[-1, oxygen] / rho[-1], "no oxygen recombination"
+    else:
+        assert np.any(y[:, :, 3] > 0.), "the test did not exercise local rejection"
     if model["phase"] == "gas_mix":
         idx = states.index((1350., 101325., 1.e-9))
         assert np.all(y[idx, :, 2] == 1.) and np.all(y[idx, :, 3] == 0.)
