@@ -982,14 +982,17 @@ contains
       call require(err==0,comm,'extras memory selection')
       if(use_slabs) then
         err=0
-        if(timed_write) phase_started=MPI_Wtime()
-        if(extras_count>0) call h5dwrite_f(dset,native,extras,mdims1,err, &
-          mem_space_id=mem,file_space_id=space,xfer_prp=independent)
-        if(timed_write) transfer_elapsed=transfer_elapsed+MPI_Wtime()-phase_started
-      else if (writing) then
+        if(extras_count>0) then
+          if(timed_write) phase_started=MPI_Wtime()
+          call h5dwrite_f(dset,native,extras,mdims1,err, &
+            mem_space_id=mem,file_space_id=space,xfer_prp=independent)
+          if(timed_write) transfer_elapsed=transfer_elapsed+MPI_Wtime()-phase_started
+        endif
+      ! Every rank participates in a nonempty collective transfer, even with no local extras.
+      else if (writing.and.total>0) then
         call h5dwrite_f(dset,native,extras,mdims1,err, &
           mem_space_id=mem,file_space_id=space,xfer_prp=xfer)
-      else
+      else if (.not.writing.and.restore_exact.and.total>0) then
         call h5dread_f(dset,native,extras,mdims1,err, &
           mem_space_id=mem,file_space_id=space,xfer_prp=xfer)
       endif
