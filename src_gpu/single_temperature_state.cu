@@ -2,6 +2,9 @@
 #include "single_temperature_state.h"
 #include "single_temperature_open_boundary.cuh"
 #include "single_temperature_ros2.cuh"
+#ifdef ASTR_ST4_COUNTS
+#include <cstdio>
+#endif
 
 namespace {
 using astr::State;
@@ -17,6 +20,14 @@ struct ChemistryStep {
     double duration,initial_step,rtol,atol[num_species];
     int max_attempts;
 };
+#ifdef ASTR_SINGLE_TEMPERATURE_DCU_WORKSPACE
+constexpr int chemistry_threads=32;
+#else
+constexpr int chemistry_threads=128;
+#endif
+#ifdef ASTR_ST4_COUNTS
+__device__ unsigned long long st4_chemistry[4];
+#endif
 
 Fields views(const State &s)
 {
@@ -106,19 +117,31 @@ __global__ void open_ghosts(Fields fields,OpenBoundaryTargets targets,int side,i
 
 __global__ void advance_chemistry(Fields fields,Box box,ChemistryStep options,int *failure)
 {
+#ifdef ASTR_SINGLE_TEMPERATURE_DCU_WORKSPACE
+    __shared__ Ros2Workspace chemistry_workspace[chemistry_threads];
+    Ros2Workspace &workspace=chemistry_workspace[threadIdx.x];
+#else
+    Ros2Workspace workspace;
+#endif
     const size_t id=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;
     if(id>=box.count)return;
     int i,j,k;point(id,box,i,j,k);
     double rho,momentum[3],energy,z[num_species];
     composition(fields,i,j,k,rho,momentum,energy,z);
-    double t=at(fields.temperature,i,j,k),result[num_species],next,atol[num_species];
-    for(int s=0;s<num_species;++s)atol[s]=rho*options.atol[s];
+    double t=at(fields.temperature,i,j,k),next;
+    for(int s=0;s<num_species;++s)workspace.atol[s]=rho*options.atol[s];
     Ros2Counts counts;
     int status=ros2_advance(rho,momentum,energy,z,options.duration,options.initial_step,
-        options.rtol,atol,options.max_attempts,t,result,next,counts);
-    if(status==ok)status=store_primitives(fields,i,j,k,rho,momentum,t,result);
+        options.rtol,workspace.atol,options.max_attempts,t,workspace.result,next,counts,workspace);
+#ifdef ASTR_ST4_COUNTS
+    atomicAdd(st4_chemistry+0,static_cast<unsigned long long>(counts.accepted));
+    atomicAdd(st4_chemistry+1,static_cast<unsigned long long>(counts.rejected));
+    atomicAdd(st4_chemistry+2,static_cast<unsigned long long>(counts.jacobian));
+    atomicAdd(st4_chemistry+3,static_cast<unsigned long long>(counts.projected));
+#endif
+    if(status==ok)status=store_primitives(fields,i,j,k,rho,momentum,t,workspace.result);
     if(status==ok) {
-        for(int s=0;s<num_species;++s)at(fields.q,i,j,k,s+6)=result[s];
+        for(int s=0;s<num_species;++s)at(fields.q,i,j,k,s+6)=workspace.result[s];
     } else atomicMax(failure,status);
 }
 }
@@ -176,8 +199,24 @@ extern "C" int astr_single_temperature_advance(void *handle,const int first[3],c
     for(int i=0;i<num_species;++i)options.atol[i]=atol_mass_fraction[i];
     const auto cleared=cudaMemsetAsync(s.fluid_failure,0,sizeof(int),s.stream);
     if(cleared!=cudaSuccess)return static_cast<int>(cleared);
-    advance_chemistry<<<(box.count+127)/128,128,0,s.stream>>>(views(s),box,options,s.fluid_failure);
+#ifdef ASTR_ST4_COUNTS
+    unsigned long long counters[4]{};
+    const auto reset=cudaMemcpyToSymbolAsync(st4_chemistry,counters,sizeof(counters),0,cudaMemcpyHostToDevice,s.stream);
+    if(reset!=cudaSuccess)return static_cast<int>(reset);
+#endif
+    advance_chemistry<<<(box.count+chemistry_threads-1)/chemistry_threads,chemistry_threads,0,s.stream>>>(
+        views(s),box,options,s.fluid_failure);
+#ifdef ASTR_ST4_COUNTS
+    const int launch=astr::finish_launch(s);if(launch)return launch;
+    const auto read=cudaMemcpyFromSymbolAsync(counters,st4_chemistry,sizeof(counters),0,cudaMemcpyDeviceToHost,s.stream);
+    if(read!=cudaSuccess)return static_cast<int>(read);
+    const auto done=cudaStreamSynchronize(s.stream);
+    if(done!=cudaSuccess)return static_cast<int>(done);
+    std::printf("ASTR_ST4_CHEMISTRY %zu %llu %llu %llu %llu\n",box.count,counters[0],counters[1],counters[2],counters[3]);
+    return 0;
+#else
     return astr::finish_launch(s);
+#endif
 }
 
 extern "C" int astr_single_temperature_check(void *handle,int *state_status)

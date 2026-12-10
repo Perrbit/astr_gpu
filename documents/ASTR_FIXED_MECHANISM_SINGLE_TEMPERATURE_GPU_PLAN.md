@@ -1,6 +1,6 @@
 # ASTR 固定机理单温反应流 GPU 适配计划
 
-状态：本地 CUDA 已接通两套单温机理、周期主循环及 Jachimowski 开放端面。双约束限幅已通过 Jachimowski 矩阵及 ES80 代表接触测试；正式开放火焰短窗、写场与续算已通过。单温 RK 密度写回修订后，40 mm 和 72 mm 火焰已完成两个热时间，域长对照的后半窗燃速相差 `0.116%`。轴向加密对照已启动，同版本计时与 DCU 仍未完成。本计划不改变现有 AIR5 双温或旧 CPU Cantera 路径，也不代替用户授予的构建、算例和 Git 操作范围。
+状态：ST0–ST4 已完成本计划限定的交付。CUDA 支持两套单温机理、周期推进和 Jachimowski 平面火焰；长窗、域长和网格/步长联合对照、输出/续算以及整步性能计时均有实测。DCU 的 Jachimowski 通过同状态算子验证、代表性 pinned MPI 短测、完整场写出及同构建非精确续算；最终探针增量链接与运行见 `130721186`，两卡逐场对照见 `130720834`。不改变 AIR5、旧 CPU Cantera 路径；不验收 DCU device/UCX MPI 或生产规模扩展。
 
 ## 1. 交付目标
 
@@ -76,8 +76,10 @@ CUDA 可独立标记已完成；没有代表性 DCU 数值及 I/O 证据，不�
 
 ### ST0/ST1 本地证据：机理与定容积分
 
+**DCU 同状态算子。** 使用 DTK26.04/GPUFusion、GNU12、`gfx906` 构建（`130601719`），1 DCU/1 rank 作业 `130606888` 运行 Jachimowski 冻结输入。用本地 Cantera 重建参考并逐字节核对输入，9 个合法状态和 42 个 Jacobian 方向检查通过：物性缩放误差 `2.50e-14`，按周转率缩放的源项误差 `1.35e-14`，源项质量闭合残差 `1.79e-16`，中心/单边方向 Jacobian 误差 `9.71e-10 / 1.15e-9`。另一个非法状态返回预期的状态码 `3`。证据目录 `results/fixed_mechanism_single_temperature_st0_20261203/st4_dcu_single_temperature_probe_20261209/` 含二进制输出、比较报告、日志及远程可执行文件和输入的 SHA-256。此项不覆盖 DCU 独立零维长轨迹。
+
 - 使用 Cantera 2.6 的原 XML 和 Cantera 3.2 的转换 YAML 分别取四组同状态数据。两套机理的组分顺序、反应计数和参考压力 `101325 Pa` 一致；归档中的正反向速率及净速率逐值一致，Jachimowski 的 76 个非零逆速率值覆盖这四组状态。ES80 使用显式配对反应，不用 Jachimowski 的逆速率结果代替 ES80。证据为 `cantera26_original_xml.json` 和 `cantera32_converted_yaml.json`；已核对本地 Jachimowski `astr` 不动态链接 Cantera。
-- 同状态热力学、输运的最大缩放差为 `3.35e-14`，按化学正反向周转率缩放的净源项差为 `1.36e-14`。独立方向差分的雅可比对照最大缩放差为 `3.22e-9`，包含内点和可行单边方向。定容化学已有两机理的独立积分对照：温度最大绝对差 `3.49e-3 K`，组分最大绝对差 `3.01e-7`，全块和降维块的质量分数逐值一致，质量闭合最大相对误差为 `2.56e-15`。证据为 `thermochemistry_*_qualified/report.json`、`ros2_*_projection_strict_atol/report.json`，均在 `results/fixed_mechanism_single_temperature_st0_20261203/`。
+- 同状态热力学、输运的最大缩放差为 `3.35e-14`，按化学正反向周转率缩放的净源项差为 `1.36e-14`。独立方向差分的雅可比对照最大缩放差为 `3.22e-9`，包含内点和可行单边方向。定容化学已有两机理的独立积分对照：温度最大绝对差 `3.49e-3 K`，组分最大绝对差 `3.01e-7`，全块和降维块的质量分数逐值一致，质量闭合最大相对误差为 `2.56e-15`。证据为 `thermochemistry_*_qualified/report.json`、`ros2_*_projection_strict_atol/report.json`，均在 `results/fixed_mechanism_single_temperature_st0_20261203/`。Jachimowski 用更新后的 CUDA 探针按原验收容差（`rtol=1e-6, atol_Y=1e-17`）重跑，输入和输出均与冻结结果逐字节一致（`st4_final_cuda_ros2_jachimowski_20261209/`）。另一次将 `rtol` 改为 `3e-9` 而保留 `atol_Y=1e-17`，六个端点触及探针的 120,000 次尝试上限，不属于已通过的容差设置。
 - 补测绝热定容点火延迟：两机理分别用 `1350 K / 101325 Pa` 和 `2100 K / 200000 Pa` 的同一预混来流配比。按温升率最大点定义点火时刻，GPU 用当前生产容差（`rtol=1e-6, atol_Y=1e-17`），参考由 Cantera 独立积分。每组 110 个采样点；在回放的 GPU 和参考状态上统一评估 `dT/dt = −sum(u_s ω_s)/(rho cv)`，峰值附近三点插值。ES80 参考为 `34.74475/2.43654 µs`，Jachimowski 为 `18.89528/1.50902 µs`。GPU 降维与全块的插值点火时刻一致；四组 GPU 对参考差均小于各自峰区采样间隔（约 1.51–34.74 ns），不把亚采样间隔的插值差当作已验证的物理精度。证据：`results/fixed_mechanism_single_temperature_st0_20261203/st1_ignition_delay/report.json` 及对应温升率序列。
 
 ### ST2 当前证据：周期输运与 Strang 整步
@@ -88,7 +90,7 @@ CUDA 可独立标记已完成；没有代表性 DCU 数值及 I/O 证据，不�
 - 冻结化学 `12×8×6` 夹具在 x 分区端点的无限幅首阶段会产生负组分（ES80 `−4.81e-5 kg/m³`，Jachimowski `−6.06e-6 kg/m³`）。受限三阶段更新保持非负，周期全域各守恒分量积分的最大缩放差为 `1.49e-14`，NP=1/2 x/y/z 终态逐值一致。故意放大步长时，各 rank 收到非法低阶基准状态，首阶段未写入权威场。两套机理均验证 device MPI，Jachimowski 另验证 pinned 与双卡 memcheck（零错误）。
 - 643e 扩散接入同一个 SSP-RK3 阶段。摩尔分数梯度驱动混合平均组分扩散，节点通量用代数等价的成对修正保持零净通量；扩散物性每阶段计算一次，单方向节点缓冲复用。面上的组分扩散和同源的节点携焓通量使用同一系数；黏性机械功和热传导单独占用能量预算。不能用面平均焓与面平均扩散通量的乘积替代节点乘积的六阶重构。
 - 节点黏性、热传导、组分和携焓通量对照 Cantera 节点物性与独立组装，最大缩放差 ES80 `3.42e-14`、Jachimowski `4.86e-13`。冻结化学的含零组分夹具接入扩散后，组分保持非负，等体积下的密度加权组分方差低于仅对流对照；双卡 x/y/z 各终态与单卡逐值一致。Strang 整步和显式顺序串接两次化学半步及中间输运整步的结果逐值一致；全域质量、动量、总能量和元素质量最大缩放差 `2.55e-16`。设备 MPI 的整步应用层主机中转为零；Jachimowski pinned 亦通过，双卡 memcheck 零错误。
-- 构建的机理设备常量只定义一次，避免新增算子后重复常量超出链接器容量。旧生成目录须用当前生成器重新生成；两套机理的数值数据和机理摘要不变，节点/零维探针本身不链接 Cantera。
+- 原生 CUDA 在主程序设备库中只定义一份机理常量表。GPUFusion 则在使用该表的编译单元内定义本地设备常量，避开已复现的跨编译单元寻址故障。旧生成目录须用当前生成器重新生成；两套机理的数值数据和机理摘要不变，节点/零维探针本身不链接 Cantera。
 - 证据在本地 `results/fixed_mechanism_single_temperature_st0_20261203/`。对流证据为 `st2_*_convective_faces_*` 和 `st2_*_rk_convection_*`。组件整步以 `st2_es80_strang_device`、`st2_jachimowski_strang_device_v2` 和 `st2_jachimowski_strang_pinned_v2` 为准；该轮使用组件驱动。正式入口证据见下节。
 
 ### ST2 正式周期入口
@@ -98,7 +100,7 @@ CUDA 可独立标记已完成；没有代表性 DCU 数值及 I/O 证据，不�
 - 非精确续算用 `input.output` 的 `exact_restart=f` 和 `restore_directory`，保持 `lrestart=f`。检查点按现有批次保存完整守恒量和时钟，不再依赖初场文件；校验机理、可执行文件、均匀网格间距与 MPI 拓扑，并在 GPU 上重建 halo 和物性。固定步长下同拓扑的结果可以逐值对照，但不把该对照称为精确重启合同。
 - ES80 的 `16×12×10` 本地正式短测通过 NP=1 pinned 和 NP=2（`2×1×1`）device：固定 `dt=2 ns` 连续 4 步与 2+2 步的全部守恒分量逐值相同；自动步长由 `1.0 ns` 增至 `1.1 ns`。三维场和检查点同相位，密度与 8 个质量分数逐值吻合，续算保留归档关联。人为变更 NP=1→2 后恢复被拒绝。证据为 `st2_es80_astr_np1_lineage` 与 `st2_es80_astr_np2_lineage`。
 - Jachimowski 更换生成数据、不改求解器源码，通过同网格 NP=2 device 的相同矩阵，检查 9 个质量分数和归档关联，证据为 `st2_jachimowski_astr_np2_lineage`。正常 `astr` 未链接 Cantera。现有 HDF5 即可通过；初次三维场故障来自归档器按 6 字段分配而打包更多组分，现由归档、打包和 XDMF 共用生成布局。
-- 周期入口和正式 I/O 已有本地证据。接触对照见下节；非周期火焰边界、火焰物理对照、性能与 DCU 验证尚未完成。
+- 周期入口和正式 I/O 已有本地证据。接触对照见下节；开放火焰、计时及 DCU 的后续证据见 ST3 和 ST4。
 
 ### ST2 接触传播：原基线与双约束修订
 
@@ -215,21 +217,23 @@ ES80 使用同样的限幅源码，切换为共享常量格式的 ES80 生成目
 
 **72 mm 域长对照完成。** 保持 `dx=25 µm`、步进与入口不变，出口从 `+32 mm` 移到 `+64 mm`。两组的 33 帧均为同一步同一物理时刻。72 mm 组后半窗拟合燃速 `2.49046 m/s`，比 40 mm 高 `0.116%`；两子窗为 `2.47759` 和 `2.48328 m/s`。两组同一时刻的前缘位置最大相差 `1.17 µm`，终态对齐温差由 `1.78/5.41 K` 变为 `1.88/5.39 K`，不意味着出口附近剖面也相同。72 mm 组最大已采样 CFL `0.470539`，终态质量闭合差 `2.22e-16`。证据：`st3_rk_density_sensitivity_preflight/length72mm/domain_length_summary.json` 与 `domain_length_comparison.json`。同一 40 mm 域的 `dx=16.7 µm` 对照已启动，步长上限 `3.283 ns`。
 
+**轴向加密对照完成。** 40 mm 域从 `dx=25 µm` 加密到约 `16.7 µm`，同时将最大步长由 `4.6 ns` 降到约 `3.283 ns`。94,270 步推进至 `309.456 µs`，最大已采样 CFL `0.470225`，末步最大相对质量闭合差 `2.22e-16`。后半窗燃速为 `2.48794 m/s`，比基准高 `0.0152%`，比 Cantera 参考低 `0.251%`；两个子窗为 `2.49620`、`2.47408 m/s`。末帧按热中点对齐后，平均/最大温差为 `1.61/4.60 K`。该差值是网格与步长的联合敏感性，不给出空间收敛阶或独立时间误差。证据：`st3_rk_density_sensitivity_preflight/spacing16p7um/spacing_comparison_summary.json` 和同目录运行日志。
+
 ### ST4 计时准备：本地平滑周期 CUDA 基线
 
 修订后二进制的复测可通过 `--initial` 复用下述 `48³` 原始初场。复测前检查 FP64 尺寸与机理摘要，记录初场和可执行文件各自的 SHA-256；初场逐字节复用及两种不匹配输入拒绝的证据在 `st4_periodic_rk_reassociate_preflight/report.json`。未在开放火焰占用双卡时启动计时或 Nsight 采样。
 
 [GPUFusion 构建入口](../tests/gpu_backend/build_gpufusion.sh)可在已有七个位置参数之后传入离线生成的机理目录。为不同机理使用各自固定的 `work/build`，保留匹配的对象和模块缓存；该分支调用根 CMake，只构建 `astr`、单温热化学、状态及接触探针。ES80、Jachimowski 和未指定机理三种参数路由已作本地空跑核对（`st4_gpufusion_build_route.json`），不是 DTK 编译或 DCU 执行证据。
 
-代表性 DCU 离线数据已在 `st4_dcu_offline_bundle/` 封存，并复核全部文件的 SHA-256。含两机理各 10 个已验证同状态输入与 CUDA 对照、Jachimowski 的 Strang 组件输入和 `16×12×10` 完整四步/第二步续算输入。探针和正式主程序直接使用二进制或 HDF5 文件，计算阶段不需 Cantera；续算检查点由同一 DCU 二进制在当地生成，数据包不含 CUDA 检查点。仍按本地先验收的顺序，未部署或运行 DCU。
+代表性 DCU 离线数据已在 `st4_dcu_offline_bundle/` 封存，并复核全部文件的 SHA-256。含两机理各 10 个已验证同状态输入与 CUDA 对照、Jachimowski 的 Strang 组件输入和 `16×12×10` 完整四步/第二步续算输入。探针和正式主程序直接使用二进制或 HDF5 文件，计算阶段不需 Cantera；续算检查点由同一 DCU 二进制在当地生成，数据包不含 CUDA 检查点。
 
 正式周期场／续算驱动与周期计时驱动均可用 `--initial` 直接消费冻结的 `flowini3d.h5`，不导入 Cantera。禁止导入 Cantera 时，已核对 `16×12×10` 和 `48³` 两份初场的逐字节复制，拒绝错误网格尺寸、FP32 数据和机理摘要不匹配，复核 DCU 输入包的 21 个文件摘要（`st4_rk_density_offline_preflight/report.json`）。
 
 使用新版 CUDA、冻结 `16×12×10` 初场及双卡 device MPI，在禁止导入 Cantera 的进程内运行两种机理的正式周期程序：固定/自动时钟、全部组分的完整步 HDF5 输出和 `2+2` 非精确续算均通过，连续与恢复终态逐值一致；随后独立按周期唯一节点检查质量、动量、总能量与元素预算，最大缩放漂移为 ES80 `1.78e-15`、Jachimowski `1.03e-15`。证据：`st4_rk_density_frozen_fixture_es80/`、`st4_rk_density_frozen_fixture_jachimowski/`。这组同时运行的短测不进入性能统计。
 
-[同状态复核脚本](../tests/gpu_backend/run_single_temperature_thermochemistry.py)可在本地用 `--probe-input` 和 `--probe-output` 验证平台二进制产物。输入必须与独立参考重建的状态逐字节相同；使用原物性、净源项、方向雅可比与非法状态门槛。已用两机理的 CUDA 冻结产物复核，并验证拒绝错配状态和超过物性门槛的探针值（`st4_offline_thermochemistry_replay_*`、`st4_offline_thermochemistry_guard.json`）。没有在计算节点安装或调用 Cantera，也尚未取得 DCU 产物。
+[同状态复核脚本](../tests/gpu_backend/run_single_temperature_thermochemistry.py)可在本地用 `--probe-input` 和 `--probe-output` 验证平台二进制产物。输入必须与独立参考重建的状态逐字节相同；使用原物性、净源项、方向雅可比与非法状态门槛。已用两机理的 CUDA 冻结产物复核，并验证拒绝错配状态和超过物性门槛的探针值（`st4_offline_thermochemistry_replay_*`、`st4_offline_thermochemistry_guard.json`）。Jachimowski 的 DCU 产物已用同一脚本复核；计算节点不需要 Cantera。
 
-**周期完整步计时。** 使用含密度写回修订的新版 CUDA 二进制与逐字节相同的 `48³` 周期初场，固定 `2 ns`、显式同步，关闭正式场和检查点输出；预热 5 步，计 20 个完整 Strang 步，每档 3 轮。计时矩阵为单卡、双卡 x 主机中转、双卡 x device MPI 和双卡 y device MPI。
+**历史周期完整步计时：密度写回修订后、DCU 工作区调整前。** 使用同一份 `48³` 周期初场，固定 `2 ns`、显式同步，关闭正式场和检查点输出；预热 5 步，计 20 个完整 Strang 步，每档 3 轮。计时矩阵为单卡、双卡 x 主机中转、双卡 x device MPI 和双卡 y device MPI。
 
 | 配置 | 单步均值 ± 样本标准差 (s) | 相对同建单卡加速 | 双卡效率 |
 | --- | ---: | ---: | ---: |
@@ -238,7 +242,36 @@ ES80 使用同样的限幅源码，切换为共享常量格式的 ES80 生成目
 | 双卡 x，设备 MPI | 0.455195 ± 0.000220 | 1.963 | 98.15% |
 | 双卡 y，设备 MPI | 0.455224 ± 0.000294 | 1.963 | 98.14% |
 
-独立 Nsight CUDA/MPI 轨迹每 rank 取 19 个完整周期。device MPI 的 H2D 为 0，D2H 为每步每 rank `665×4 B` 的小状态量，halo 传输为 P2P；主机中转每步每 rank 约 `623.34 MB` H2D 与 D2H，正好对应 5 层设备到主机／主机到设备 halo。device MPI 的平均步时较主机中转低约 `2.25%`。动态设备显存峰值约为主机中转 `89.58 MB`、device MPI `94.42 MB`（不含运行时上下文）。化学核约 `416 ms/步`，占整步主要时间；单次 512 个初始单元采样的 ROS-2 接受、拒绝和雅可比次数见 `chemistry_sample.json`，不外推整场。轨迹分析在 `trace_summary.json`，计时和轨迹在 `st4_periodic_rk_density_cuda/`。这是本地完整步性能证据，不是跨平台加速比或 DCU 验收。
+独立 Nsight CUDA/MPI 轨迹每 rank 取 19 个完整周期。device MPI 的 H2D 为零，D2H 状态量每步每 rank 为 `35×4 B`，halo 走设备间传输；主机中转的 H2D 和 D2H 各约 `32.81 MB/步/rank`（窗口累计约 `623.34 MB/rank`），包含 halo 与界面通量交换。device MPI 的平均步时较主机中转低约 `2.25%`。动态设备显存峰值约为主机中转 `89.58 MB`、device MPI `94.42 MB`（不含运行时上下文）。化学核约 `416 ms/步`，占整步主要时间；512 个初始单元的 ROS-2 接受、拒绝和雅可比次数见 `chemistry_sample.json`，不外推整场。轨迹分析在 `trace_summary.json`，计时和轨迹在 `st4_periodic_rk_density_cuda/`。这是本地完整步性能证据，不是跨平台加速比或 DCU 验收。
+
+**DCU ST4 诊断记录。** cancon 的 4-rank pinned 作业 `130310898` 和单 rank 作业 `130312569` 在旧跨 TU `__constant__` 机理表布局下于 `advance_chemistry` 触发 HSA VMFault。将生成的机理表改为每个 CUDA 编译单元的本地 device-constant 副本后，本地 CUDA 25 步、DCU 单 rank 作业 `130392669`、DCU 4-rank 作业 `130393894` 均完成 25 步。110G 构建作业 `130392062` 成功生成该版本二进制。随后作业 `130408152` 使用同一版本完成 4-rank 场输出和 checkpoint；作业 `130410375` 从其 step24 checkpoint 续算到 step25，4 rank 正常结束。独立记录的 `130396502` 失败是未预创建空 output root，`130407440` 失败是使用旧二进制 checkpoint 的身份不匹配；两者不代表当前 I/O 修复失败。
+
+**DCU I/O 修订。** `rank_extras` 合法为空时，旧恢复路径仍调用 HDF5 collective `h5dread_f`，在 HDF5 1.12.2 上触发 `addr overflow`。初修版（`130405353`）在四卡作业 `130410375` 和两卡作业 `130720834` 验证了单温轻量续算。随后用本地两 rank、零 halo 常规检查点复现了初修版的另一问题：各 rank 的本地 extras 数可能不同，按本地数跳过 collective 可使部分 rank 卡住。最终实现按全局数据量决定 collective 写入；读取只在精确恢复且全局有数据时参与。没有本地数据的 rank 使用空选择，文件布局和 dataset 元数据不变。本地 CUDA 构建下，`checkpoint_state_probe` 的 NP=2、5 分量、`halo=0/1` 写入和精确读回均通过；Jachimowski NP=2 固定/自动步长、场与 `2+2` 轻量续算复测通过。
+
+**DCU 两卡完整步与 I/O 对照。** 作业 `130720834` 复用已验证二进制及 `16×12×10` 周期初场，采用 x 分解、pinned MPI、固定 `dt=2 ns`。连续 4 步与第 2 步非精确恢复后再推进 2 步均到达 `8 ns`；14 个守恒分量逐值相同。两份末步归档的密度、温度、压力和九个质量分数逐值相同，其中密度及质量分数与同相位检查点逐值吻合。末场最大相对组分闭合差 `3.33e-16`，与 CUDA 冻结第四步场的分量缩放最大差 `1.75e-15`（每个分量以 CUDA 场的最大绝对值与 1 的较大者缩放）。日志、输入控制和 HDF5 证据在 `results/fixed_mechanism_single_temperature_st0_20261203/st4_dcu_np2_130720834/`。
+
+**探针增量链接复核。** 作业 `130721186` 复用 DCU 构建目录，将设备状态库的链接依赖声明在探针本身，不在单温静态库内重复解析整套设备状态符号。增量构建后在一张 DCU 上重跑冻结输入，输出与 `130606888` 逐字节一致。日志和摘要在 `st4_dcu_single_temperature_probe_20261209/`。该复核不重跑主程序 I/O；两卡、四卡 I/O 证据来自先前的轻量空 extras 二进制，后续 collective 修订中的局部空选择则由本地 NP=2 探针覆盖。
+
+**完整窗口的化学工作量与保正触发。** [计数驱动](../tests/gpu_backend/run_single_temperature_window_counts.py)用 `ASTR_ST4_COUNTS=ON` 构建的独立 CUDA 二进制（32 线程共享工作区版），读取与正式计时逐字节相同的 `48³` 初场，预热 5 步后记录 20 步（40 ns）。两卡 `16×12×10` 四步诊断前后的 14 个守恒分量逐值相同；正式计时不启用计数。按实际调用计数，含各 rank 重复计算的共享节点或面：
+
+| 配置 | 接受子步 | 拒绝子步 | LU 分解 | 两 rank LU 分解 |
+| --- | ---: | ---: | ---: | ---: |
+| 单卡 | 109,209,988 | 10,137,929 | 119,347,917 | 不适用 |
+| 双卡 x，pinned/device（相同） | 111,431,662 | 10,330,009 | 121,761,671 | 68,263,017 / 53,498,654 |
+| 双卡 y，device | 111,422,699 | 10,344,172 | 121,766,871 | 60,883,425 / 60,883,446 |
+
+按窗口总尝试数计算，拒绝比例约为 `8.5%`。四组窗口中没有观测到化学末态投影、质量截限、对流增量缩小、黏性/热传导增量缩小或组分扩散/携焓增量缩小；每组分别检查约 2,074 万（单卡）或 2,103 万（双卡）次面求值。此计数不把接触投影视为保正限幅，也不替代 ST2 的主动触发测试。按 rank 原始计数与日志见 `results/fixed_mechanism_single_temperature_st0_20261203/st4_window_counts_20261209/window/summary.json` 和同目录各运行日志。
+
+**最终 CUDA 完整步计时。** GPUFusion 保留 32 线程和块内共享 ROS-2 工作区；CUDA 使用 128 线程和线程私有工作区。两者共用同一积分器及接受、拒绝规则。本地两套工作区构建在 `16×12×10`、NP=2 上第四步全部守恒场逐值一致；最终 CUDA 构建另通过固定/自动步长、三维场和同构建 `2+2` 非精确续算。同一 `48³` 冻结初场、预热 5 步、计时 20 步、各 3 轮、无场及检查点输出，以下速度比以最终原生单卡为基线。
+
+| 配置 | CUDA 共享工作区对照（s/步） | 最终原生 CUDA 均值 ± 样本标准差（s/步） | 相对单卡加速 | 双卡效率 |
+| --- | ---: | ---: | ---: | ---: |
+| 单卡 | 1.217250 | 0.888982 ± 0.000602 | 1.000 | 不适用 |
+| 双卡 x，pinned | 0.656681 | 0.470696 ± 0.000127 | 1.889 | 94.43% |
+| 双卡 x，device MPI | 0.649815 | 0.459916 ± 0.000294 | 1.933 | 96.65% |
+| 双卡 y，device MPI | 0.641748 | 0.460074 ± 0.000341 | 1.932 | 96.61% |
+
+相对同口径共享工作区对照，原生版整步缩短 `27.0%–29.2%`。独立 Nsight 轨迹中双卡 x device MPI 的最慢 rank，化学核时间由 `614` 降到 `421 ms/步`，其余 GPU 核合计均约 `37 ms/步`。设备 MPI 仍无流场 H2D 或 D2H，每 rank 每步仅回读 `140 B` 状态数据；pinned 各方向约 `32.81 MB/步/rank` 的主机设备传输不变。每卡动态分配峰值约 `89.58 MB`（pinned）或 `94.42 MB`（device MPI），不含运行时上下文。计时和轨迹证据分别在 `st4_final_cuda_benchmark_20261209/`（共享工作区对照）和 `st4_native_workspace_benchmark_20261209/`（最终原生构建）的 `summary.json`、`trace_summary.json` 和原始运行日志。
 
 以下为此前同输入对照，用于保留版本和测量口径。
 Jachimowski FP64、RTX 4000 Ada、本地固定 `48³` 立方盒、固定步长 `2 ns`、显式同步，关闭正式场、检查点和逐步诊断插桩。同一初场与二进制，预热 5 步后统计 20 个完整 Strang 步的墙钟，每项独立执行 3 轮；每个计时窗口推进 40 ns。

@@ -49,6 +49,14 @@ endif()
 target_link_libraries(astr_device_state PUBLIC MPI::MPI_C MPI::MPI_Fortran)
 
 if(ASTR_SINGLE_TEMPERATURE_MECHANISM_DIR)
+  option(ASTR_ST4_COUNTS "Record fixed single-temperature CUDA diagnostic counts, not for timing" OFF)
+  if(ASTR_ST4_COUNTS)
+    if(NOT ASTR_GPU_CPP_BACKEND STREQUAL "cuda")
+      message(FATAL_ERROR "ASTR_ST4_COUNTS is a local CUDA diagnostic")
+    endif()
+    set_property(SOURCE single_temperature_state.cu single_temperature_convection.cu
+      APPEND PROPERTY COMPILE_DEFINITIONS ASTR_ST4_COUNTS)
+  endif()
   add_library(astr_single_temperature_device STATIC EXCLUDE_FROM_ALL
     single_temperature_mechanism.cu single_temperature_state.cu single_temperature_convection.cu
     single_temperature_diffusion.cu single_temperature_state.F90
@@ -63,5 +71,10 @@ if(ASTR_SINGLE_TEMPERATURE_MECHANISM_DIR)
     "${ASTR_DEVICE_STATE_MODULES}" "${CMAKE_BINARY_DIR}/src" "${CMAKE_SOURCE_DIR}/src")
   target_compile_options(astr_single_temperature_device PRIVATE
     "$<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;${ASTR_AIR5_FP_OPTIONS}>")
+  if(ASTR_GPU_CPP_BACKEND STREQUAL "gpufusion")
+    target_compile_definitions(astr_single_temperature_device PRIVATE ASTR_SINGLE_TEMPERATURE_LOCAL_TABLES)
+    set_property(SOURCE single_temperature_state.cu APPEND PROPERTY
+      COMPILE_DEFINITIONS ASTR_SINGLE_TEMPERATURE_DCU_WORKSPACE)
+  endif()
   add_dependencies(astr_single_temperature_device astr_device_state)
 endif()

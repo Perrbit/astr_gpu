@@ -14,6 +14,17 @@ struct Ros2Counts {
     double max_projection_error=0.;
 };
 
+// GPUFusion/DCU does not reliably execute the large per-thread ROS-2 local
+// arrays emitted for this fixed mechanism. One independent workspace per
+// chemistry thread keeps the same arithmetic while placing the storage in the
+// block's shared memory.
+struct Ros2Workspace {
+    double current[num_species],atol[num_species],result[num_species];
+    double lu[num_species*num_species],k1[num_species],k2[num_species];
+    double work[num_species],source[num_species];
+    int pivot[num_species];
+};
+
 template<int n>
 __device__ inline int lu_factor(double *a,int *pivot)
 {
@@ -48,12 +59,12 @@ __device__ inline void lu_solve(const double *a,const int *pivot,double *x)
 template<int n=num_active>
 __device__ inline int ros2_advance(double rho,const double momentum[3],double total,const double z[num_species],
     double duration,double initial_step,double rtol,const double atol[num_species],int max_attempts,
-    double &temperature,double result[num_species],double &next_step,Ros2Counts &counts)
+    double &temperature,double result[num_species],double &next_step,Ros2Counts &counts,Ros2Workspace &workspace)
 {
     counts=Ros2Counts{};next_step=0.;
     if(!isfinite(duration)||!isfinite(initial_step)||!isfinite(rtol)||duration<=0.||initial_step<=0.||rtol<=0.)
         return invalid_step;
-    double current[num_species],t=0.;
+    double *current=workspace.current,t=0.;
     for(int s=0;s<num_species;++s) {
         if(!isfinite(atol[s])||atol[s]<=0.)return invalid_step;
         current[s]=z[s];
@@ -66,7 +77,8 @@ __device__ inline int ros2_advance(double rho,const double momentum[3],double to
         const double remaining=duration-elapsed;
         step=fmin(step,remaining);
         if(step<=0.||elapsed+step==elapsed)return step_limit;
-        double lu[n*n],k1[n],k2[n],work[num_species],source[num_species];int pivot[n];
+        double *lu=workspace.lu,*k1=workspace.k1,*k2=workspace.k2;
+        double *work=workspace.work,*source=workspace.source;int *pivot=workspace.pivot;
         status=source_at_temperature<n>(t,current,source,lu);
         ++counts.source;++counts.jacobian;
         if(status!=ok)return status;
@@ -87,7 +99,7 @@ __device__ inline int ros2_advance(double rho,const double momentum[3],double to
             status=temperature_from_state(rho,momentum,total,work,t,t_trial);
         }
         if(status==ok) {
-            status=source_at_temperature<0>(t_trial,work,source,nullptr);
+            status=source_at_temperature<0>(t_trial,work,source,workspace.lu);
             ++counts.source;
         }
         if(status==ok) {
@@ -153,5 +165,17 @@ __device__ inline int ros2_advance(double rho,const double momentum[3],double to
     for(int s=0;s<num_species;++s)sum+=current[s];
     counts.terminal_closure=(sum-rho)/rho;
     return step_limit;
+}
+
+// Compatibility overload for standalone component probes. Production kernels
+// pass their block-shared workspace explicitly through the overload above.
+template<int n=num_active>
+__device__ inline int ros2_advance(double rho,const double momentum[3],double total,const double z[num_species],
+    double duration,double initial_step,double rtol,const double atol[num_species],int max_attempts,
+    double &temperature,double result[num_species],double &next_step,Ros2Counts &counts)
+{
+    Ros2Workspace workspace;
+    return ros2_advance<n>(rho,momentum,total,z,duration,initial_step,rtol,atol,max_attempts,
+        temperature,result,next_step,counts,workspace);
 }
 }}

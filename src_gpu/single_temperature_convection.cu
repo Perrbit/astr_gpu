@@ -14,6 +14,9 @@ using namespace astr::single_temperature;
 using astr::single_temperature::data::num_conserved;
 constexpr int threads=128;
 constexpr int base_field=ASTR_DEVICE_AIR5_CONVECTION_BASE;
+#ifdef ASTR_ST4_COUNTS
+__device__ unsigned long long st4_limiter[4];
+#endif
 
 struct Extent { int n[3]; };
 struct Spacing { double inverse[3]; };
@@ -259,7 +262,7 @@ __device__ double diffusive_face(AstrDeviceView flux,int x[3],int axis,int c)
     return (v[0]+v[5])*(1./60.)-(v[1]+v[4])*(2./15.)+(v[2]+v[3])*(37./60.);
 }
 
-__device__ void limit_addition(const double l[],const double r[],double delta[],const double addition[],
+__device__ bool limit_addition(const double l[],const double r[],double delta[],const double addition[],
     const double cold_energy[])
 {
     double lower=0.,upper=1.,weight=1.,trial[num_conserved];
@@ -276,6 +279,7 @@ __device__ void limit_addition(const double l[],const double r[],double delta[],
         weight=lower;
     }
     for(int c=0;c<num_conserved;++c)delta[c]+=weight*addition[c];
+    return weight<1.;
 }
 
 template<bool Diffusion>
@@ -300,6 +304,9 @@ __global__ void limited_faces(ConvectiveFields f,AstrDeviceView base,AstrDeviceV
     const double upper=nextafter(fmin(l[0],lsum),0.),lower=-nextafter(fmin(r[0],rsum),0.);
     const double mass=fmin(upper,fmax(lower,delta[0]));
     if(mass!=delta[0]) {
+#ifdef ASTR_ST4_COUNTS
+        atomicAdd(st4_limiter+0,1ULL);
+#endif
         const double w=mass/delta[0];
         for(int c=1;c<num_conserved;++c)delta[c]*=w;
         delta[0]=mass;
@@ -313,7 +320,11 @@ __global__ void limited_faces(ConvectiveFields f,AstrDeviceView base,AstrDeviceV
     double cold_energy[num_species];
     for(int s=0;s<num_species;++s)cold_energy[s]=species_thermo(s,data::temperature_bounds[0]).energy;
     double correction[num_conserved]{};
+#ifdef ASTR_ST4_COUNTS
+    if(limit_addition(l,r,correction,delta,cold_energy))atomicAdd(st4_limiter+1,1ULL);
+#else
     limit_addition(l,r,correction,delta,cold_energy);
+#endif
     if(Diffusion) {
         double core[num_conserved]{},species[num_conserved]{};
         for(int c=1;c<5;++c)core[c]=scale*diffusive_face(diffusive,x,axis,c);
@@ -324,8 +335,13 @@ __global__ void limited_faces(ConvectiveFields f,AstrDeviceView base,AstrDeviceV
         for(int c=1;c<num_conserved;++c)if(!isfinite(core[c])||!isfinite(species[c])) {
             atomicMax(failure,static_cast<int>(invalid_transport));return;
         }
+#ifdef ASTR_ST4_COUNTS
+        if(limit_addition(l,r,correction,core,cold_energy))atomicAdd(st4_limiter+2,1ULL);
+        if(limit_addition(l,r,correction,species,cold_energy))atomicAdd(st4_limiter+3,1ULL);
+#else
         limit_addition(l,r,correction,core,cold_energy);
         limit_addition(l,r,correction,species,cold_energy);
+#endif
     }
     double sum=0.,magnitude=fabs(correction[0]);
     for(int c=0;c<num_conserved;++c) {
@@ -547,6 +563,11 @@ static int rk_transport(void *handle,const double inverse_spacing[3],double dt,i
             auto face_size=size;--face_size.n[d];
             const size_t faces=count/size.n[d]*face_size.n[d];
             const double scale=6.*b[rk]*dt*inverse_spacing[d];
+#ifdef ASTR_ST4_COUNTS
+            unsigned long long counters[4]{};
+            const auto reset=cudaMemcpyToSymbolAsync(st4_limiter,counters,sizeof(counters),0,cudaMemcpyHostToDevice,s.stream);
+            if(reset!=cudaSuccess)return static_cast<int>(reset);
+#endif
             if(diffusion) {
                 status=astr_single_temperature_diffusive_nodes(handle,inverse_spacing,d);if(status)return status;
                 status=stage_check(handle,state_status,"nodal diffusion",rk+1,d);if(status||*state_status)return status;
@@ -559,6 +580,12 @@ static int rk_transport(void *handle,const double inverse_spacing[3],double dt,i
             }
             status=astr::finish_launch(s);if(status)return status;
             status=stage_check(handle,state_status,"interior face limitation",rk+1,d);if(status||*state_status)return status;
+#ifdef ASTR_ST4_COUNTS
+            const auto read=cudaMemcpyFromSymbol(counters,st4_limiter,sizeof(counters));
+            if(read!=cudaSuccess)return static_cast<int>(read);
+            std::printf("ASTR_ST4_LIMITER %d %d %zu %llu %llu %llu %llu\n",
+                rk+1,d+1,faces,counters[0],counters[1],counters[2],counters[3]);
+#endif
             if(d==0&&(open.inlet||open.outlet)) {
                 physical_diffusive_faces<<<end_blocks,threads,0,s.stream>>>(base,face,
                     s.fields[ASTR_DEVICE_SINGLE_TEMPERATURE_DIFFUSIVE_FLUX].view,size,scale,open);
