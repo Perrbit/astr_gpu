@@ -156,6 +156,45 @@ def air5_bundle(bundle):
     return bundle
 
 
+def test_air5_reference_only(air5_bundle, tmp_path, monkeypatch):
+    with h5py.File(air5_bundle / "state.h5", "r+") as handle:
+        handle["identity"][6] = 35
+        handle["q0035"] = handle["q0001"][:]
+    reseal(air5_bundle)
+
+    def unexpected_field_copy(*args, **kwargs):
+        pytest.fail("reference export cannot copy field data")
+
+    monkeypatch.setattr(export, "copy_field", unexpected_field_copy)
+    output = tmp_path / "reference"
+    report = export.export_checkpoint(air5_bundle, output, units="si", reference_only=True,
+                                      slices=[("i", 4), ("j", 2), ("k", 1)])
+    assert report["complete_step"] == 12 and report["time"] == 0.012
+    assert report["requires_source_checkpoint"]
+    assert report["field_read_bytes"] == report["data_file_bytes"] == 0
+    assert {file.name for file in output.iterdir()} == {"volume.xdmf", "slices.xdmf", "views.h5", "COMPLETE.json"}
+    state = air5_bundle / "state.h5"
+    geometry = air5_bundle.parent.parent / "resources/geometry.h5"
+    with h5py.File(output / "views.h5") as views, h5py.File(state) as src, h5py.File(geometry) as geo:
+        for xml_file in ("volume.xdmf", "slices.xdmf"):
+            for grid in ET.parse(output / xml_file).findall(".//Grid[@GridType='Uniform']"):
+                label = grid.get("Name")
+                selection = [slice(None)] * 3
+                if label != "volume":
+                    selection[2 - "ijk".index(label[0])] = int(label[1:])
+                selection = tuple(selection)
+                group = views[label]
+                for node in grid.findall(".//DataItem"):
+                    file_name, dataset = node.text.split(":")
+                    assert file_name == "views.h5"
+                    assert views[dataset].is_virtual and views[dataset].id.get_storage_size() == 0
+                for component in export.COORDINATES.values():
+                    np.testing.assert_array_equal(group["coordinates"][..., component - 1],
+                                                  geo[f"q{component:04d}"][selection])
+                for name, component in export.AIR5_FIELDS.items():
+                    np.testing.assert_array_equal(group[name][:], src[f"q{component:04d}"][selection])
+
+
 @pytest.mark.parametrize("volume", [True, False])
 def test_air5_cached_fields_exact_readback(air5_bundle, tmp_path, volume):
     original = {p: (export.fingerprint(p), p.stat().st_mtime_ns)

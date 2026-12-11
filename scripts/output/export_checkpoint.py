@@ -1,6 +1,7 @@
 """Read-only basic-field export from completed-step ASTR checkpoint bundles."""
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import stat
@@ -200,7 +201,10 @@ def field_layout(handle):
         header, shape = identity(handle, 11, 2)
         return header, shape, FIELDS
     if header[12] == 7:
-        header, shape = identity(handle, 34, 7)
+        components = int(header[6])
+        if components not in (34, 35):
+            raise ValueError("unsupported AIR5 state component count")
+        header, shape = identity(handle, components, 7)
         metadata = native_dataset(handle, "metadata", (2,), "<i8")[:]
         if metadata[0] != 1 or metadata[1] not in (0, 1):
             raise ValueError("invalid AIR5 state metadata")
@@ -240,7 +244,7 @@ def copy_field(source, target, shape, buffer_bytes, fixed=None, vector=None, com
     return peak, read_bytes
 
 
-def xdmf_grid(parent, label, shape, prefix, file_name, time, fields, real_bytes=8):
+def xdmf_grid(parent, label, shape, prefix, file_name, time, fields, real_bytes=8, velocity=True):
     grid = ET.SubElement(parent, "Grid", Name=label, GridType="Uniform")
     ET.SubElement(grid, "Time", Value=format(time, ".17g"))
     dimensions = " ".join(map(str, shape))
@@ -254,29 +258,67 @@ def xdmf_grid(parent, label, shape, prefix, file_name, time, fields, real_bytes=
         node = ET.SubElement(attribute, "DataItem", Dimensions=dimensions,
                              NumberType="Float", Precision=str(real_bytes), Format="HDF")
         node.text = f"{file_name}:/{prefix}{name}"
-    attribute = ET.SubElement(grid, "Attribute", Name="velocity", AttributeType="Vector", Center="Node")
-    node = ET.SubElement(attribute, "DataItem", Dimensions=dimensions + " 3",
-                         NumberType="Float", Precision=str(real_bytes), Format="HDF")
-    node.text = f"{file_name}:/{prefix}velocity"
+    if velocity:
+        attribute = ET.SubElement(grid, "Attribute", Name="velocity", AttributeType="Vector", Center="Node")
+        node = ET.SubElement(attribute, "DataItem", Dimensions=dimensions + " 3",
+                             NumberType="Float", Precision=str(real_bytes), Format="HDF")
+        node.text = f"{file_name}:/{prefix}velocity"
 
 
-def write_xml(path, shape, time, groups=None, fields=FIELDS, real_bytes=8):
+def write_xml(path, shape, time, groups=None, fields=FIELDS, real_bytes=8, reference_only=False):
     root = ET.Element("Xdmf", Version="3.0")
     domain = ET.SubElement(root, "Domain")
     temporal = ET.SubElement(domain, "Grid", Name="series", GridType="Collection", CollectionType="Temporal")
     if groups is None:
-        xdmf_grid(temporal, "volume", shape, "", "volume.h5", time, fields, real_bytes)
+        filename, prefix = ("views.h5", "volume/") if reference_only else ("volume.h5", "")
+        xdmf_grid(temporal, "volume", shape, prefix, filename, time, fields, real_bytes, not reference_only)
     else:
         collection = ET.SubElement(temporal, "Grid", Name="slices", GridType="Collection", CollectionType="Spatial")
         ET.SubElement(collection, "Time", Value=format(time, ".17g"))
         for label, plane_shape in groups:
-            xdmf_grid(collection, label, plane_shape, label + "/", "slices.h5", time, fields, real_bytes)
+            filename = "views.h5" if reference_only else "slices.h5"
+            xdmf_grid(collection, label, plane_shape, label + "/", filename, time, fields, real_bytes,
+                      not reference_only)
     ET.indent(root)
     with path.open("xb") as stream:
         ET.ElementTree(root).write(stream, encoding="utf-8", xml_declaration=True)
 
 
-def export_checkpoint(batch, output, *, volume=True, slices=(), buffer_bytes=1048576, units="dimensionless"):
+def write_reference_views(path, shape, dtype, fields, state, geometry, selections):
+    # XDMF3 readers can consume XYZ arrays directly from HDF5. A virtual
+    # dataset describes their layout without storing any coordinate/field data.
+    state = os.path.relpath(state, path.parent)
+    geometry = os.path.relpath(geometry, path.parent)
+    with h5py.File(path, "x") as views:
+        for label, view_shape, fixed in selections:
+            group = views.create_group(label)
+            selection = [slice(None)] * len(shape)
+            if fixed is not None:
+                selection[fixed[0]] = fixed[1]
+            selection = tuple(selection)
+            coordinates = h5py.VirtualLayout(view_shape + (3,), dtype=dtype)
+            for component in COORDINATES.values():
+                source = h5py.VirtualSource(geometry, f"/q{component:04d}", shape=shape, dtype=dtype)
+                coordinates[..., component - 1] = source[selection]
+            group.create_virtual_dataset("coordinates", coordinates, fillvalue=np.nan)
+            for name, component in fields.items():
+                source = h5py.VirtualSource(state, f"/q{component:04d}", shape=shape, dtype=dtype)
+                layout = h5py.VirtualLayout(view_shape, dtype=dtype)
+                layout[...] = source[selection]
+                group.create_virtual_dataset(name, layout, fillvalue=np.nan)
+
+
+def publish_report(output, report):
+    # A failed export leaves no completion record and never replaces an older export.
+    completion = output / "COMPLETE.json.tmp"
+    with completion.open("x") as stream:
+        json.dump(report, stream, indent=2, allow_nan=False)
+        stream.write("\n")
+    completion.rename(output / "COMPLETE.json")
+
+
+def export_checkpoint(batch, output, *, volume=True, slices=(), buffer_bytes=1048576,
+                      units="dimensionless", reference_only=False):
     batch, output = Path(batch).absolute(), Path(output).absolute()
     if buffer_bytes < 1 or units not in {"dimensionless", "si"}:
         raise ValueError("invalid explicit export buffer or unit system")
@@ -290,7 +332,7 @@ def export_checkpoint(batch, output, *, volume=True, slices=(), buffer_bytes=104
     with h5py.File(batch / "state.h5", "r") as state, h5py.File(resources / "geometry.h5", "r") as geometry:
         header, shape, fields = field_layout(state)
         dtype = state_dtype(state, header)
-        if buffer_bytes < dtype.itemsize + 1:
+        if not reference_only and buffer_bytes < dtype.itemsize + 1:
             raise ValueError('buffer must hold one native value and its finite mask')
         if int(header[12]) == 7 and units != "si":
             raise ValueError("AIR5 export currently requires dimensional SI input")
@@ -313,12 +355,10 @@ def export_checkpoint(batch, output, *, volume=True, slices=(), buffer_bytes=104
                       source_role=int(header[12]), fields=list(fields), numerical_precision=f'fp{dtype.itemsize * 8}',
                       species_order=list(AIR5_SPECIES) if int(header[12]) == 7 else [],
                       restartable=False, volume=volume, slices=[list(item) for item in requested])
-        inputs = [(geometry, name, component) for name, component in COORDINATES.items()]
-        inputs += [(state, name, component) for name, component in fields.items()]
         products = [("volume.h5", [("", shape, None)])] if volume else []
+        planes = []
         plane_groups = []
         if requested:
-            planes = []
             for axis, index in requested:
                 numpy_axis = 2 - "ijk".index(axis)
                 plane_shape = shape[:numpy_axis] + shape[numpy_axis+1:]
@@ -326,6 +366,23 @@ def export_checkpoint(batch, output, *, volume=True, slices=(), buffer_bytes=104
                 planes.append((label, plane_shape, (numpy_axis, index)))
                 plane_groups.append((label, plane_shape))
             products.append(("slices.h5", planes))
+        if reference_only:
+            views = [("volume", shape, None)] if volume else []
+            write_reference_views(output / "views.h5", shape, dtype, fields, batch / "state.h5",
+                                  resources / "geometry.h5", views + planes)
+            if volume:
+                write_xml(output / "volume.xdmf", shape, time, fields=fields, real_bytes=dtype.itemsize,
+                          reference_only=True)
+            if planes:
+                write_xml(output / "slices.xdmf", shape, time, plane_groups, fields, dtype.itemsize,
+                          reference_only=True)
+            report.update(format="ASTR_BASIC_REFERENCE_1", requires_source_checkpoint=True,
+                          validation="source metadata only", data_file_bytes=0,
+                          index_file_bytes=sum(p.stat().st_size for p in output.iterdir()))
+            publish_report(output, report)
+            return report
+        inputs = [(geometry, name, component) for name, component in COORDINATES.items()]
+        inputs += [(state, name, component) for name, component in fields.items()]
         for filename, groups in products:
             with h5py.File(output / filename, "x") as target:
                 target.attrs.update(complete_step=report["complete_step"], time=time,
@@ -351,13 +408,8 @@ def export_checkpoint(batch, output, *, volume=True, slices=(), buffer_bytes=104
             write_xml(output / "volume.xdmf", shape, float(time), fields=fields, real_bytes=dtype.itemsize)
         if requested:
             write_xml(output / "slices.xdmf", shape, float(time), plane_groups, fields=fields, real_bytes=dtype.itemsize)
-        # A failed export leaves no completion record and never replaces an older export.
         report["data_file_bytes"] = sum(p.stat().st_size for p in output.iterdir())
-        completion = output / "COMPLETE.json.tmp"
-        with completion.open("x") as stream:
-            json.dump(report, stream, indent=2, allow_nan=False)
-            stream.write("\n")
-        completion.rename(output / "COMPLETE.json")
+        publish_report(output, report)
     return report
 
 
@@ -368,6 +420,8 @@ def main():
     parser.add_argument("--units", required=True, choices=("dimensionless", "si"),
                         help="Explicit solver unit system; no conversion is performed")
     parser.add_argument("--slices-only", action="store_true")
+    parser.add_argument("--reference-only", action="store_true",
+                        help="Write XDMF references to the existing checkpoint without copying field data")
     parser.add_argument("--slice", action="append", default=[], metavar="i:INDEX")
     parser.add_argument("--buffer-bytes", type=int, default=1048576)
     args = parser.parse_args()
@@ -378,7 +432,8 @@ def main():
             parser.error("slices must have the form i:INDEX, j:INDEX or k:INDEX")
         slices.append((match[1], int(match[2])))
     result = export_checkpoint(args.checkpoint, args.output, volume=not args.slices_only,
-                               slices=slices, buffer_bytes=args.buffer_bytes, units=args.units)
+                               slices=slices, buffer_bytes=args.buffer_bytes, units=args.units,
+                               reference_only=args.reference_only)
     print(json.dumps(result, allow_nan=False))
 
 

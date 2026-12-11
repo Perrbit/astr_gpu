@@ -2,7 +2,8 @@
 
 This tool reads new ASTR schema-2/schema-3 checkpoint bundles with role 2
 (five conservative variables plus six cached primitive fields) or role 7
-(AIR5 q11, carry11 and twelve cached fields), and their shared geometry.
+(AIR5 q11, carry11 and twelve cached fields, with optional substep history),
+and their shared geometry.
 It does not read legacy checkpoints, advance
 the solver, reconstruct the EOS, apply boundary conditions, or accumulate
 statistics. Ordinary solver output has no Catalyst dependency.
@@ -45,7 +46,8 @@ indices are rejected before creating output. The output directory must be new
 and outside the source run. Keep the source immutable during export and copy
 its shared resources when moving it. The reader rejects incomplete batches,
 symlink/hardlink members, unsupported roles/phase/types,
-external HDF5 links/storage, and nonfinite exported physical fields.
+external HDF5 links/storage. The materialized export also checks that the
+exported field values are finite.
 Checkpoint manifests now list names only (version 2); old version 1 receipts
 are also readable, but neither route computes or compares checksums.
 
@@ -84,9 +86,35 @@ Offline XDMF uses a temporal collection with the actual completed-step time,
 not a target schedule time. Each offline-export directory contains one time;
 the separate native interface below provides live schedules and indexes.
 `COMPLETE.json` is published only after data/XML and completion metadata close;
-a failed export may leave partial files without that marker. Products are
-independent copies, so subsequent checkpoint retention does not remove them.
+a failed export may leave partial files without that marker. By default the
+products are independent copies that survive checkpoint retention.
 Exports are for postprocessing, not restart.
+
+## Reference-Only Export
+
+```bash
+python3 scripts/output/export_checkpoint.py \
+  /path/to/air5-run/checkpoints/step000000000012 /path/to/step12-view \
+  --units si --reference-only --slice k:8
+```
+
+`--reference-only` writes XDMF and a small `views.h5` containing [HDF5
+virtual dataset mappings](https://docs.h5py.org/en/stable/vds.html), not
+copies of numerical arrays. It reads source metadata only. The view has
+XYZ coordinates and scalar fields, including all three velocity components.
+Use an XDMF3 reader with HDF5 1.10 or later. Keep the view's relative paths
+to the complete checkpoint and shared geometry unchanged. Once retention
+removes the source batch, the view is no longer usable; HDF5 returns NaN for
+a missing source. Use the materialized export or a native numerical slice
+product when a plane must survive rotation.
+
+For low-storage C17 runs, set `&volume enabled=f` in `input.output` and
+`write_clock='steps', write_steps=0` in the `&statistics` group in
+`input.run`. Keep sampling enabled, `exact_restart=t`,
+`checkpoint_statistics=t`, and `keep=2`. Statistics continue to accumulate
+and are saved in the checkpoints, but no standalone statistics snapshots are
+written. Native numerical slice products can still write on their own
+schedule. Leave space for a third checkpoint while the next batch publishes.
 
 The report records field-read bytes, file bytes, the configured tile capacity
 and peak controlled native-array/finite-mask bytes. Slice-only field extraction reads
