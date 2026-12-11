@@ -1,25 +1,32 @@
 module chemistry_runtime_cpp
   use iso_c_binding, only: c_ptr,c_int,c_double,c_size_t,c_int8_t
   use iso_fortran_env, only: int64
+  use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
   use mpi
   use astr_precision, only: real_bytes
   use commvar, only: im,jm,km,hm,is,ie,js,je,ks,ke,numq,num_species,num_modequ, &
     flowtype,lfilter,diffterm,nondimen,ndims,conschm,difschm,rkscheme,turbmode,lchardecomp,recon_schem, &
-    lihomo,ljhomo,lkhomo,limmbou,lrestart,shkcrt,lcracon,deltat,nstep,rkstep,feqchkpt
+    lihomo,ljhomo,lkhomo,limmbou,lrestart,shkcrt,lcracon,deltat,nstep,rkstep,feqchkpt,spg_def
   use commarray, only: q,dxi,jacob,x
-  use parallel, only: isize,jsize,ksize,mpileft,mpiright,mpidown,mpiup,mpiback,mpifront,mpirank,lio
-  use chemistry_air5_data, only: air5_temperature_min_k
+  use parallel, only: isize,jsize,ksize,mpileft,mpiright,mpidown,mpiup,mpiback,mpifront,mpirank,lio, &
+    irk,krk,mpi_jmin
+  use chemistry_air5_data, only: air5_temperature_min_k,air5_pressure_min_pa,air5_pressure_max_pa
+  use chemistry_flow_state, only: air5_conservative_to_primitive
   use chemistry_thermo, only: air5_species_vibrational_energy
   use chemistry_flow_runtime
   use chemistry_flow_solver, only: air5_filter_configuration
   use chemistry_compensation, only: air5_compensated,air5_carry
+  use wall_blowing_random, only: legacy_random_state_size,get_legacy_random_state,put_legacy_random_state
   use chemistry_postshock_boundary, only: get_air5_postshock_boundary
   use chemistry_hbl_boundary, only: get_air5_hbl_boundary,get_air5_incident_top,air5_dynamic_top, &
     get_air5_top_rate,get_air5_top_reference_sound
   use case_model_options, only: get_case_option
   use boundary_high_order, only: high_order_wall_enabled,high_order_wall_axis,high_order_adiabatic_wall_enabled
   use device_state
-  use halo_transport, only: device_transport_prepare
+  use halo_transport, only: device_transport_prepare,device_exchange_axis
+  use sponge_operator_cpp, only: sponge_prepare_cpp,sponge_apply_cpp
+  use sponge_layer, only: lspg_im,lspg_jm,spg_i0,spg_j0,spg_k0,spg_km, &
+    spg_im_beg,spg_im_end,spg_jm_beg,spg_jm_end,sponge_damp_coef_im,sponge_damp_coef_jm
   use shock_sensor_cpp, only: shock_prepare_cpp
   use chemistry_device_properties
   use chemistry_device_coupling
@@ -28,14 +35,19 @@ module chemistry_runtime_cpp
   use chemistry_device_step
   use chemistry_mean_statistics_cpp, only: accumulate_air5_mean_statistics_cpp,set_air5_mean_sampling_cpp
   use chemistry_conservation_cpp, only: sample_air5_conservation_cpp
+  use bc, only: configure_wall_blowing,wall_blowing_amplitude,wall_blowing_velocity,bctype,pout
   implicit none
   private
   public :: initialize_air5_cpp,advance_air5_cpp,check_air5_cpp_state,transfer_air5_aux_cpp
   public :: sample_air5_mean_cpp
+  public :: air5_wall_sample_state
   type(air5_rk_options),save :: options
   integer(c_int),save :: first(3,2),last(3,2),regions,physical_low(3),physical_high(3)
   integer(c_int),save :: recovered_core(3,2)
   logical,save :: reacts,open_x,hbl,normal,reports_only,packed,activity,reuse_primitives
+  logical,save :: wall_blowing=.false.,hbl_open_faces=.false.
+  logical,save :: sponge_layers(2)=.false.
+  integer,allocatable,save :: wall_rng_before_sample(:)
   real(c_double),save :: outlet_pressure,wall_temperature
 contains
   subroutine initialize_air5_cpp(handle,transport_mode)
@@ -49,6 +61,7 @@ contains
     character(32) :: value
     real(c_double) :: left_q(11),right_q(11),farfield_q(11),incident_q(11,2),origin,incident_x
     real(c_double) :: filter_tr(5),filter_v(5)
+    real(c_double) :: rho_ref,u_ref(3),t_ref,y_ref(5),tv_ref,p_ref
     real(c_double),allocatable :: inlet(:,:)
     logical :: incident
 
@@ -69,12 +82,27 @@ contains
     lower=[mpileft,mpidown,mpiback];upper=[mpiright,mpiup,mpifront]
     physical_low=merge(1,0,lower==MPI_PROC_NULL.and.periodic==0)
     physical_high=merge(1,0,upper==MPI_PROC_NULL.and.periodic==0)
+    call get_case_option('wall_blowing_mode',value,status=status)
+    wall_blowing=.false.
+    if(status==0.and.trim(value)=='legacy_random')then
+      call require(trim(flowtype)=='air5hbl'.and.bctype(3)==41,'AIR5 legacy_random requires an air5hbl lower bc41')
+      call configure_wall_blowing(air5_wall=.true.)
+      wall_blowing=wall_blowing_amplitude>1.0e-10_c_double
+    endif
+    if(wall_blowing.and.physical_low(2)==1) allocate(wall_rng_before_sample(legacy_random_state_size()))
     options%upper=[im,jm,km];options%ntypes=3
     where(physical_low==1) options%ntypes=1
     where(physical_high==1) options%ntypes=2
     where(physical_low==1.and.physical_high==1) options%ntypes=4
     first(:,1)=[is,js,ks];last(:,1)=[ie,je,ke]
     options%characteristic_top=hbl.and.air5_dynamic_top()
+    hbl_open_faces=flowtype=='air5hbl'.and.all(bctype==[11,21,41,50,1,1])
+    if(hbl_open_faces)call require(.not.options%characteristic_top,'AIR5 bc50 cannot use the characteristic top')
+    sponge_layers=.false.
+    if(hbl_open_faces.and.spg_def=='layer')then
+      call require(all([spg_i0,spg_j0,spg_k0,spg_km]==0),'AIR5 bc21/bc50 only supports x+ and y+ sponge layers')
+      sponge_layers=[lspg_im,lspg_jm]
+    endif
     regions=1
     if(options%characteristic_top)then
       options%top_rate=get_air5_top_rate()
@@ -120,10 +148,13 @@ contains
     chemistry%ev_atol_factor=air5_chemistry_ev_atol_factor
     chemistry%activity_threshold=air5_activity_threshold
     chemistry%local_activity=air5_local_activity
+    chemistry%terminal_projection=merge(1_c_int,0_c_int,air5_terminal_projection)
     call require(chemistry%activity_threshold==0.0_c_double.or.air5_local_activity(1)==0.0_c_double, &
       'AIR5 local activity cannot be combined with AP6')
     chemistry%block_size=merge(128,32,env_choice('ASTR_AIR5_CHEMISTRY_BLOCK_SIZE',[character(3)::'128','32'])==0)
-    chemistry%specialized_dispatch=env_choice('ASTR_AIR5_CHEMISTRY_DISPATCH',[character(11)::'general','specialized'])
+    chemistry%specialized_dispatch=env_choice('ASTR_AIR5_CHEMISTRY_DISPATCH', &
+      [character(11)::'general','specialized'],merge(1,0, &
+      chemistry%terminal_projection /= 0 .and. ASTR_GPU_CPP_NAME == 'gpufusion'))
     reports_only=env_choice('ASTR_AIR5_CHEMISTRY_DIAGNOSTICS',[character(12)::'every-step','report-steps'])==1
     options%phase_timing=env_choice('ASTR_AIR5_PHASE_TIMING',['0','1'])==1
     packed=env_choice('ASTR_AIR5_CHEMISTRY_REDUCTIONS',[character(8)::'baseline','packed'])==1
@@ -131,6 +162,7 @@ contains
     call check(air5_device_prepare(handle),'resident AIR5 fields')
     call check(air5_geometry_prepare(handle),'AIR5 geometry')
     call check(air5_chemistry_prepare(handle,chemistry),'AIR5 chemistry workspace')
+    if(any(sponge_layers))call prepare_air5_sponge(handle)
     call check(air5_rk_prepare(handle),'AIR5 RK workspace')
     call check(device_transport_prepare(handle,options%comm,lower,upper,[isize,jsize,ksize], &
       11_c_int,transport_mode,0_c_int,periodic),'AIR5 halo transport')
@@ -169,11 +201,20 @@ contains
     endif
     if(hbl)then
       call get_air5_hbl_boundary(inlet,farfield_q,wall_temperature,origin)
-      call get_air5_incident_top(incident,incident_x,incident_q)
       if(physical_low(1)==1)call check(air5_profile_boundary_prepare(handle,inlet,size(inlet,kind=c_size_t)), &
         'AIR5 inlet profile')
-      if(physical_high(2)==1)call check(air5_top_boundary_prepare(handle,farfield_q,incident_q,origin,incident_x, &
-        merge(1,0,incident),x(0:im,jm,0:km,1),int(im+1,c_size_t)*int(km+1,c_size_t)),'AIR5 top targets')
+      if(hbl_open_faces)then
+        call air5_conservative_to_primitive(farfield_q,rho_ref,u_ref,t_ref,y_ref,tv_ref,p_ref,status)
+        call check(status,'AIR5 outlet reference state')
+        outlet_pressure=p_ref*pout
+        call require(outlet_pressure>=air5_pressure_min_pa.and.outlet_pressure<=air5_pressure_max_pa, &
+          'AIR5 bc21 outlet pressure is outside the AIR5 property range')
+        if(lio)write(*,'(a,es23.15)') 'ASTR_CPP_AIR5_OPEN_FACES x+=bc21 y+=bc50 outlet_pressure_Pa=',outlet_pressure
+      else if(physical_high(2)==1)then
+        call get_air5_incident_top(incident,incident_x,incident_q)
+        call check(air5_top_boundary_prepare(handle,farfield_q,incident_q,origin,incident_x, &
+          merge(1,0,incident),x(0:im,jm,0:km,1),int(im+1,c_size_t)*int(km+1,c_size_t)),'AIR5 top targets')
+      endif
       if(regions==2)call check(air5_characteristic_top_prepare(handle,x(0:im,jm,0:km,2)-x(0:im,jm-1,0:km,2), &
         int(im+1,c_size_t)*int(km+1,c_size_t)),'AIR5 characteristic top geometry')
     endif
@@ -181,12 +222,14 @@ contains
     call check(device_state_upload(handle,device_metric,dxi,8_c_size_t*size(dxi,kind=c_size_t)),'AIR5 metric upload')
     call check(device_state_upload(handle,device_jacobian,jacob,8_c_size_t*size(jacob,kind=c_size_t)),'AIR5 Jacobian upload')
     call transfer_air5_aux_cpp(handle,.false.)
+    if(wall_blowing) call check(refresh_air5_wall_velocity(handle),'AIR5 initial random wall velocity')
     call check(air5_prepare_spatial_state(handle,options%upper,options%halo,options%preserve, &
       options%compensated,options%comm,state_boundary),'AIR5 initial spatial state')
     if(lio)write(*,'(a,l1,a,l1,a,l1)')'ASTR_GPU_CPP AIR5 resident RK3; Strang=',reacts, &
       ' compensation=',air5_compensated,' primitive_reuse=',reuse_primitives
     if(lio)write(*,'(a,i0,a,i0)') 'ASTR_CPP_AIR5_CHEMISTRY block=',chemistry%block_size, &
       ' specialized=',chemistry%specialized_dispatch
+    if(lio.and.wall_blowing) write(*,'(a)') 'ASTR_CPP_AIR5_WALL_BLOWING legacy_random; sampled once per flow RK writeback'
   end subroutine
 
   subroutine transfer_air5_aux_cpp(handle,writing)
@@ -238,6 +281,7 @@ contains
 #ifdef ASTR_BUILD_TESTING
         ,observe_raw_convection,observe_conservative_filter &
 #endif
+        ,refresh_wall_velocity=refresh_air5_wall_velocity,post_update_sponge=apply_air5_sponge &
         ),'AIR5 transport stage')
       if(options%phase_timing) then
         call log_phase('transport',rkstep,MPI_Wtime()-started)
@@ -262,6 +306,9 @@ contains
     real(c_double) :: started,applied
     logical :: collect
     collect=.not.reports_only.or.report_step().or.options%phase_timing
+#ifdef ASTR_BUILD_TESTING
+    call snapshot_blowing_chemistry(handle,'chemistry_input',half)
+#endif
     if(options%phase_timing) started=MPI_Wtime()
     status=air5_chemistry_apply_regions(handle,regions,first(:,:regions),last(:,:regions),0.5_c_double*options%dt, &
       collect,packed,activity,options%comm,local,global)
@@ -273,11 +320,17 @@ contains
     endif
     call check(status,'AIR5 chemistry half-step')
     if(options%phase_timing) applied=MPI_Wtime()
+#ifdef ASTR_BUILD_TESTING
+    call snapshot_blowing_chemistry(handle,'chemistry_commit',half)
+#endif
     if(reuse_primitives)then
       call refresh_after_chemistry(handle,half,recovered_core)
     else
       call refresh_after_chemistry(handle,half)
     endif
+    if(collect.and.local%projection_faces>0) write(*,'(a,5(1x,i0),1x,es24.16)') &
+      'AIR5_TERMINAL_PROJECTION rank/step/half/accepted/faces/max_scaled=',mpirank,nstep,half, &
+      local%projected,local%projection_faces,transfer(local%max_projection_bits,0.0_c_double)
     if(options%phase_timing) then
       call log_phase('chemistry_and_reduction',half,applied-started)
       call log_phase('chemistry_refresh',half,MPI_Wtime()-applied)
@@ -299,6 +352,29 @@ contains
         global%vibration_only,global%skipped
     endif
   end subroutine
+
+#ifdef ASTR_BUILD_TESTING
+  subroutine snapshot_blowing_chemistry(handle,label,half)
+    use validation_io, only: rhs_validation_requested,write_air5_filter_validation_snapshot, &
+      write_physical_scalar_validation_snapshot
+    type(c_ptr),intent(in) :: handle
+    character(*),intent(in) :: label
+    integer,intent(in) :: half
+    real(c_double),allocatable :: high(:,:,:,:),carry(:,:,:,:),history(:,:,:)
+    if(.not.(hbl_open_faces.and.wall_blowing.and.options%compensated.and.air5_history_enabled))return
+    if(.not.rhs_validation_requested())return
+    allocate(high(-hm:im+hm,-hm:jm+hm,-hm:km+hm,11),carry(0:im,0:jm,0:km,11),history(0:im,0:jm,0:km))
+    call check(device_state_download(handle,device_q,high,8_c_size_t*size(high,kind=c_size_t)),'AIR5 frozen chemistry q')
+    call check(device_state_download(handle,device_air5_carry,carry,8_c_size_t*size(carry,kind=c_size_t)), &
+      'AIR5 frozen chemistry carry')
+    call check(device_state_download(handle,device_air5_history,history,8_c_size_t*size(history,kind=c_size_t)), &
+      'AIR5 frozen chemistry history')
+    call write_air5_filter_validation_snapshot(label,half,high(0:im,0:jm,0:km,:),carry)
+    call write_physical_scalar_validation_snapshot(label//'_history',history,half)
+    if(label=='chemistry_input') write(*,'(a,9(1x,i0),1x,es25.17)') &
+      'ASTR_AIR5_FROZEN_HALF rank/step/half/first/last/duration=',mpirank,nstep,half,first(:,1),last(:,1),options%dt/2
+  end subroutine
+#endif
 
   subroutine log_phase(label,stage,seconds)
     character(*),intent(in) :: label
@@ -332,9 +408,130 @@ contains
     status=0
     if(open_x)status=air5_postshock_boundary_apply(handle,physical_low(1),physical_high(1),normal, &
       outlet_pressure,options%preserve,options%comm)
-    if(hbl)status=air5_hbl_boundary_apply(handle,physical_low,physical_high,wall_temperature,options%characteristic_top, &
-      options%preserve,options%compensated,options%comm,failed_stage)
+    if(hbl)then
+      if(hbl_open_faces)then
+        status=air5_hbl_boundary_apply(handle,physical_low,physical_high,wall_temperature,options%characteristic_top, &
+          options%preserve,options%compensated,options%comm,failed_stage,outlet_pressure)
+      else
+        status=air5_hbl_boundary_apply(handle,physical_low,physical_high,wall_temperature,options%characteristic_top, &
+          options%preserve,options%compensated,options%comm,failed_stage)
+      endif
+      if(status/=0.and.hbl_open_faces.and.lio)write(*,'(a,i0,a,i0)') &
+        'AIR5 bc21/bc50 boundary stage=',failed_stage,' status=',status
+    endif
   end function
+
+  integer(c_int) function refresh_air5_wall_velocity(handle) result(status)
+    type(c_ptr),intent(in) :: handle
+    real(c_double),allocatable :: velocity(:,:)
+    status=0
+    if(.not.wall_blowing.or.physical_low(2)==0) return
+    call get_legacy_random_state(wall_rng_before_sample)
+    velocity=wall_blowing_velocity()
+    call reconcile_wall_velocity(velocity)
+    call check(air5_wall_velocity_upload(handle,velocity,size(velocity,kind=c_size_t)),'AIR5 random wall velocity upload')
+  end function
+
+  subroutine air5_wall_sample_state(handle,state,writing)
+    type(c_ptr),intent(in) :: handle
+    integer,intent(inout) :: state(:)
+    logical,intent(in) :: writing
+    integer :: expected(size(state)),actual(size(state))
+    logical :: ok
+
+    if(writing) then
+      state=0
+      if(allocated(wall_rng_before_sample)) state=wall_rng_before_sample
+    elseif(allocated(wall_rng_before_sample)) then
+      ! The control record has already restored the post-sample RNG.
+      call get_legacy_random_state(expected)
+      call put_legacy_random_state(state,ok)
+      call require(ok,'AIR5 checkpoint wall sample RNG')
+      call check(refresh_air5_wall_velocity(handle),'AIR5 checkpoint wall sample replay')
+      call get_legacy_random_state(actual)
+      call require(all(actual==expected),'AIR5 checkpoint wall sample replay changed the RNG sequence')
+    endif
+  end subroutine
+
+  subroutine prepare_air5_sponge(handle)
+    type(c_ptr),intent(in) :: handle
+    integer(c_int) :: begin(2),ending(2)
+    integer :: layer,lo(3,2),hi(3,2),counts(2)
+    real(c_double),allocatable :: xcoef(:),ycoef(:)
+    begin=-1;ending=-1;counts=0
+    if(sponge_layers(1))then
+      begin(1)=spg_im_beg;ending(1)=spg_im_end
+    endif
+    if(sponge_layers(2))then
+      begin(2)=spg_jm_beg;ending(2)=spg_jm_end
+    endif
+    do layer=1,2
+      if(begin(layer)<0)cycle
+      lo(:,layer)=[is,js,ks];hi(:,layer)=[ie,je,ke]
+      lo(layer,layer)=max(lo(layer,layer),begin(layer))
+      hi(layer,layer)=min(hi(layer,layer),ending(layer))
+      counts(layer)=product(max(0,hi(:,layer)-lo(:,layer)+1))
+    enddo
+    allocate(xcoef(counts(1)),ycoef(counts(2)))
+    if(counts(1)>0)then
+      call require(all(lbound(sponge_damp_coef_im)<=lo(:,1)).and.all(ubound(sponge_damp_coef_im)>=hi(:,1)), &
+        'AIR5 x+ sponge coefficient bounds do not cover the requested layer')
+      xcoef(:)=reshape(sponge_damp_coef_im(lo(1,1):hi(1,1),lo(2,1):hi(2,1),lo(3,1):hi(3,1)),[counts(1)])
+    endif
+    if(counts(2)>0)then
+      call require(all(lbound(sponge_damp_coef_jm)<=lo(:,2)).and.all(ubound(sponge_damp_coef_jm)>=hi(:,2)), &
+        'AIR5 y+ sponge coefficient bounds do not cover the requested layer')
+      ycoef(:)=reshape(sponge_damp_coef_jm(lo(1,2):hi(1,2),lo(2,2):hi(2,2),lo(3,2):hi(3,2)),[counts(2)])
+    endif
+    call require(all(ieee_is_finite(xcoef).and.xcoef>=0.0_c_double.and.xcoef<=1.0_c_double).and. &
+      all(ieee_is_finite(ycoef).and.ycoef>=0.0_c_double.and.ycoef<=1.0_c_double), &
+      'AIR5 sponge weights are outside the convex range')
+    call check(sponge_prepare_cpp(handle,first(:,1),last(:,1),begin,ending,xcoef,ycoef),'AIR5 packed sponge workspace')
+    if(lio)write(*,'(a,2(1x,l1),a,l1)') 'ASTR_CPP_AIR5_SPONGE x+/y+=',sponge_layers,' compensation=',options%compensated
+    write(*,'(a,i0,a,2(1x,i0),a,2(1x,es14.6))') 'ASTR_CPP_AIR5_SPONGE rank=',mpirank, &
+      ' nodes=',counts,' max_weights=',max(0.0_c_double,maxval(xcoef)),max(0.0_c_double,maxval(ycoef))
+  end subroutine
+
+  integer(c_int) function apply_air5_sponge(handle) result(status)
+    type(c_ptr),intent(in) :: handle
+    integer(c_int) :: layer,axis
+    status=0
+    do layer=1,2
+      if(.not.sponge_layers(layer))cycle
+      do axis=0,2
+        call check(device_exchange_axis(handle,device_q,axis,0_c_int),'AIR5 sponge q halo')
+      enddo
+      call check(sponge_apply_cpp(handle,layer-1_c_int),'AIR5 sponge layer')
+    enddo
+  end function
+
+  subroutine reconcile_wall_velocity(velocity)
+    real(c_double),intent(inout) :: velocity(0:im,0:km)
+    real(c_double) :: x_send(0:km),x_recv(0:km),z_recv(0:im)
+    integer :: rank,left,right,back,front,ierr
+    ! Copy endpoint velocity before converting to q. Averaging two different
+    ! wall momenta and energies would turn velocity variance into internal energy.
+    rank=irk+isize*krk
+    if(isize>1) then
+      left=merge(rank-1,MPI_PROC_NULL,irk>0)
+      right=merge(rank+1,MPI_PROC_NULL,irk<isize-1)
+      x_send=velocity(im,:)
+      call MPI_Sendrecv(x_send,km+1,MPI_DOUBLE_PRECISION,right,0,x_recv,km+1,MPI_DOUBLE_PRECISION,left,0, &
+        mpi_jmin,MPI_STATUS_IGNORE,ierr)
+      call check(ierr,'AIR5 random wall x endpoint exchange')
+      if(left/=MPI_PROC_NULL) velocity(0,:)=x_recv
+    endif
+    if(ksize==1) then
+      velocity(:,0)=velocity(:,km)
+    else
+      back=irk+isize*modulo(krk-1,ksize)
+      front=irk+isize*modulo(krk+1,ksize)
+      call MPI_Sendrecv(velocity(:,km),im+1,MPI_DOUBLE_PRECISION,front,1,z_recv,im+1,MPI_DOUBLE_PRECISION,back,1, &
+        mpi_jmin,MPI_STATUS_IGNORE,ierr)
+      call check(ierr,'AIR5 random wall z endpoint exchange')
+      velocity(:,0)=z_recv
+    endif
+  end subroutine
 
   integer(c_int) function no_boundary_rhs(handle) result(status)
 #ifdef ASTR_BUILD_TESTING
@@ -438,13 +635,17 @@ contains
     if(feqchkpt>0)report_step=report_step.or.mod(nstep,feqchkpt)==0
   end function
 
-  integer function env_choice(name,values) result(choice)
+  integer function env_choice(name,values,default_choice) result(choice)
     character(*),intent(in) :: name,values(:)
+    integer,intent(in),optional :: default_choice
     character(64) :: value
     integer :: status,i,local(2),range(2),ierr
     call get_environment_variable(name,value,status=status)
     choice=-1
-    if(status==1)choice=0
+    if(status==1)then
+      choice=0
+      if(present(default_choice))choice=default_choice
+    endif
     if(status==0)then
       do i=1,size(values)
         if(value==values(i))choice=i-1

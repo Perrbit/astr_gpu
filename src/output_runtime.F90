@@ -59,6 +59,7 @@ module output_runtime
     compact_statistics_requested,compact_statistics_supported, &
     initialize_compact_statistics_gpu=>initialize_compact_statistics_cpp
 #ifdef ASTR_AIR5_CHEMISTRY
+  use chemistry_runtime_cpp, only: air5_wall_sample_state
   use chemistry_mean_statistics_cpp, only: initialize_air5_mean_statistics_cpp,complete_air5_mean_statistics_cpp_file, &
     slice_air5_mean_info_cpp,air5_mean_statistics_cpp_device_bytes
   use chemistry_conservation_cpp, only: configure_air5_conservation_cpp, &
@@ -72,7 +73,7 @@ module output_runtime
   use chemistry_flow_runtime, only: air5_step_history,air5_history_enabled,air5_tolerance_choice, &
     air5_conservative_filter,air5_filter_identity,air5_activity_threshold,air5_activity_algorithm_version, &
     air5_chemistry_rtol,air5_chemistry_atol_factor,air5_chemistry_ev_atol_factor,air5_profile_ode, &
-    air5_local_activity,air5_local_activity_version
+    air5_local_activity,air5_local_activity_version,air5_terminal_projection,air5_terminal_policy_explicit
   use chemistry_hbl_boundary, only: complete_air5_top_contract
 #endif
 #ifdef _CUDA
@@ -287,12 +288,21 @@ contains
   logical function dynamic_output_case()
     dynamic_output_case=trim(flowtype)=='bl'.and.trim(turbinf)=='intp'
   end function
+  logical function air5_c17_output_case()
+    air5_c17_output_case=.false.
+#if defined(ASTR_AIR5_CHEMISTRY) && defined(ASTR_GPU_CPP)
+    air5_c17_output_case=use_gpu.and.trim(flowtype)=='air5hbl'.and.lcomb.and.numq==11.and. &
+      num_species==5.and.num_modequ==1.and.lreadgrid.and..not.nondimen.and.all(bctype==[11,21,41,50,1,1])
+#endif
+  end function
+
   logical function air5_output_case()
     air5_output_case=.false.
 #ifdef ASTR_AIR5_CHEMISTRY
     air5_output_case=(trim(flowtype)=='air5hbl'.or.trim(flowtype)=='air5sbli').and.lcomb.and.numq==11.and. &
       num_species==5.and.num_modequ==1.and..not.lreadgrid.and. &
       all(bctype==[11,50,41,51,1,1])
+    air5_output_case=air5_output_case.or.air5_c17_output_case()
 #endif
   end function
   logical function air5_conservation_checkpoint()
@@ -312,7 +322,7 @@ contains
   function air5_checkpoint_resources() result(names)
     character(64),allocatable :: names(:)
     logical :: selected(4)
-    selected=[.true.,.true.,.false.,trim(flowtype)=='air5sbli']
+    selected=[.not.air5_c17_output_case(),.true.,.false.,trim(flowtype)=='air5sbli']
     inquire(file=trim(output_resource_path('air5_hbl_initial_field.dat', &
       'datin/air5_hbl_initial_field.dat')),exist=selected(3))
     names=pack(air5_resources,selected)
@@ -547,6 +557,7 @@ contains
   logical function standalone_grid_resource_case()
     standalone_grid_resource_case=lreadgrid.and.trim(flowtype)/='bl'.and. &
       (trim(flowtype)=='tgv'.or.trim(flowtype)=='channel'.or.new_form_physical_boundary_case())
+    standalone_grid_resource_case=standalone_grid_resource_case.or.air5_c17_output_case()
 #ifdef ASTR_FIXED_SINGLE_TEMPERATURE
     if(lcomb) standalone_grid_resource_case=lreadgrid
 #endif
@@ -673,15 +684,24 @@ contains
 
   subroutine bootstrap_output_resources()
     integer :: ierr
+#if defined(ASTR_AIR5_CHEMISTRY) && defined(ASTR_GPU_CPP)
+    character(32) :: wall_mode
+#endif
     call load_output_options()
     if(.not.enabled) return
     if(len_trim(options%restore_directory)>0) then
       if(extruded_profile_output_case().or.read_profile_output_candidate().or. &
-        profile_state_boundary_enabled().or.profile_low_order_nscbc_enabled().or. &
+        profile_state_boundary_enabled().or.profile_low_order_nscbc_enabled().or.air5_c17_output_case().or. &
         (flowtype=='bl'.and.low_order_y_nonreflecting_enabled())) &
         call set_wall_resource_root(trim(options%restore_directory)//'/../../resources')
     endif
     if(trim(flowtype)=='bl'.and.(bctype(3)==41.or.bctype(3)==421)) call configure_wall_blowing()
+#if defined(ASTR_AIR5_CHEMISTRY) && defined(ASTR_GPU_CPP)
+    if(use_gpu.and.lcomb.and.flowtype=='air5hbl') then
+      call get_case_option('wall_blowing_mode',wall_mode,status=ierr)
+      if(ierr==0.and.trim(wall_mode)=='legacy_random') call configure_wall_blowing(air5_wall=.true.)
+    endif
+#endif
     if(profile_state_boundary_enabled().or.profile_low_order_nscbc_enabled().or. &
       (flowtype=='bl'.and.low_order_y_nonreflecting_enabled())) then
       if(mpirank==0) inquire(file=trim(wall_source_path('datin/wallbs.dat')),exist=profile_wall_file)
@@ -696,7 +716,7 @@ contains
       call check(wall_blowing_legacy_random,'extruded profile restart requires legacy_random checkpoint')
     if(wall_blowing_legacy_random.and.(options%checkpoint%enabled.or.len_trim(options%restore_directory)>0)) then
       call check(extruded_profile_output_case().or.read_profile_output_candidate().or. &
-        profile_state_boundary_enabled().or.profile_low_order_nscbc_enabled().or. &
+        profile_state_boundary_enabled().or.profile_low_order_nscbc_enabled().or.air5_c17_output_case().or. &
         (flowtype=='bl'.and.low_order_y_nonreflecting_enabled()), &
         'random wall checkpoint requires an extruded or Cartesian read-profile candidate')
       call check(.not.options%adaptive%enabled, 'random wall checkpoint adaptive scheduling is not admitted')
@@ -1111,6 +1131,8 @@ contains
       if(profile_wall_phase_file) call freeze_static_resource('wallbs_phase.dat','datin/wallbs_phase.dat')
       if(dynamic_output_case()) call freeze_inflow_resources()
     endif
+    if(air5_c17_output_case().and.wall_blowing_legacy_random) &
+      call freeze_static_resource('wallbs.dat',trim(wall_source_path('datin/wallbs.dat')))
     if(air5_output_case()) then
       block
         character(64),allocatable :: names(:)
@@ -1441,10 +1463,16 @@ contains
     integer(int64) :: integration_control(2),saved_integration_control(2)
     integer(int64) :: filter_control(5),saved_filter_control(5)
     integer(int64) :: saved_activity_version,saved_local_version
+    integer(int64) :: terminal_policy,saved_terminal_policy
     real(real64) :: saved_activity_threshold,ode(3),saved_ode(3),saved_local_activity(2)
-    logical :: filter_seen,activity_seen,ode_seen,ode_override,local_seen
+    logical :: filter_seen,activity_seen,ode_seen,ode_override,local_seen,terminal_seen,write_terminal
     integer :: i,status,unit,err,closed,ierr,count
     count=air5_resource_count()
+    terminal_policy=merge(1_int64,0_int64,air5_terminal_projection)
+    write_terminal=.false.
+#ifdef ASTR_GPU_CPP
+    write_terminal=use_gpu
+#endif
     expected_magic='ASTRA503'
     if(count==4) expected_magic='ASTRA504'
     do i=1,10
@@ -1488,7 +1516,7 @@ contains
         if(err==0) then
           write(unit,iostat=err) expected_magic,values,bits,source_evaluation
           if(err==0.and.(any(integration_control/=0).or.air5_conservative_filter.or. &
-            air5_activity_threshold>0.0_real64.or.ode_override.or.air5_local_activity(1)>0.0_real64)) &
+            air5_activity_threshold>0.0_real64.or.ode_override.or.air5_local_activity(1)>0.0_real64.or.write_terminal)) &
             write(unit,iostat=err) integration_control
           if(err==0.and.air5_conservative_filter) write(unit,iostat=err) 'ASTRF001',filter_control
           if(err==0.and.air5_activity_threshold>0.0_real64) write(unit,iostat=err) &
@@ -1496,6 +1524,7 @@ contains
           if(err==0.and.ode_override) write(unit,iostat=err) 'ASTROTOL',ode
           if(err==0.and.air5_local_activity(1)>0.0_real64) write(unit,iostat=err) &
             'ASTRACT2',int(air5_local_activity_version,int64),air5_local_activity
+          if(err==0.and.write_terminal) write(unit,iostat=err) 'ASTRPOS1',terminal_policy
           close(unit,iostat=closed)
         endif
       endif
@@ -1521,6 +1550,7 @@ contains
       saved_ode=air5_profile_ode
       saved_local_version=air5_local_activity_version
       saved_local_activity=0.0_real64
+      saved_terminal_policy=0_int64;terminal_seen=.false.
       filter_seen=.false.; activity_seen=.false.; ode_seen=.false.; local_seen=.false.
       do while(.not.checkpoint_stream_at_end(unit))
         read(unit,iostat=err) filter_magic
@@ -1547,6 +1577,11 @@ contains
           read(unit,iostat=err) saved_local_version,saved_local_activity
           call check(err==0,'AIR5 local activity control size')
           local_seen=.true.
+        case('ASTRPOS1')
+          call check(.not.terminal_seen,'duplicate AIR5 ROS-2 terminal policy')
+          read(unit,iostat=err) saved_terminal_policy
+          call check(err==0,'AIR5 ROS-2 terminal policy size')
+          terminal_seen=.true.
         case default
           call check(.false.,'AIR5 configuration unknown numerical tail')
         end select
@@ -1556,6 +1591,10 @@ contains
       call check(err==0.and.closed==0,'read AIR5 configuration')
       call canonical_air5_modes(saved_values)
       call check(saved_source_evaluation==source_evaluation,'AIR5 source evaluation contract mismatch')
+      if(write_terminal.and.options%exact_restart.and..not.terminal_seen) &
+        call check(air5_terminal_policy_explicit.and.terminal_policy==0_int64, &
+          'exact AIR5 checkpoint without a terminal policy requires explicit ros2_terminal_policy=reject-only')
+      call check(saved_terminal_policy==terminal_policy,'AIR5 ROS-2 terminal policy contract mismatch')
       call check(all(saved_integration_control==integration_control),'AIR5 integration control contract mismatch')
       call check(all(saved_ode==ode),'AIR5 ODE tolerances do not match')
       call check(all(saved_filter_control==filter_control),'AIR5 filter control contract mismatch')
@@ -1735,27 +1774,35 @@ contains
     character(16) :: mode
     integer,allocatable :: wall_state(:,:),local_wall_state(:)
     integer(int64) :: rng_signature(8),saved_signature(8),saved_wall_crc
-    integer :: packet_size,saved_packet,saved_ranks
+    integer :: packet_size,saved_packet,saved_ranks,rng_end
     character(16384) :: rng_compiler,rng_options,saved_compiler,saved_options
-    character(8) :: wall_magic,expected_magic
+    character(8) :: wall_magic,expected_magic,wall_wire
+    logical :: c17_wall
     magic='ASTROC07'
     if(options%adaptive%enabled) magic='ASTROC08'
     if(wall_blowing_legacy_random) magic='ASTROC09'
     expected_magic=magic
+    c17_wall=air5_c17_output_case().and.wall_blowing_legacy_random
+    wall_wire=merge('ASTRWR03','ASTRWR02',c17_wall)
     if(wall_blowing_legacy_random) then
-      packet_size=legacy_random_state_size()+6
+      rng_end=legacy_random_state_size()+6
+      packet_size=rng_end
+      if(c17_wall) packet_size=packet_size+legacy_random_state_size()
       call check(packet_size>7.and.packet_size<=4096,'random wall RNG packet size')
       call check(4_int64*packet_size*(int(mpisize,int64)+1)+65536<=options%host_budget_bytes, &
         'random wall RNG metadata budget')
       allocate(wall_state(packet_size,mpisize),local_wall_state(packet_size),stat=err)
       call check(err==0,'random wall RNG metadata allocation')
       local_wall_state(:6)=[ig0,jg0,kg0,im,jm,km]
-      call get_legacy_random_state(local_wall_state(7:))
+      call get_legacy_random_state(local_wall_state(7:rng_end))
       call legacy_random_runtime_signature(rng_signature)
       call check(len(compiler_version())<=len(rng_compiler).and.len(compiler_options())<=len(rng_options), &
         'random wall compiler identity length')
       rng_compiler=compiler_version(); rng_options=compiler_options()
       if(writing) then
+#if defined(ASTR_AIR5_CHEMISTRY) && defined(ASTR_GPU_CPP)
+        if(c17_wall) call air5_wall_sample_state(cpp_device_context(),local_wall_state(rng_end+1:),.true.)
+#endif
         call MPI_Gather(local_wall_state,packet_size,MPI_INTEGER,wall_state,packet_size,MPI_INTEGER, &
           0,MPI_COMM_WORLD,ierr)
         call check(ierr==MPI_SUCCESS,'random wall RNG state gather')
@@ -1929,6 +1976,16 @@ contains
         end select
       end block
     endif
+    if(air5_c17_output_case()) then
+      block
+        use bc, only: twall,pout
+        use sponge_layer, only: spg_i0,spg_im,spg_j0,spg_jm,spg_k0,spg_km
+        use commvar, only: spg_def
+        driver_config(1)='air5-read-grid-bc21-50-v1'
+        write(driver_config(2),'(2z16.16)') real_to_word([twall(3),pout])
+        write(driver_config(3),'(a,6(1x,i0))') trim(spg_def),spg_i0,spg_im,spg_j0,spg_jm,spg_k0,spg_km
+      end block
+    endif
     root_config=driver_config
     call MPI_Bcast(root_config,384,MPI_CHARACTER,0,MPI_COMM_WORLD,ierr)
     call check(ierr==MPI_SUCCESS.and.all(root_config==driver_config),'boundary/driver configuration differs between ranks')
@@ -1952,7 +2009,7 @@ contains
             call adaptive_shared_file(unit,.true.,identity%step,identity%time,.false.,ok)
             if(.not.ok) err=1
           endif
-          if(err==0.and.magic=='ASTROC09') write(unit,iostat=err) 'ASTRWR02',mpisize,packet_size, &
+          if(err==0.and.magic=='ASTROC09') write(unit,iostat=err) wall_wire,mpisize,packet_size, &
             rng_compiler,rng_options,rng_signature,wall_state
           if(err==0) call run_control_history(unit,.true.,options%exact_restart,identity%step,err)
           if(err==0) call mean_statistics_history(unit,.true.,options%exact_restart,identity%step,identity%time,err)
@@ -2052,7 +2109,7 @@ contains
         if(wall_magic=='ASTRWR01') read(unit,iostat=err) saved_wall_crc
         if(err==0) read(unit,iostat=err) saved_compiler,saved_options,saved_signature
         call check(err==0,'read random wall RNG metadata')
-        call check((wall_magic=='ASTRWR01'.or.wall_magic=='ASTRWR02').and. &
+        call check((wall_magic==wall_wire.or.(.not.c17_wall.and.wall_magic=='ASTRWR01')).and. &
           saved_ranks==mpisize.and.saved_packet==packet_size, &
           'random wall RNG format/rank count mismatch')
         call check(saved_compiler==rng_compiler,'random wall compiler/runtime mismatch')
@@ -2065,8 +2122,11 @@ contains
         read(unit,iostat=err) wall_state
         call check(err==0,'missing random wall RNG rank state')
         call check(all(wall_state(:6,mpirank+1)==local_wall_state(:6)), 'random wall topology mismatch')
-        call put_legacy_random_state(wall_state(7:,mpirank+1),ok)
+        call put_legacy_random_state(wall_state(7:rng_end,mpirank+1),ok)
         call check(ok,'invalid random wall RNG rank state')
+#if defined(ASTR_AIR5_CHEMISTRY) && defined(ASTR_GPU_CPP)
+        if(c17_wall) call air5_wall_sample_state(cpp_device_context(),wall_state(rng_end+1:,mpirank+1),.false.)
+#endif
         if(precision_changed.and.mpirank==0) write(*,'(a)') &
           'ASTR_WALL_RNG non-exact precision switch: intrinsic seed restored; subsequent draws use target kind'
       endif
@@ -2360,7 +2420,7 @@ contains
     if(standalone_grid_resource_case()) resource_count=3
     if(trim(flowtype)=='bl') resource_count=4
     if(dynamic_output_case()) resource_count=5+inflow_count
-    if(air5_output_case()) resource_count=2+size(air5_checkpoint_resources())
+    if(air5_output_case()) resource_count=2+size(air5_checkpoint_resources())+merge(1,0,standalone_grid_resource_case())
     if(ninit>=1.and.ninit<=3) then
 #ifdef ASTR_FIXED_SINGLE_TEMPERATURE
       if(.not.lcomb) resource_count=resource_count+1
@@ -2392,7 +2452,8 @@ contains
       if(air5_conservation_checkpoint()) call conservation_file(trim(path)//'/air5_conservation.bin',.true.,identity)
 #endif
 #endif
-      resources(3:resource_count)=air5_checkpoint_resources()
+      i=3+merge(1,0,standalone_grid_resource_case())
+      resources(i:i+size(air5_checkpoint_resources())-1)=air5_checkpoint_resources()
     endif
     i=resource_count
     if(flowtype=='hit'.and.ninit==0) then

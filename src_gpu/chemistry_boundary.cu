@@ -7,6 +7,7 @@
 namespace astr {
 struct Air5BoundaryPlan {
     double *fixed=nullptr,*profile=nullptr,*top=nullptr,*x_top=nullptr,*top_spacing=nullptr;
+    double *wall_velocity=nullptr;
     double origin=0.,incident_x=0.;bool incident=false;
 };
 int release_air5_boundary(Air5BoundaryPlan *plan)
@@ -17,6 +18,7 @@ int release_air5_boundary(Air5BoundaryPlan *plan)
     if(plan->top) {const int freed=static_cast<int>(cudaFree(plan->top));if(status==0)status=freed;}
     if(plan->x_top) {const int freed=static_cast<int>(cudaFree(plan->x_top));if(status==0)status=freed;}
     if(plan->top_spacing) {const int freed=static_cast<int>(cudaFree(plan->top_spacing));if(status==0)status=freed;}
+    if(plan->wall_velocity) {const int freed=static_cast<int>(cudaFree(plan->wall_velocity));if(status==0)status=freed;}
     delete plan;return status;
 }
 }
@@ -83,6 +85,40 @@ __global__ void farfield_kernel(AstrDeviceView q,const double *refs,const double
     for(int c=0;c<11;++c)for(int j=upper+(dynamic?1:0);j<=upper+halo;++j)data[astr::offset(q,i,j,k,c+1)]=result[c];
 }
 struct BoundaryEnds {int low[3],high[3];};
+__global__ void hbl_open_face_kernel(AstrDeviceView q,int axis,int upper,int span,int nz,int halo,
+    int skip_low,int skip_high,double pressure,bool preserve,int *failure)
+{
+    const int width=span-skip_low-skip_high;
+    const int id=blockIdx.x*blockDim.x+threadIdx.x;if(id>=width*nz)return;
+    const int cross=skip_low+id%width,k=id/width;
+    const bool outlet=axis==0;
+    auto *data=static_cast<double *>(q.data);
+    double one[11],two[11],result[11];
+    for(int c=0;c<11;++c) {
+        one[c]=data[astr::offset(q,outlet?upper-1:cross,outlet?cross:upper-1,k,c+1)];
+        two[c]=data[astr::offset(q,outlet?upper-2:cross,outlet?cross:upper-2,k,c+1)];
+    }
+    const int status=astr::air5::boundary::open_face(one,two,outlet,pressure,preserve,result);
+    if(status) {atomicMax(failure,status);return;}
+    for(int n=upper;n<=upper+halo;++n)for(int c=0;c<11;++c)
+        data[astr::offset(q,outlet?n:cross,outlet?cross:n,k,c+1)]=result[c];
+}
+__global__ void hbl_open_edges_kernel(AstrDeviceView q,int im,int jm,int nz,int halo,BoundaryEnds ends)
+{
+    const int id=blockIdx.x*blockDim.x+threadIdx.x;if(id>=nz)return;
+    auto *data=static_cast<double *>(q.data);
+    // At the inlet the profile owns the edge; at the outlet the y face owns it.
+    for(int side=0;side<2;++side) {
+        if(!(side?ends.high[1]:ends.low[1]))continue;
+        const int j=side?jm:0,sign=side?1:-1;
+        for(int c=1;c<=11;++c)for(int l=1;l<=halo;++l) {
+            if(ends.low[0])
+                data[astr::offset(q,0,j+sign*l,id,c)]=data[astr::offset(q,0,j,id,c)];
+            if(ends.high[0])
+                data[astr::offset(q,im+l,j,id,c)]=data[astr::offset(q,im,j,id,c)];
+        }
+    }
+}
 __global__ void carry_reset_kernel(AstrDeviceView carry,int nx,int ny,int nz,BoundaryEnds ends,bool dynamic)
 {
     const int id=blockIdx.x*blockDim.x+threadIdx.x;if(id>=nx*ny*nz)return;
@@ -119,13 +155,15 @@ int boundary_plan(astr::State &s)
     if(!s.air5_boundary)s.air5_boundary=new(std::nothrow) astr::Air5BoundaryPlan{};
     return s.air5_boundary?0:static_cast<int>(cudaErrorMemoryAllocation);
 }
-__global__ void wall_kernel(AstrDeviceView q,int nx,int nz,int halo,double temperature,bool preserve,int *failure)
+__global__ void wall_kernel(AstrDeviceView q,int nx,int nz,int halo,double temperature,bool preserve,
+    const double *wall_velocity,int *failure)
 {
     const int id=blockIdx.x*blockDim.x+threadIdx.x;if(id>=nx*nz)return;
     const int i=id%nx,k=id/nx;double one[11],two[11],result[11];
     auto *data=static_cast<double *>(q.data);
     for(int c=0;c<11;++c) {one[c]=data[astr::offset(q,i,1,k,c+1)];two[c]=data[astr::offset(q,i,2,k,c+1)];}
-    const int status=astr::air5::boundary::isothermal_wall(one,two,temperature,preserve,result);
+    const int status=astr::air5::boundary::isothermal_wall(one,two,temperature,preserve,result,
+        wall_velocity?wall_velocity[id]:0.);
     if(status) {atomicMax(failure,status);return;}
     for(int j=-halo;j<=0;++j)for(int c=0;c<11;++c)data[astr::offset(q,i,j,k,c+1)]=result[c];
 }
@@ -188,6 +226,28 @@ extern "C" int astr_device_air5_hbl_outflow_upper_x(void *handle,int top,int dyn
     const size_t count=static_cast<size_t>(s.upper[1]+1)*(s.upper[2]+1);
     hbl_outflow_kernel<<<(count+255)/256,256,0,s.stream>>>(s.fields[ASTR_DEVICE_Q].view,s.upper[0],s.upper[1]+1,s.upper[2]+1,
         s.halo,dynamic!=0,top!=0,preserve!=0,s.air5_failure);return astr::finish_launch(s);
+}
+extern "C" int astr_device_air5_hbl_open_face(void *handle,int axis,int skip_low,int skip_high,double pressure,int preserve)
+{
+    if(!handle || axis<0 || axis>1 || skip_low<0 || skip_low>1 || skip_high<0 || skip_high>1 ||
+       preserve<0 || preserve>1)return ASTR_DEVICE_INVALID_ARGUMENT;
+    auto &s=*static_cast<astr::State *>(handle);if(!s.air5_ready)return ASTR_DEVICE_NOT_ALLOCATED;
+    const int span=s.upper[1-axis]+1,nz=s.upper[2]+1;
+    if(s.upper[axis]<2 || span<=skip_low+skip_high)return ASTR_DEVICE_INVALID_ARGUMENT;
+    const int status=static_cast<int>(cudaMemsetAsync(s.air5_failure,0,sizeof(int),s.stream));if(status)return status;
+    const size_t count=static_cast<size_t>(span-skip_low-skip_high)*nz;
+    hbl_open_face_kernel<<<(count+255)/256,256,0,s.stream>>>(s.fields[ASTR_DEVICE_Q].view,axis,s.upper[axis],span,nz,
+        s.halo,skip_low,skip_high,pressure,preserve!=0,s.air5_failure);
+    return astr::finish_launch(s);
+}
+extern "C" int astr_device_air5_hbl_open_edges(void *handle,const int lower[3],const int upper[3])
+{
+    if(!handle || !lower || !upper)return ASTR_DEVICE_INVALID_ARGUMENT;
+    auto &s=*static_cast<astr::State *>(handle);if(!s.air5_ready)return ASTR_DEVICE_NOT_ALLOCATED;
+    BoundaryEnds ends{{lower[0],lower[1],lower[2]},{upper[0],upper[1],upper[2]}};
+    const int nz=s.upper[2]+1;
+    hbl_open_edges_kernel<<<(nz+127)/128,128,0,s.stream>>>(s.fields[ASTR_DEVICE_Q].view,s.upper[0],s.upper[1],nz,s.halo,ends);
+    return astr::finish_launch(s);
 }
 extern "C" int astr_device_air5_farfield_upper_y(void *handle,int dynamic,int preserve)
 {
@@ -257,8 +317,23 @@ extern "C" int astr_device_air5_wall_lower_y(void *handle,double temperature,int
     if(s.upper[1]<2)return ASTR_DEVICE_INVALID_ARGUMENT;
     const int status=static_cast<int>(cudaMemsetAsync(s.air5_failure,0,sizeof(int),s.stream));if(status)return status;
     const size_t count=static_cast<size_t>(s.upper[0]+1)*(s.upper[2]+1);
-    wall_kernel<<<(count+255)/256,256,0,s.stream>>>(s.fields[ASTR_DEVICE_Q].view,s.upper[0]+1,s.upper[2]+1,s.halo,temperature,preserve!=0,s.air5_failure);
+    wall_kernel<<<(count+255)/256,256,0,s.stream>>>(s.fields[ASTR_DEVICE_Q].view,s.upper[0]+1,s.upper[2]+1,s.halo,
+        temperature,preserve!=0,s.air5_boundary?s.air5_boundary->wall_velocity:nullptr,s.air5_failure);
     return astr::finish_launch(s);
+}
+extern "C" int astr_device_air5_wall_velocity_upload(void *handle,const double *velocity,size_t count)
+{
+    if(!handle||!velocity)return ASTR_DEVICE_INVALID_ARGUMENT;
+    auto &s=*static_cast<astr::State *>(handle);
+    if(count!=static_cast<size_t>(s.upper[0]+1)*(s.upper[2]+1))return ASTR_DEVICE_INVALID_ARGUMENT;
+    int status=boundary_plan(s);if(status)return status;
+    auto &wall=s.air5_boundary->wall_velocity;
+    if(!wall) {
+        status=static_cast<int>(cudaMalloc(&wall,count*sizeof(double)));
+        if(status)return status;
+    }
+    status=static_cast<int>(cudaMemcpyAsync(wall,velocity,count*sizeof(double),cudaMemcpyHostToDevice,s.stream));
+    return status?status:static_cast<int>(cudaStreamSynchronize(s.stream));
 }
 extern "C" int astr_device_air5_pressure_outlet_upper_x(void *handle,double pressure,int preserve)
 {

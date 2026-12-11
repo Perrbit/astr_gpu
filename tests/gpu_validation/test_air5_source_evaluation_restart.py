@@ -5,6 +5,7 @@ import struct
 
 import pytest
 
+from air5_checkpoint_contract import read_air5_contract
 from run_output_air5_restart_validation import launch
 from run_output_restart_validation import compare_fields
 from test_output_air5_conservation import arguments, FINAL
@@ -45,8 +46,8 @@ def test_matching_mode_continues_exactly(reference, tmp_path):
     resumed, _ = launch(args, "gpu", ranks, "resumed", 12, restore=seed)
     compare_fields(full / FINAL / "state.h5", resumed / FINAL / "state.h5")
     config = (resumed / FINAL / "air5_config.bin").read_bytes()
-    assert len(config) == 1736 and config[:8] == b"ASTRA504"
-    assert config[1608:] == args.source_evaluation.encode().ljust(128, b" ")
+    assert config[:8] == b"ASTRA504"
+    assert read_air5_contract(config)['source_evaluation'] == args.source_evaluation
     assert config == (full / FINAL / "air5_config.bin").read_bytes()
     assert before == snapshot(seed.parent.parent)
 
@@ -68,6 +69,7 @@ def test_pre_extension_batch_means_joint_only(reference, tmp_path):
     args.output = tmp_path
     batch = modified_batch(seed, tmp_path / "pre_extension", pre_extension_config((seed / "air5_config.bin").read_bytes()))
     before = snapshot(batch.parent.parent)
+    args.ros2_terminal_policy = "reject-only"
     resumed, _ = launch(args, "gpu", ranks, "legacy_joint", 12, restore=batch)
     compare_fields(full / FINAL / "state.h5", resumed / FINAL / "state.h5")
     args.source_evaluation = "source-only"

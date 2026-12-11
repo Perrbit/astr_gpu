@@ -5,7 +5,7 @@ module case_model_options
   private
   public :: reset_model_options,read_model_group,publish_model_options,get_case_option
   public :: write_model_option_receipt,apply_ode_tolerances,apply_local_activity
-  integer,parameter :: count=37,token_length=1024
+  integer,parameter :: count=38,token_length=1024
   real(real64),parameter :: unset=-huge(0.0_real64)
   character(40),parameter :: keys(count)=[character(40) :: &
     'profile_inflow_mode','wall_blowing_mode','nscbc_farfield_mode','high_order_wall_mode', &
@@ -16,7 +16,7 @@ module case_model_options
     'source_mode','chemistry_tolerance','filter_mode','convection_limiter','diffusion_limiter', &
     'top_mode','top_tau','compensation','compensation_restart','step_history', &
     'low_activity_threshold','source_evaluation','ode_rtol','ode_atol_y','ode_atol_ev_factor', &
-    'local_activity_threshold','local_vt_threshold']
+    'local_activity_threshold','local_vt_threshold','ros2_terminal_policy']
   character(48),parameter :: retired(count)=[character(48) :: &
     'ASTR_PROFILE_INFLOW_MODE','ASTR_WALL_BLOWING_MODE','ASTR_NSCBC_FARFIELD_MODE','ASTR_HIGH_ORDER_WALL_MODE', &
     'ASTR_CONSERVATIVE_BOUNDARY_FILE','ASTR_NSCBC_FARFIELD_RHO','ASTR_NSCBC_FARFIELD_U','ASTR_NSCBC_FARFIELD_V', &
@@ -27,13 +27,14 @@ module case_model_options
     'ASTR_AIR5_SOURCE_MODE','ASTR_AIR5_CHEMISTRY_TOLERANCE','ASTR_AIR5_FILTER_MODE', &
     'ASTR_AIR5_CONVECTION_LIMITER','ASTR_AIR5_DIFFUSION_LIMITER','ASTR_AIR5_TOP_MODE','ASTR_AIR5_TOP_TAU', &
     'ASTR_AIR5_COMPENSATION','ASTR_AIR5_COMPENSATION_RESTART','ASTR_AIR5_STEP_HISTORY', &
-    'ASTR_AIR5_LOW_ACTIVITY','ASTR_AIR5_SOURCE_EVALUATION','','','','','']
+    'ASTR_AIR5_LOW_ACTIVITY','ASTR_AIR5_SOURCE_EVALUATION','','','','','','']
   character(token_length),save :: tokens(count)=''
   character(64) :: profile_inflow_mode='',wall_blowing_mode='',nscbc_farfield_mode='',high_order_wall_mode=''
   character(token_length) :: conservative_boundary_file=''
   character(64) :: channel_force_mode='',gpu_precision_mode='',gpu_mixed_candidate='',gpu_mp_positivity=''
   character(64) :: source_mode='',chemistry_tolerance='',filter_mode='',convection_limiter='',diffusion_limiter=''
   character(64) :: top_mode='',compensation='',compensation_restart='',step_history='',source_evaluation=''
+  character(64) :: ros2_terminal_policy=''
   real(real64) :: nscbc_farfield_rho=unset,nscbc_farfield_u=unset,nscbc_farfield_v=unset,nscbc_farfield_w=unset
   real(real64) :: nscbc_farfield_t=unset,nscbc_farfield_shock_x=unset,nscbc_farfield_shock_angle_deg=unset
   real(real64) :: perfect_gas_prandtl=unset,sutherland_temperature_k=unset,channel_force_fixed=unset
@@ -47,6 +48,7 @@ contains
     conservative_boundary_file='';channel_force_mode='';gpu_precision_mode='';gpu_mixed_candidate=''
     gpu_mp_positivity='';source_mode='';chemistry_tolerance='';filter_mode='';convection_limiter=''
     diffusion_limiter='';top_mode='';compensation='';compensation_restart='';step_history='';source_evaluation=''
+    ros2_terminal_policy=''
     nscbc_farfield_rho=unset;nscbc_farfield_u=unset;nscbc_farfield_v=unset;nscbc_farfield_w=unset
     nscbc_farfield_t=unset;nscbc_farfield_shock_x=unset;nscbc_farfield_shock_angle_deg=unset
     perfect_gas_prandtl=unset;sutherland_temperature_k=unset;channel_force_fixed=unset
@@ -68,7 +70,7 @@ contains
     namelist /precision_options/ gpu_precision_mode,gpu_mixed_candidate,gpu_mp_positivity
     namelist /chemistry/ source_mode,chemistry_tolerance,filter_mode,convection_limiter,diffusion_limiter, &
       top_mode,top_tau,compensation,compensation_restart,step_history,low_activity_threshold,source_evaluation, &
-      ode_rtol,ode_atol_y,ode_atol_ev_factor,local_activity_threshold,local_vt_threshold
+      ode_rtol,ode_atol_y,ode_atol_ev_factor,local_activity_threshold,local_vt_threshold,ros2_terminal_policy
     message=''
     select case(group)
     case('boundary_options');read(unit,nml=boundary_options,iostat=status,iomsg=message)
@@ -103,6 +105,7 @@ contains
       call number(31,low_activity_threshold);tokens(32)=source_evaluation
       call number(33,ode_rtol);call number(34,ode_atol_y);call number(35,ode_atol_ev_factor)
       call number(36,local_activity_threshold);call number(37,local_vt_threshold)
+      tokens(38)=ros2_terminal_policy
       ! No physical value is ever fetched from the process environment.
       do i=1,count
         if(len_trim(retired(i))==0) cycle

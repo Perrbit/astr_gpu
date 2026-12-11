@@ -3,7 +3,11 @@
 #include "chemistry_coupling.h"
 #include "chemistry_boundary.h"
 #include "chemistry_boundary_math.cuh"
+#include "sponge_operator.h"
+#include "halo_transport.h"
 #include <cuda_runtime.h>
+#include <mpi.h>
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -23,6 +27,164 @@ __global__ void evaluate(const double *x,double *out,int *status,int n)
 size_t size(AstrDeviceView v) {return v.stride[4]*v.extent[4];}
 size_t offset(AstrDeviceView v,int i,int j,int k,int c)
 {return (i-v.lower[0])*v.stride[0]+(j-v.lower[1])*v.stride[1]+(k-v.lower[2])*v.stride[2]+c*v.stride[3];}
+
+void wall_velocity()
+{
+    constexpr int im=8,jm=7,km=6,halo=5;
+    constexpr double interior[11]={.05,10.,0.,0.,6.e4,.03835,.01165,0.,0.,0.,1000.};
+    void *handle=nullptr;
+    check(astr_device_state_create(0,im,jm,km,halo,1,&handle));
+    check(astr_device_air5_prepare(handle));
+    AstrDeviceView q;check(astr_device_state_view(handle,ASTR_DEVICE_Q,&q));
+    std::vector<double> initial(size(q),-777.),baseline(size(q)),actual(size(q)),speeds((im+1)*(km+1));
+    for(int k=0;k<=km;++k)for(int i=0;i<=im;++i) {
+        speeds[i+(im+1)*k]=60.*(i%3-1);
+        for(int j=1;j<=2;++j)for(int c=0;c<11;++c)initial[offset(q,i,j,k,c)]=interior[c];
+    }
+    check(astr_device_state_upload(handle,ASTR_DEVICE_Q,initial.data(),initial.size()*8));
+    check(astr_device_air5_wall_lower_y(handle,1800.,1));
+    int status=0;check(astr_device_air5_check(handle,&status));check(status);
+    check(astr_device_state_download(handle,ASTR_DEVICE_Q,baseline.data(),baseline.size()*8));
+    check(astr_device_air5_wall_velocity_upload(handle,speeds.data(),speeds.size()));
+    check(astr_device_air5_wall_lower_y(handle,1800.,1));
+    check(astr_device_air5_check(handle,&status));check(status);
+    check(astr_device_state_download(handle,ASTR_DEVICE_Q,actual.data(),actual.size()*8));
+    for(int k=-halo;k<=km+halo;++k)for(int j=-halo;j<=jm+halo;++j)for(int i=-halo;i<=im+halo;++i) {
+        const bool wall=i>=0&&i<=im&&k>=0&&k<=km&&j<=0;
+        const double speed=wall?speeds[i+(im+1)*k]:0.;
+        const double rho=baseline[offset(q,i,j,k,0)];
+        for(int c=0;c<11;++c) {
+            const auto idx=offset(q,i,j,k,c);
+            double expected=baseline[idx];
+            if(wall&&c==2)expected=rho*speed;
+            if(wall&&c==4)expected+=.5*rho*speed*speed;
+            if(wall&&c==4&&speed!=0.) {
+                if(std::fabs(actual[idx]-expected)>1.e-13*std::fabs(expected))std::exit(17);
+            } else if(actual[idx]!=expected)std::exit(18);
+        }
+    }
+    check(astr_device_state_destroy(&handle));
+    std::puts("AIR5_WALL_VELOCITY_PASS suction/blowing/zero, kinetic energy, unchanged species and vibrational energy, face ghosts");
+}
+
+void open_faces()
+{
+    constexpr int im=8,jm=7,km=6,halo=5;
+    void *handle=nullptr;
+    check(astr_device_state_create(0,im,jm,km,halo,1,&handle));
+    check(astr_device_air5_prepare(handle));
+    AstrDeviceView q;
+    check(astr_device_state_view(handle,ASTR_DEVICE_Q,&q));
+    constexpr double formation_n2=-309864.,formation_o2=-271410.;
+    constexpr double specific_total_without_kinetic=1.e6+2.e4+.75*formation_n2+.25*formation_o2;
+    std::vector<double> initial(size(q),-777.),first(size(q)),second(size(q));
+    for(int k=0;k<=km;++k)for(int j=0;j<=jm;++j)for(int i=0;i<=im;++i) {
+        const double rho=.05*(1.+j/64.),speed=k==0?200.:1800.;
+        const double cell[11]={rho,rho*speed,0.,0.,rho*(specific_total_without_kinetic+.5*speed*speed),
+            rho*.75,rho*.25,0.,0.,0.,rho*2.e4};
+        for(int c=0;c<11;++c)initial[offset(q,i,j,k,c)]=cell[c];
+    }
+    auto run=[&](double pressure,std::vector<double> &actual) {
+        check(astr_device_state_upload(handle,ASTR_DEVICE_Q,initial.data(),initial.size()*8));
+        check(astr_device_air5_hbl_open_face(handle,0,1,1,pressure,1));
+        int status;check(astr_device_air5_check(handle,&status));check(status);
+        check(astr_device_air5_hbl_open_face(handle,1,1,0,0.,1));
+        check(astr_device_air5_check(handle,&status));check(status);
+        const int low[3]={1,1,0},high[3]={1,1,0};
+        check(astr_device_air5_hbl_open_edges(handle,low,high));
+        check(astr_device_state_download(handle,ASTR_DEVICE_Q,actual.data(),actual.size()*8));
+    };
+    run(20100.,first);run(20900.,second);
+    auto get=[&](const auto &data,int i,int j,int k,int c) {return data[offset(q,i,j,k,c)];};
+    auto pressure_at=[&](const auto &data) {
+        const double m=get(data,im,2,0,1),r=get(data,im,2,0,0);
+        return .4*(get(data,im,2,0,4)-.5*m*m/r-get(data,im,2,0,10)-
+            formation_n2*get(data,im,2,0,5)-formation_o2*get(data,im,2,0,6));
+    };
+    if(std::fabs(pressure_at(first)-20100.)>1.e-8 || std::fabs(pressure_at(second)-20900.)>1.e-8)std::exit(19);
+    for(int c=0;c<11;++c) {
+        if(get(first,im,2,1,c)!=get(second,im,2,1,c))std::exit(20);
+        const double ref=(4.*get(initial,3,jm-1,1,c)-get(initial,3,jm-2,1,c))/3.;
+        if(std::fabs(get(first,3,jm,1,c)-ref)>1.e-12*fmax(1.,fabs(ref)))std::exit(21);
+        for(int l=1;l<=halo;++l)for(int j:{0,jm}) {
+            if(get(first,im+l,j,1,c)!=get(first,im,j,1,c))std::exit(22);
+            if(get(first,0,j+(j==0?-l:l),1,c)!=get(initial,0,j,1,c))std::exit(23);
+        }
+        for(int l=1;l<=halo;++l)
+            if(get(first,3,jm+l,1,c)!=get(first,3,jm,1,c))std::exit(24);
+    }
+    // C17 outlet columns at j=33, k=11 after the first step's second chemistry half-step.
+    constexpr double frozen[2][11]={
+        {2.16346342803337699e-02,1.26676933134973979e+02,1.22194892534884976e-02,-6.62218264794435387e-19,
+         3.76342244635669689e+05,1.65937644930160035e-02,5.04086978731776818e-03,3.26341423957091792e-29,
+         3.26949233795377851e-23,2.62230496953840224e-30,3.33043750071555053e+02},
+        {2.16354967959561488e-02,1.26682093069669349e+02,1.22188471546990293e-02,6.75188790608955949e-19,
+         3.76357620138041035e+05,1.65944260424983649e-02,5.04107075345778220e-03,3.23409102417729290e-29,
+         3.22224362927873936e-23,4.75789700184504434e-28,3.33002139883232928e+02}};
+    for(int preserve=0;preserve<=1;++preserve) {
+        for(int k:{0,1})for(int n=0;n<2;++n)for(int c=0;c<11;++c)
+            initial[offset(q,im-1-n,3,k,c)]=k==1&&n==0&&c==9?0.:frozen[n][c];
+        check(astr_device_state_upload(handle,ASTR_DEVICE_Q,initial.data(),initial.size()*8));
+        check(astr_device_air5_hbl_open_face(handle,0,1,1,20100.,preserve));
+        int status;check(astr_device_air5_check(handle,&status));check(status);
+        check(astr_device_state_download(handle,ASTR_DEVICE_Q,first.data(),first.size()*8));
+        const long double y0=static_cast<long double>(frozen[0][9])/frozen[0][0],
+            y1=static_cast<long double>(frozen[1][9])/frozen[1][0];
+        const long double theta=3.L*y0/(y1-y0);
+        for(int k:{0,1}) {
+            const double rho=get(first,im,3,k,0),no=get(first,im,3,k,9)/rho;
+            if(no<0. || no>1.e-42 || (k==1 && no!=0.))std::exit(27);
+            double sum=0.;
+            for(int c=5;c<10;++c) {
+                const long double a=static_cast<long double>(frozen[0][c])/frozen[0][0],
+                    b=static_cast<long double>(frozen[1][c])/frozen[1][0];
+                const double y=get(first,im,3,k,c)/rho;
+                sum+=y;
+                if(y<0. || (c!=9 && std::fabs(y-(a+(k==0?theta:0.L)*(a-b)/3.L))>2.e-14L*a))
+                    std::exit(28);
+            }
+            if(std::fabs(sum-1.)>2.e-14)std::exit(29);
+            for(int c=0;c<11;++c)
+                if(get(first,im+halo,3,k,c)!=get(first,im,3,k,c))std::exit(30);
+        }
+        // Apply the same legal pair on a top face as a manufactured bc50 test,
+        // not as a claim that this gradient was observed at C17's top.
+        for(int k:{0,1})for(int n=0;n<2;++n)for(int c=0;c<11;++c)
+            initial[offset(q,3,jm-1-n,k,c)]=k==1&&n==0&&c==9?0.:frozen[n][c];
+        check(astr_device_state_upload(handle,ASTR_DEVICE_Q,initial.data(),initial.size()*8));
+        check(astr_device_air5_hbl_open_face(handle,1,1,0,0.,preserve));
+        check(astr_device_air5_check(handle,&status));
+        if(status!=0)std::fprintf(stderr,"bc50 trace extrapolation from legal states: status=%d\n",status);
+        check(status);
+        check(astr_device_state_download(handle,ASTR_DEVICE_Q,first.data(),first.size()*8));
+        for(int k:{0,1}) {
+            const double rho=get(first,3,jm,k,0),no=get(first,3,jm,k,9)/rho;
+            if(no<0. || no>1.e-42 || (k==1 && no!=0.))std::exit(31);
+            if(rho!=(4.*frozen[0][0]-frozen[1][0])/3.)std::exit(32);
+            double sum=0.;
+            for(int c=5;c<10;++c) {
+                const long double a=static_cast<long double>(frozen[0][c])/frozen[0][0],
+                    b=static_cast<long double>(frozen[1][c])/frozen[1][0];
+                const double y=get(first,3,jm,k,c)/rho;
+                sum+=y;
+                if(y<0. || (c!=9 && std::fabs(y-(a+(k==0?theta:0.L)*(a-b)/3.L))>2.e-14L*a))
+                    std::exit(33);
+            }
+            if(std::fabs(sum-1.)>2.e-14)std::exit(34);
+            for(int c=0;c<11;++c)
+                if(get(first,3,jm+halo,k,c)!=get(first,3,jm,k,c))std::exit(35);
+        }
+        initial[offset(q,3,jm-1,0,9)]=-frozen[0][9];
+        check(astr_device_state_upload(handle,ASTR_DEVICE_Q,initial.data(),initial.size()*8));
+        check(astr_device_air5_hbl_open_face(handle,1,1,0,0.,preserve));
+        check(astr_device_air5_check(handle,&status));
+        if(status!=astr::air5::invalid_composition)std::exit(36);
+        initial[offset(q,3,jm-1,0,9)]=frozen[0][9];
+    }
+    check(astr_device_state_destroy(&handle));
+    std::puts("AIR5_OPEN_FACES_PASS pressure regimes, top extrapolation, corners and limited trace NO on both faces");
+}
+
 void fields(const std::vector<double> &input,const std::vector<int> &reference_status,const std::vector<double> &reference)
 {
     int covered[2][2]{};
@@ -157,8 +319,83 @@ void hbl_fields(const std::vector<double> &input,const std::vector<int> &rs,cons
     }
     std::printf("AIR5_HBL_FIELDS_PASS calls=%d carry_masks=%d dynamic_top/incident/similarity/outflow; untouched words exact\n",calls,resets);
 }
+void sponge()
+{
+    constexpr int n=8,halo=5;
+    int rank,np;
+    check(MPI_Comm_rank(MPI_COMM_WORLD,&rank));check(MPI_Comm_size(MPI_COMM_WORLD,&np));
+    const int origin=n*rank,nx=n*np;
+    void *handle=nullptr;
+    check(astr_device_state_create(rank,n,n,n,halo,1,&handle));
+    check(astr_device_air5_prepare(handle));
+    const AstrAir5ChemistryOptions options{1,0,0,1,1,32,0,1e-9,1e-13,0.,1.e-13};
+    check(astr_device_air5_chemistry_prepare(handle,&options));
+    const int lower[3]={rank==0?MPI_PROC_NULL:rank-1,MPI_PROC_NULL,MPI_PROC_NULL},
+        upper[3]={rank==np-1?MPI_PROC_NULL:rank+1,MPI_PROC_NULL,MPI_PROC_NULL},
+        ranks[3]={np,1,1},periodic[3]={0,0,1};
+    check(astr_device_transport_prepare(handle,MPI_Comm_c2f(MPI_COMM_WORLD),lower,upper,ranks,11,ASTR_HALO_PINNED,0,periodic));
+    AstrDeviceView q,carry;
+    check(astr_device_state_view(handle,ASTR_DEVICE_Q,&q));
+    check(astr_device_state_view(handle,ASTR_DEVICE_AIR5_CARRY,&carry));
+    std::vector<double> initial(size(q)),low(size(carry)),actual(initial.size()),actual_low(low.size());
+    auto index=[&](int i,int j,int k,int c) {
+        return i+static_cast<size_t>(nx+1)*(j+(n+1)*(k+(n+1)*c));
+    };
+    std::vector<long double> expected(index(nx,n,n,10)+1),work(expected.size());
+    for(int k=0;k<=n;++k)for(int j=0;j<=n;++j)for(int i=0;i<=nx;++i)for(int c=0;c<11;++c) {
+        const double base[]={.05,10.,0.,0.,6.e4,.03835,.01165,0.,0.,0.,1000.};
+        const int z=k%n;
+        const double high=c==0?base[c]:base[c]*(1.+(i*i+3*j*j+z*z)/2048.);
+        double residual=0.;
+        if(i>0&&i<nx&&j>0&&j<n&&c!=0)
+            residual=c==9?-1.e-24*(1+i+j+z):high*0x1p-55*(1+(i+j+z)%2);
+        expected[index(i,j,k,c)]=static_cast<long double>(high)-residual;
+        if(i>=origin && i<=origin+n) {
+            initial[offset(q,i-origin,j,k,c)]=high;
+            low[offset(carry,i-origin,j,k,c)]=residual;
+        }
+    }
+    const int first[3]={rank==0?1:0,1,0},last[3]={rank==np-1?n-1:n,n-1,n},
+        begin[2]={std::max(first[0],4-origin),3},end[2]={last[0],n-1};
+    std::vector<astr_numerical_real> sx((end[0]-begin[0]+1)*7*9,.04),sy((last[0]-first[0]+1)*5*9,.03);
+    check(astr_device_state_upload(handle,ASTR_DEVICE_Q,initial.data(),initial.size()*8));
+    check(astr_device_state_upload(handle,ASTR_DEVICE_AIR5_CARRY,low.data(),low.size()*8));
+    check(astr_device_sponge_prepare(handle,first,last,begin,end,sx.data(),sy.data()));
+    for(int axis=0;axis<2;++axis) {
+        for(int d=0;d<3;++d)check(astr_device_exchange_axis(handle,ASTR_DEVICE_Q,d,0));
+        check(astr_device_sponge_apply(handle,axis));
+        work=expected;
+        const long double sigma=axis==0?sx[0]:sy[0];
+        for(int k=0;k<=n;++k)for(int j=1;j<n;++j)for(int i=1;i<nx;++i)for(int c=0;c<11;++c) {
+            if(axis==0?i<4:j<3)continue;
+            auto value=[&](int a,int b,int d) {return expected[index(a,b,(d+n)%n,c)];};
+            work[index(i,j,k,c)]=(1.L-sigma)*value(i,j,k)+sigma/6.L*
+                (value(i-1,j,k)+value(i+1,j,k)+value(i,j-1,k)+value(i,j+1,k)+value(i,j,k-1)+value(i,j,k+1));
+        }
+        expected.swap(work);
+    }
+    check(astr_device_state_download(handle,ASTR_DEVICE_Q,actual.data(),actual.size()*8));
+    check(astr_device_state_download(handle,ASTR_DEVICE_AIR5_CARRY,actual_low.data(),actual_low.size()*8));
+    long double maximum=0.;
+    for(int k=0;k<=n;++k)for(int j=0;j<=n;++j)for(int i=0;i<=n;++i)for(int c=0;c<11;++c) {
+        const auto at=offset(q,i,j,k,c);
+        const long double effective=static_cast<long double>(actual[at])-actual_low[offset(carry,i,j,k,c)];
+        const long double target=expected[index(i+origin,j,k,c)];
+        maximum=fmaxl(maximum,fabsl(effective-target)/fmaxl(1.L,fabsl(target)));
+        if(c==9 && fabsl(effective-target)>3.e-38L)std::exit(26);
+    }
+    std::printf("AIR5_SPONGE rank %d effective scaled error %.3Le\n",rank,maximum);
+    if(maximum>3.e-16L)std::exit(25);
+    check(astr_device_state_destroy(&handle));
+}
+
 int main(int argc,char **argv)
 {
+    if(argc==2 && std::strcmp(argv[1],"--wall-velocity")==0) {wall_velocity();return 0;}
+    if(argc==2 && std::strcmp(argv[1],"--open-faces")==0) {open_faces();return 0;}
+    if(argc==2 && std::strcmp(argv[1],"--sponge")==0) {
+        MPI_Init(&argc,&argv);sponge();MPI_Finalize();return 0;
+    }
     if(argc!=3 && argc!=4)return 2;FILE *f=std::fopen(argv[1],"rb");if(!f)return 2;int n;
     if(std::fread(&n,4,1,f)!=1)return 2;std::vector<double> input(32*n),output(11*n);std::vector<int> status(n);
     if(std::fread(input.data(),8,input.size(),f)!=input.size())return 2;std::fclose(f);

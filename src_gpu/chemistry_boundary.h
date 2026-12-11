@@ -11,7 +11,11 @@ extern "C" {
  * Each status-producing stage resets the local failure slot: the caller must
  * perform the original global status release before entering the next stage. */
 int astr_device_air5_wall_lower_y(void *handle,double temperature,int preserve_all);
+/* Signed inward velocities in Fortran (i,k) order on this rank's lower wall. */
+int astr_device_air5_wall_velocity_upload(void *handle,const double *velocity,size_t count);
 int astr_device_air5_pressure_outlet_upper_x(void *handle,double pressure,int preserve_all);
+int astr_device_air5_hbl_open_face(void *handle,int axis,int skip_low,int skip_high,double pressure,int preserve_all);
+int astr_device_air5_hbl_open_edges(void *handle,const int lower[3],const int upper[3]);
 /* Target copies complete before prepare returns. Explicit updates reuse fixed
  * allocations; after prepare there is no per-application target upload.
  * Profile order is Fortran (j=0..upper_y,component=1..11), j fastest. */

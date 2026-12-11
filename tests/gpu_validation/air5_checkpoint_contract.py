@@ -24,6 +24,7 @@ def read_air5_contract(payload):
         offset+=16
     filter_control = (0,)*5
     activity_version,activity_threshold=1,0.0
+    terminal_policy=None
     seen=set()
     while offset<len(payload):
         magic=payload[offset:offset+8]
@@ -41,6 +42,12 @@ def read_air5_contract(payload):
             offset+=16
             if activity_version!=1 or not math.isfinite(activity_threshold) or activity_threshold<0:
                 raise ValueError('AIR5 activity control contract mismatch')
+        elif magic==b'ASTRPOS1' and offset+8<=len(payload):
+            policy,=struct.unpack_from('<q',payload,offset)
+            offset+=8
+            if policy not in (0,1):
+                raise ValueError('AIR5 ROS-2 terminal policy contract mismatch')
+            terminal_policy=('reject-only','project')[policy]
         else:
             raise ValueError('AIR5 numerical control version/size')
     primitive_reuse = payload[8+6*128:8+7*128].decode('ascii').strip() or 'off'
@@ -48,5 +55,6 @@ def read_air5_contract(payload):
     return dict(source_evaluation=source, integration_control=control,
                 primitive_reuse=primitive_reuse, chemistry_reductions=reductions,
                 activity_version=activity_version,activity_threshold=activity_threshold,
+                terminal_policy=terminal_policy,
                 filter_identity=filter_control, integration_offset=base+128,
                 filter_offset=base+144)

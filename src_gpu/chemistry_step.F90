@@ -61,6 +61,7 @@ contains
 #ifdef ASTR_BUILD_TESTING
       ,observe_raw,observe_filter &
 #endif
+      ,refresh_wall_velocity,post_update_sponge &
       ) result(status)
     type(c_ptr),intent(in) :: handle
     integer(c_int),intent(in) :: stage,first(:,:),last(:,:)
@@ -68,6 +69,7 @@ contains
     type(air5_rk_options),intent(in) :: options
     type(air5_rk_diagnostics),intent(out) :: diagnostics
     procedure(boundary_step) :: state_boundary,boundary_rhs
+    procedure(boundary_step),optional :: refresh_wall_velocity,post_update_sponge
 #ifdef ASTR_BUILD_TESTING
     procedure(boundary_step),optional :: observe_raw
     procedure(filter_observer),optional :: observe_filter
@@ -129,6 +131,14 @@ contains
       call check_api(air5_rk_update(handle,first(:,region),last(:,region),options%dt,a(stage),b(stage),c(stage), &
         merge(1_c_int,0_c_int,initial_stage)),comm,'transport RK update')
     enddo
+    if(present(post_update_sponge))then
+      status=post_update_sponge(handle)
+      if(status/=0)return
+    endif
+    if(present(refresh_wall_velocity)) then
+      status=refresh_wall_velocity(handle)
+      if(status/=0)return
+    endif
     status=state_boundary(handle)
     if(status/=0.or.stage/=3)return
     call check_api(air5_device_primitives(handle,[0_c_int,0_c_int,0_c_int],options%upper,options%preserve), &

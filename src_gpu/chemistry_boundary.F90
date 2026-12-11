@@ -4,6 +4,7 @@ module chemistry_device_boundary
   implicit none
   private
   public :: air5_wall_lower_y,air5_pressure_outlet_upper_x
+  public :: air5_wall_velocity_upload
   public :: air5_fixed_boundary_prepare,air5_fixed_boundary_apply
   public :: air5_profile_boundary_prepare,air5_profile_inflow_lower_x
   public :: air5_top_boundary_prepare,air5_hbl_outflow_upper_x,air5_farfield_upper_y,air5_hbl_boundary_carry_reset
@@ -45,6 +46,18 @@ module chemistry_device_boundary
       type(c_ptr),value :: handle
       integer(c_int),value :: characteristic_top,preserve
     end function
+    integer(c_int) function air5_hbl_open_face(handle,axis,skip_low,skip_high,pressure,preserve) &
+        bind(C,name='astr_device_air5_hbl_open_face')
+      import c_ptr,c_int,c_double
+      type(c_ptr),value :: handle
+      integer(c_int),value :: axis,skip_low,skip_high,preserve
+      real(c_double),value :: pressure
+    end function
+    integer(c_int) function air5_hbl_open_edges(handle,lower,upper) bind(C,name='astr_device_air5_hbl_open_edges')
+      import c_ptr,c_int
+      type(c_ptr),value :: handle
+      integer(c_int),intent(in) :: lower(3),upper(3)
+    end function
     integer(c_int) function air5_hbl_boundary_carry_reset(handle,lower,upper,characteristic_top) &
         bind(C,name='astr_device_air5_hbl_boundary_carry_reset')
       import c_ptr,c_int
@@ -80,6 +93,13 @@ module chemistry_device_boundary
       real(c_double),value :: temperature
       integer(c_int),value :: preserve
     end function
+    integer(c_int) function air5_wall_velocity_upload(handle,velocity,count) &
+        bind(C,name='astr_device_air5_wall_velocity_upload')
+      import c_ptr,c_int,c_double,c_size_t
+      type(c_ptr),value :: handle
+      real(c_double),intent(in) :: velocity(*)
+      integer(c_size_t),value :: count
+    end function
     integer(c_int) function air5_pressure_outlet_upper_x(handle,pressure,preserve) bind(C,name='astr_device_air5_pressure_outlet_upper_x')
       import c_ptr,c_int,c_double
       type(c_ptr),value :: handle
@@ -91,20 +111,25 @@ contains
   ! This is the original state-boundary order, not a transport/RK update.
   ! All communicator ranks call it; a failed stage prevents later faces/reset.
   integer(c_int) function air5_hbl_boundary_apply(handle,lower,upper,wall_temperature, &
-      characteristic,preserve,compensated,comm,failed_stage) result(status)
+      characteristic,preserve,compensated,comm,failed_stage,open_pressure) result(status)
     use mpi,only:MPI_Allreduce,MPI_INTEGER,MPI_MAX,MPI_SUCCESS,MPI_Abort
     type(c_ptr),intent(in) :: handle
     integer(c_int),intent(in) :: lower(3),upper(3),preserve,comm
     real(c_double),intent(in) :: wall_temperature
     logical,intent(in) :: characteristic,compensated
     integer(c_int),intent(out) :: failed_stage
+    real(c_double),intent(in),optional :: open_pressure
     integer(c_int) :: local_status,dynamic
     integer :: ierr,ignored
 
     status=0_c_int;failed_stage=0_c_int;local_status=0_c_int
     dynamic=merge(1_c_int,0_c_int,characteristic)
     if(upper(1)/=0)then
-      call check_boundary_api(air5_hbl_outflow_upper_x(handle,upper(2),dynamic,preserve),comm)
+      if(present(open_pressure))then
+        call check_boundary_api(air5_hbl_open_face(handle,0_c_int,lower(2),upper(2),open_pressure,preserve),comm)
+      else
+        call check_boundary_api(air5_hbl_outflow_upper_x(handle,upper(2),dynamic,preserve),comm)
+      endif
       call check_boundary_api(air5_device_check(handle,local_status),comm)
     endif
     call release_stage(1_c_int)
@@ -116,12 +141,18 @@ contains
     call release_stage(2_c_int)
     if(status/=0)return
     if(upper(2)/=0)then
-      call check_boundary_api(air5_farfield_upper_y(handle,dynamic,preserve),comm)
+      if(present(open_pressure))then
+        call check_boundary_api(air5_hbl_open_face(handle,1_c_int,lower(1),0_c_int,0.0_c_double,preserve),comm)
+      else
+        call check_boundary_api(air5_farfield_upper_y(handle,dynamic,preserve),comm)
+      endif
       call check_boundary_api(air5_device_check(handle,local_status),comm)
     endif
     call release_stage(3_c_int)
     if(status/=0)return
     if(lower(1)/=0)call check_boundary_api(air5_profile_inflow_lower_x(handle),comm)
+    if(present(open_pressure).and.(lower(1)/=0.or.upper(1)/=0).and.(lower(2)/=0.or.upper(2)/=0)) &
+      call check_boundary_api(air5_hbl_open_edges(handle,lower,upper),comm)
     if(compensated)call check_boundary_api(air5_hbl_boundary_carry_reset(handle,lower,upper,dynamic),comm)
   contains
     subroutine release_stage(stage)

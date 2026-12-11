@@ -7,7 +7,7 @@ sys.path.insert(0,str(ROOT/'scripts/input'))
 from convert_legacy_input import MODEL_ENVIRONMENT,convert_case,convert_controller,namelist
 
 
-def prepare_named_run(case,primary,environment,numerics=None,boundary_options=None,physics=None,boundary=None):
+def prepare_named_run(case,primary,environment,numerics=None,boundary_options=None,physics=None,boundary=None,chemistry=None):
     """Call after all fixture edits; preserve legacy fixed dt and update count."""
     case=Path(case)
     groups=convert_case((case/primary).read_text(),model_environment=environment)
@@ -19,6 +19,8 @@ def prepare_named_run(case,primary,environment,numerics=None,boundary_options=No
         groups['physics'].update(physics)
     if boundary is not None:
         groups['boundary'].update(boundary)
+    if chemistry is not None:
+        groups.setdefault('chemistry',{}).update(chemistry)
     main=namelist(groups)
     run=namelist(convert_controller((case/'datin/controller').read_text()))
     (case/'datin/input.case').write_text(main)

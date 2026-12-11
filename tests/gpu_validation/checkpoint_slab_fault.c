@@ -23,9 +23,11 @@ herr_t H5Dwrite(hid_t dataset, hid_t datatype, hid_t memory, hid_t file,
         H5Pget_dxpl_mpio(transfer, &mode) >= 0 && mode == H5FD_MPIO_INDEPENDENT) {
         int rank;
         MPI_Comm_rank(MPI_COMM_WORLD, &rank);
-        if (rank == 2) {
+        const char *selected = getenv("ASTR_CHECKPOINT_SLAB_FAULT_RANK");
+        const int fail_rank = selected == NULL ? 2 : atoi(selected);
+        if (rank == fail_rank) {
             injected = 1;
-            fprintf(stderr, "PIO injected single-group rank 2 H5Dwrite failure\n");
+            fprintf(stderr, "PIO injected single-group rank %d H5Dwrite failure\n", rank);
             return -1;
         }
     }

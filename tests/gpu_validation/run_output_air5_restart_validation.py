@@ -316,7 +316,9 @@ def launch(args, backend, ranks, name, steps, restore=None, interval=5, fault=No
     elif fault == "top_mode":
         env["ASTR_AIR5_TOP_MODE"] = "prescribed" if args.top_mode == "characteristic" else "characteristic"
     # Historical fixtures may still edit positional records; the solver only receives named input.
-    solver_command = [str(args.executable), "run", prepare_named_run(case,'datin/input.air5_c4',env)]
+    terminal_policy = getattr(args, 'ros2_terminal_policy', None)
+    chemistry = None if terminal_policy is None else {'ros2_terminal_policy': terminal_policy}
+    solver_command = [str(args.executable), "run", prepare_named_run(case,'datin/input.air5_c4',env,chemistry=chemistry)]
     if chemistry_failure_hook is not None:
         library, begin, end, pie = chemistry_failure_hook
         solver_command = ['env', f'LD_PRELOAD={Path(library).resolve(strict=True)}',

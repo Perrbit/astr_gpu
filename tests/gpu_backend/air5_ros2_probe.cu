@@ -1,5 +1,6 @@
 #include <cuda_runtime.h>
 #include "chemistry_ros2_math.cuh"
+#include "chemistry_terminal_projection.cuh"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -123,6 +124,198 @@ static double number(const char *text)
     if(end==text || *end!='\0') { std::fprintf(stderr,"invalid real argument: %s\n",text);std::exit(2); }
     return value;
 }
+// Replay one coupled half-step from q, carry and previous chemistry step.
+// The first fixed trial reports its failure before the adaptive controller
+// handles it; the second call reports the actual outcome with projection.
+__global__ void replay_half_kernel(int n,const double *inputs,double duration,double *outputs)
+{
+    using namespace astr::air5;
+    const int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=n)return;
+    const double *q=inputs+23*i,*saved_carry=q+11;
+    double *record=outputs+22*i,carry[6],candidate[6],error[6],atol[6],next,history=q[22];
+    for(int c=0;c<6;++c) {
+        carry[c]=saved_carry[5+c];
+        atol[c]=1.e-13*(c<5?q[0]:fmax(fabs(q[10]),1.));
+    }
+    const double first=history>0.?fmin(history,duration):duration;
+    bool retryable;
+    int rhs,jacobian;
+    Ros2TerminalTrial terminal;
+    record[0]=validate_ros2_candidate(q[0],q+1,q[4],q+5);
+    record[1]=ros2_fixed_step(q[0],q+1,q[4],q+5,first,candidate,error,retryable,rhs,jacobian,
+                             coupled,false,carry,false,&terminal);
+    record[2]=rhs;record[3]=terminal.formed;
+    record[4]=first;
+    for(int c=0;c<6;++c)carry[c]=saved_carry[5+c];
+    Ros2Counts counts;
+    record[5]=ros2_advance(q[0],q+1,q[4],q+5,duration,duration,1.e-9,atol,200000,record+9,next,
+                          counts,coupled,false,carry,&history,nullptr,nullptr,false,true,saved_carry);
+    record[6]=counts.accepted;record[7]=counts.rejected;record[8]=counts.projected;
+    for(int c=0;c<6;++c)record[15+c]=carry[c];
+    record[21]=history;
+}
+static int replay_half(const char *input_path,const char *output_path,double duration)
+{
+    FILE *file=std::fopen(input_path,"rb");
+    if(!file)return 2;
+    int n;
+    if(std::fread(&n,sizeof(n),1,file)!=1 || n<=0) { std::fclose(file);return 2; }
+    std::vector<double> inputs(size_t(n)*23),outputs(size_t(n)*22);
+    const bool complete=std::fread(inputs.data(),sizeof(double),inputs.size(),file)==inputs.size();
+    std::fclose(file);
+    if(!complete)return 2;
+    double *in,*out;
+    check(cudaMalloc(&in,inputs.size()*sizeof(double)));
+    check(cudaMalloc(&out,outputs.size()*sizeof(double)));
+    check(cudaMemcpy(in,inputs.data(),inputs.size()*sizeof(double),cudaMemcpyHostToDevice));
+    replay_half_kernel<<<(n+127)/128,128>>>(n,in,duration,out);
+    check(cudaGetLastError());
+    check(cudaMemcpy(outputs.data(),out,outputs.size()*sizeof(double),cudaMemcpyDeviceToHost));
+    check(cudaFree(in));check(cudaFree(out));
+    file=std::fopen(output_path,"wb");
+    if(!file)return 2;
+    const bool written=std::fwrite(outputs.data(),sizeof(double),outputs.size(),file)==outputs.size();
+    return std::fclose(file)==0 && written?0:2;
+}
+struct TrialInput { double words[17];double dt;int mode;bool source_only,project; };
+struct TrialRecord {
+    astr::air5::Ros2TerminalTrial terminal;
+    int status,rhs,jacobian,advance_status;
+    astr::air5::Ros2Counts counts;
+    double final[6],carry[6];
+};
+__global__ void capture_trial(TrialInput input,TrialRecord *record)
+{
+    double candidate[6],estimate[6],carry[6];
+    for(int v=0;v<6;++v)carry[v]=input.words[11+v];
+    bool retryable;
+    record->status=astr::air5::ros2_fixed_step(input.words[0],input.words+1,input.words[4],input.words+5,
+        input.dt,candidate,estimate,retryable,record->rhs,record->jacobian,input.mode,input.source_only,carry,
+        false,&record->terminal);
+    if(input.project) {
+        double atol[6],suggested;
+        for(int v=0;v<6;++v) {
+            atol[v]=1.e-13*(v<5?input.words[0]:fmax(fabs(input.words[10]),1.));
+            record->carry[v]=input.words[11+v];
+        }
+        record->advance_status=astr::air5::ros2_advance(input.words[0],input.words+1,input.words[4],input.words+5,
+            input.dt,input.dt,1.e-9,atol,1,record->final,suggested,record->counts,input.mode,input.source_only,
+            record->carry,nullptr,nullptr,nullptr,false,true);
+    }
+}
+static int read_trial(const char *input_path,TrialInput &input)
+{
+    int n;
+    FILE *file=std::fopen(input_path,"r");
+    if(!file)return 2;
+    bool valid=std::fscanf(file,"%d%lf%d",&n,&input.dt,&input.mode)==3 && n==1;
+    for(double &word:input.words)valid=valid && std::fscanf(file,"%lf",&word)==1;
+    std::fclose(file);
+    return valid?0:2;
+}
+static int trace_trial(const char *input_path,bool project)
+{
+    TrialInput input{};
+    if(read_trial(input_path,input)!=0)return 2;
+    const char *source=std::getenv("ASTR_AIR5_SOURCE_EVALUATION");
+    input.source_only=source&&std::strcmp(source,"source-only")==0;
+    input.project=project;
+    TrialRecord *device,record;
+    check(cudaMalloc(&device,sizeof(record)));
+    capture_trial<<<1,1>>>(input,device);
+    check(cudaGetLastError());check(cudaDeviceSynchronize());
+    check(cudaMemcpy(&record,device,sizeof(record),cudaMemcpyDeviceToHost));
+    check(cudaFree(device));
+    std::printf("status=%d terminal=%d rhs=%d jacobian=%d dt=%.17e\n",record.status,record.terminal.formed,
+        record.rhs,record.jacobian,input.dt);
+    if(record.terminal.formed)for(int v=0;v<6;++v)
+        std::printf("%d %.17e %.17e %.17e\n",v,record.terminal.high[v],record.terminal.carry[v],
+            record.terminal.estimate[v]);
+    if(project) {
+        std::printf("projected_status=%d accepted=%d rejected=%d projected=%d faces=%d max_scaled=%.17e\n",
+            record.advance_status,record.counts.accepted,record.counts.rejected,record.counts.projected,
+            record.counts.projection_faces,record.counts.max_projection);
+        for(int v=0;v<6;++v)std::printf("%d %.17e %.17e\n",v,record.final[v],record.carry[v]);
+    }
+    return 0;
+}
+struct TerminalGateRecord {bool accepted,unchanged;int faces;double error;};
+__global__ void terminal_gates(TrialInput input,TerminalGateRecord *output)
+{
+    using namespace astr::air5;
+    const int test=threadIdx.x;
+    auto &result=output[test];
+    const double *state=input.words+5,*carry=input.words+11;
+    constexpr double delta=1.e-10,rtol=1.e-9;
+    const double atol[6]={1.e-8,1.e-8,2.*delta/sqrt(6.),1.e-8,1.e-8,1.e-8};
+    Ros2TerminalTrial raw{};
+    double high[6],low[6];
+    for(int v=0;v<6;++v) { high[v]=raw.high[v]=state[v];low[v]=raw.carry[v]=carry[v]; }
+    raw.high[0]+=delta;
+    raw.high[2]-=delta;
+    if(test==1) raw.estimate[2]=.75*sqrt(6.)*(atol[2]+rtol*delta);
+    if(test==2) { raw.high[5]=0.;raw.carry[5]=0.; }
+    result.faces=0;
+    double component;
+    result.accepted=repair_ros2_terminal(input.words[0],input.words+1,input.words[4],state,carry,
+        raw,rtol,atol,nullptr,high,low,result.error,component,result.faces);
+    result.unchanged=true;
+    for(int v=0;v<6;++v)
+        result.unchanged=result.unchanged && __double_as_longlong(high[v])==__double_as_longlong(state[v])
+            && __double_as_longlong(low[v])==__double_as_longlong(carry[v]);
+}
+static int check_terminal_gates(const char *input_path)
+{
+    TrialInput input{};
+    if(read_trial(input_path,input)!=0)return 2;
+    TerminalGateRecord *device,records[3];
+    check(cudaMalloc(&device,sizeof(records)));
+    terminal_gates<<<1,3>>>(input,device);
+    check(cudaGetLastError());check(cudaDeviceSynchronize());
+    check(cudaMemcpy(records,device,sizeof(records),cudaMemcpyDeviceToHost));
+    check(cudaFree(device));
+    for(int i=0;i<3;++i)
+        std::printf("%d %d %d %d %.17e\n",i,records[i].accepted,records[i].unchanged,
+            records[i].faces,records[i].error);
+    return 0;
+}
+struct ProjectionInput {double rho,reference[5],reference_carry[5],raw[5],raw_carry[5],weight[5];};
+struct ProjectionRecord {int ok;astr::air5::SpeciesProjection result;};
+__global__ void probe_projection(const ProjectionInput *input,ProjectionRecord *record,int n)
+{
+    const int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=n)return;
+    const auto &x=input[i];
+    record[i]={};
+    record[i].ok=astr::air5::project_terminal_species(x.rho,x.reference,x.reference_carry,
+        x.raw,x.raw_carry,x.weight,record[i].result);
+}
+static int project_species(const char *input_path)
+{
+    FILE *file=std::fopen(input_path,"r");int n;
+    if(!file||std::fscanf(file,"%d",&n)!=1||n<=0)return 2;
+    std::vector<ProjectionInput> input(n);
+    for(auto &x:input) {
+        if(std::fscanf(file,"%lf",&x.rho)!=1)return 2;
+        for(double *row:{x.reference,x.reference_carry,x.raw,x.raw_carry,x.weight})
+            for(int s=0;s<5;++s)if(std::fscanf(file,"%lf",row+s)!=1)return 2;
+    }
+    std::fclose(file);
+    ProjectionInput *dx;ProjectionRecord *dy;std::vector<ProjectionRecord> output(n);
+    check(cudaMalloc(&dx,n*sizeof(*dx)));check(cudaMalloc(&dy,n*sizeof(*dy)));
+    check(cudaMemcpy(dx,input.data(),n*sizeof(*dx),cudaMemcpyHostToDevice));
+    probe_projection<<<(n+31)/32,32>>>(dx,dy,n);
+    check(cudaGetLastError());check(cudaDeviceSynchronize());
+    check(cudaMemcpy(output.data(),dy,n*sizeof(*dy),cudaMemcpyDeviceToHost));
+    check(cudaFree(dx));check(cudaFree(dy));
+    for(const auto &x:output) {
+        std::printf("%d %d %.17e",x.ok,x.result.faces,x.result.scaled_rms);
+        for(double v:x.result.high)std::printf(" %.17e",v);
+        for(double v:x.result.carry)std::printf(" %.17e",v);
+        std::putchar('\n');
+    }
+    return 0;
+}
 static int contracts(const char *input_path,const char *output_path)
 {
     FILE *f=std::fopen(input_path,"r");if(!f) return 2;
@@ -152,6 +345,11 @@ static int contracts(const char *input_path,const char *output_path)
 }
 int main(int argc,char **argv)
 {
+    if(argc==5 && std::strcmp(argv[1],"replay-half")==0) return replay_half(argv[2],argv[3],number(argv[4]));
+    if(argc==3 && std::strcmp(argv[1],"trace-trial")==0) return trace_trial(argv[2],false);
+    if(argc==3 && std::strcmp(argv[1],"project-trial")==0) return trace_trial(argv[2],true);
+    if(argc==3 && std::strcmp(argv[1],"project-species")==0) return project_species(argv[2]);
+    if(argc==3 && std::strcmp(argv[1],"terminal-gates")==0) return check_terminal_gates(argv[2]);
     if(argc==4 && std::strcmp(argv[1],"contracts")==0) return contracts(argv[2],argv[3]);
     const bool local=argc==12 && std::strcmp(argv[1],"local-activity")==0;
     if(!local && (argc<8 || argc>10 || std::strcmp(argv[1],"batch")!=0)) return 2;

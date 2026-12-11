@@ -188,6 +188,10 @@ _Avoid_: Filtering reactive species and then clipping or renormalizing them, tre
 The first production chemistry integrator is an adaptive second-order L-stable Rosenbrock method over five species densities and one vibrational modal-energy variable. One CUDA thread owns one cell-local adaptive solve and its private fixed-size linear algebra; threads are scheduled in warps and are not permanently assigned to physical CUDA cores.
 _Avoid_: Calling one thread one CUDA core, splitting reaction and V-T integration, treating register spill or adaptive warp divergence as already acceptable performance
 
+**Chemistry terminal-candidate projection**:
+A composition-only correction of an unaccepted final chemistry substep candidate. It enforces nonnegative species and the substep's elemental inventory without changing total energy or the candidate vibrational energy. The correction counts against the substep error budget before the candidate can be accepted.
+_Avoid_: Repairing an already accepted state, clipping a Runge-Kutta stage, treating boundary extrapolation or transport fluxes as chemistry, repartitioning modal energy during a composition-only correction
+
 **Reduced five-species two-temperature thermodynamics**:
 The first chemistry backend uses an ideal neutral-air mixture with fixed translational-rotational degrees of freedom, harmonic-oscillator vibrational energy for N2/O2/NO, and fixed species formation energies. Translational temperature is recovered algebraically from complete total energy, while the shared vibrational temperature is boundedly inverted from modal energy and composition.
 _Avoid_: NASA variable-heat-capacity thermodynamics, electronic excitation, rotational nonequilibrium, ions, electrons, claiming complete high-temperature-air coverage

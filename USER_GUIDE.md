@@ -1919,13 +1919,14 @@ air5reactor、air5postshock、air5normalshock、air5tgv、air5hbl、air5sbli
 | ASTR_AIR5_CHEMISTRY_REDUCTIONS | baseline / packed | 默认 baseline；有诊断的半步用4次归约，packed 合并为2次。report-steps 的非报告半步只作1次失败状态归约，两种模式都不跳过失败检查 |
 | chemistry.source_evaluation | joint / source-only | 默认 joint；source-only 仅供 GPU，将 ROS-2 第二阶段改为只计算实际使用的源项，不计算未使用的 Jacobian |
 | ASTR_AIR5_CHEMISTRY_BLOCK_SIZE | 128 / 32 | 默认 128；GPU 化学核的每块线程数，不改变节点对应关系或单元内运算顺序 |
-| ASTR_AIR5_CHEMISTRY_DISPATCH | general / specialized | 默认 general，GPU 在通用入口内判断是否收集诊断；specialized 由主机按同一标志选择报告或非报告入口，共享同一数值计算体，保留失败检查，不改变诊断频率或检查点格式；本地未测得稳定完整步收益 |
+| ASTR_AIR5_CHEMISTRY_DISPATCH | general / specialized | GPUFusion 上 project 默认 specialized，其余默认 general。specialized 由主机按同一标志选择报告或非报告入口，不改数值计算和诊断频率；在已测 gfx906 平台不建议给 project 显式指定 general |
 | ASTR_AIR5_FLUX_HALO | separate / packed / packed-overlap | 默认 separate，分别交换扩散通量字段；packed 合并为每方向一组 27/33 分量；packed-overlap 还在当前 MPI 请求期间预打包下一 MPI 方向。复用原传输后端，不改变物理节点、hm 层数或数值格式；增加按面面积增长的私有缓冲。已有本地短窗正确性及五轮完整步成本记录，不代表生产规模或 A800 性能验收 |
 | chemistry.low_activity_threshold | 非负实数，0关闭 | 默认0。正阈值按每化学半步的组分生成/消耗、化学和振动松弛能量、温度影响联合指标，决定是否保持该单元整个热化学半步不变。本地研究阈值1e-4已通过G1/G2留出、CPU/GPU及同策略精确续算；强活性短窗未触发跳过且没有整步收益，不推荐直接用于生产。精确和非精确恢复均要求同阈值、算法版本及化学策略；不支持恢复时切换筛选策略 |
 | ASTR_AIR5_LAUNCH_TUNING | fixed / auto | 默认 fixed，沿用原线程块；auto 在每次启动前期按 rank、化学半步及体内/顶面分别学习，扩散通量核单独学习，收齐样本后固定，不改变数值公式；已通过本地 NP1/NP2 功能及数值检查，平台和总体性能待测 |
 | ASTR_AIR5_CHEMISTRY_DIAGNOSTICS | every-step / report-steps | 默认 every-step；report-steps 只在报告步计算工作计数和极值，化学失败检查仍在每个半步执行 |
 | chemistry.chemistry_tolerance | baseline / loose / tight | 默认 baseline；三档 ROS-2 局部误差参数，具体数值见下文，不是完整 CFD 误差保证 |
 | chemistry.step_history | off / previous | 默认 off；previous 用上一化学调用的建议子步作为下一次试探初值，仍执行接受、拒绝和物理检查 |
+| chemistry.ros2_terminal_policy | project / reject-only | FP64 AIR5 C++ GPU 默认 project；CPU 和 CUDA Fortran 仍用 reject-only。只处理化学子步末态，合法末态沿原路径处理 |
 | chemistry.filter_mode | legacy / conservative-flux | 默认 legacy；conservative-flux 是显式选择的新保守通量式滤波，只有 lfilter=t 才施加滤波 |
 
 **化学求值与积分控制**
@@ -1933,6 +1934,13 @@ air5reactor、air5postshock、air5normalshock、air5tgv、air5hbl、air5sbli
 `source-only` 不改变第一阶段 Jacobian、6x6 LU、ROS-2 系数和误差估计。
 第二阶段仍检查实际源项、T/Tv、压力及模型有效域，但不再因未使用的
 Jacobian 非有限而拒绝该阶段。CPU 路径使用 `joint`。
+
+`project` 只在 ROS-2 子步末态出现负组分时尝试修正。投影保持密度、
+元素质量、总能量和候选振动能；若不能满足误差预算或恢复有效的双温状态，
+仍拒绝该化学子步。精确续算必须和检查点使用相同策略。缺少策略字段的
+既有 AIR5 检查点，C++ GPU 精确恢复时须在输入中显式指定 `reject-only`。
+GPUFusion 的 AIR5 化学耦合编译单元用独立 `-O1` 设备镜像规避已复现的
+gfx906 高优化级设备访问错误；其余计算模块保持原编译选项。
 
 三档容差的 `(rtol, atol_factor)` 分别为 `baseline=(1e-9,1e-13)`、
 `loose=(1e-8,1e-12)`、`tight=(1e-10,1e-14)`。组分与振动能使用各自的

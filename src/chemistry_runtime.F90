@@ -31,6 +31,7 @@ module chemistry_flow_runtime
   real(real64), protected, save, public :: air5_local_activity(2)=0.0_real64
   integer, parameter, public :: air5_local_activity_version=1
   integer, parameter, public :: air5_activity_algorithm_version=1
+  logical, protected, save, public :: air5_terminal_projection=.false.,air5_terminal_policy_explicit=.false.
   real(real64), allocatable, save, public :: air5_step_history(:,:,:)
 
   public :: air5_field_primitive_to_conservative
@@ -54,6 +55,9 @@ contains
   subroutine configure_air5_integration_control(im,jm,km)
     use mpi
     use ieee_arithmetic, only: ieee_is_finite
+#ifdef ASTR_GPU_CPP
+    use commvar, only: use_gpu
+#endif
     integer, intent(in) :: im,jm,km
     character(32) :: value
     integer :: status,ierr,local(5),lowest(5),highest(5),rank
@@ -62,6 +66,29 @@ contains
 
     if(integration_control_configured) return
     local=0
+    call get_case_option('ros2_terminal_policy',value,status=status)
+    air5_terminal_policy_explicit=status==0
+    if(air5_terminal_policy_explicit) then
+      select case(trim(value))
+      case('reject-only')
+        air5_terminal_projection=.false.
+      case('project')
+#ifdef ASTR_GPU_CPP
+        air5_terminal_projection=use_gpu
+        if(.not.use_gpu) local(3)=1
+#else
+        local(3)=1
+#endif
+      case default
+        local(3)=1
+      end select
+    elseif(status/=1) then
+      local(3)=1
+#ifdef ASTR_GPU_CPP
+    else
+      air5_terminal_projection=use_gpu
+#endif
+    endif
     call get_case_option('filter_mode',value,status=status)
     if(status/=1) then
       if(status/=0) local(3)=1
@@ -170,6 +197,10 @@ contains
     if(rank==0) write(*,'(A,I0,A,L1)') 'AIR5_INTEGRATION_CONTROL tolerance=', &
       air5_tolerance_choice,' history=',air5_history_enabled
     if(rank==0) write(*,'(A,3(1x,ES25.16E3))') 'AIR5_ODE rtol/atol_y/atol_ev_factor=',ode
+#ifdef ASTR_GPU_CPP
+    if(rank==0.and.use_gpu) write(*,'(2A)') 'AIR5_ROS2_TERMINAL_POLICY=', &
+      trim(merge('project    ','reject-only',air5_terminal_projection))
+#endif
     if(rank==0.and.air5_activity_threshold>0.0_real64) write(*,'(A,ES24.16,A,I0)') &
       'AIR5_LOW_ACTIVITY threshold=',air5_activity_threshold,' algorithm=',air5_activity_algorithm_version
   end subroutine configure_air5_integration_control

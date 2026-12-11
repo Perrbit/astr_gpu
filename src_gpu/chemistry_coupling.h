@@ -9,6 +9,7 @@ typedef struct AstrAir5ChemistryOptions {
     double rtol,atol_factor,activity_threshold;
     double ev_atol_factor;
     double local_activity[2];
+    int terminal_projection;
 } AstrAir5ChemistryOptions;
 typedef struct AstrAir5ChemistryReport {
     int status,max_counts[4],failure[6];
@@ -16,6 +17,7 @@ typedef struct AstrAir5ChemistryReport {
     int64_t minimum_bits[3],maximum_bits[2];
     double failure_q[11],failure_carry[6];
     int64_t vibration_only;
+    int64_t projected,projection_faces,max_projection_bits;
 #ifdef ASTR_AIR5_WORKLOAD_PROBE
     int64_t sum_counts[4];
 #endif

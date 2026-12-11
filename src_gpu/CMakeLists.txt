@@ -8,12 +8,25 @@ if(ASTR_MB8_TEST_NUMERICS)
   include("${CMAKE_SOURCE_DIR}/tests/gpu_backend/air5_mb8_test_kernels.cmake")
 endif()
 
+set(air5_chemistry_dispatch chemistry_coupling.cu)
+if(ASTR_GPU_CPP_BACKEND STREQUAL "gpufusion" AND ASTR_WITH_AIR5_CHEMISTRY)
+  # The gfx906 chemistry kernel faults at -O2/-O3 in the standalone context
+  # probe. Keep this self-contained device image out of the solver's LTO.
+  add_library(astr_air5_chemistry_dispatch OBJECT EXCLUDE_FROM_ALL chemistry_coupling.cu)
+  set_target_properties(astr_air5_chemistry_dispatch PROPERTIES CUDA_STANDARD 14
+    CUDA_STANDARD_REQUIRED YES CUDA_SEPARABLE_COMPILATION OFF POSITION_INDEPENDENT_CODE YES)
+  target_include_directories(astr_air5_chemistry_dispatch PRIVATE "${CMAKE_SOURCE_DIR}/src")
+  target_compile_options(astr_air5_chemistry_dispatch PRIVATE
+    "$<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;-O1>")
+  set(air5_chemistry_dispatch "$<TARGET_OBJECTS:astr_air5_chemistry_dispatch>")
+endif()
+
 add_library(astr_device_state STATIC EXCLUDE_FROM_ALL
   device_state.cu device_state.F90 device_halo.cu device_halo.F90
   halo_transport.cu halo_transport.F90
   fluid_explicit.cu fluid_explicit.F90 fluid_step.F90 fluid_diagnostics.cu
   chemistry_properties.cu chemistry_properties.F90
-  chemistry_coupling.cu chemistry_coupling.F90
+  ${air5_chemistry_dispatch} chemistry_coupling.F90
   chemistry_transport.cu chemistry_transport.F90 chemistry_faces.cu chemistry_diffusion.cu ${air5_candidate_sources}
   chemistry_convection_budget.cu
   chemistry_boundary.F90 chemistry_step.F90

@@ -808,6 +808,47 @@ int astr::exchange_keep_w1_ends(State &s,const int send_width[2],const int recv_
     return 0;
 }
 
+namespace astr {
+int exchange_sponge_carry(State &s,int axis,Packet *low,Packet *high)
+{
+    if(!s.transport)return ASTR_DEVICE_NOT_ALLOCATED;
+    auto &t=*s.transport;
+    if(t.active)return ASTR_DEVICE_INVALID_ARGUMENT;
+    const auto carry=s.fields[ASTR_DEVICE_AIR5_CARRY].view;
+    const int n1=s.upper[(axis+1)%3]+1,n2=s.upper[(axis+2)%3]+1;
+    const size_t count=static_cast<size_t>(n1)*n2*carry.extent[3],bytes=count*sizeof(Packet);
+    const size_t blocks=(count+threads-1)/threads;
+    if(t.sizes[axis]==1) {
+        if(!t.periodic[axis])return 0;
+        pack<<<blocks,threads,0,s.stream>>>(carry,axis,s.upper[axis],1,1,n1,n2,count,high,low,true,true);
+        return finish_launch(s);
+    }
+    const int peers[2]={t.lower[axis],t.upper[axis]};
+    const bool pinned=t.mode==ASTR_HALO_PINNED;
+    Packet *received[2]={low,high};
+    pack<<<blocks,threads,0,s.stream>>>(carry,axis,s.upper[axis],1,1,n1,n2,count,
+        t.send_device[0],t.send_device[1],peers[0]!=MPI_PROC_NULL,peers[1]!=MPI_PROC_NULL);
+    int status=finish_launch(s);if(status)return status;
+    if(pinned)for(int side=0;side<2;++side)if(peers[side]!=MPI_PROC_NULL) {
+        status=static_cast<int>(cudaMemcpyAsync(t.send_host[side],t.send_device[side],bytes,cudaMemcpyDeviceToHost,s.stream));
+        if(status)return status;
+    }
+    status=static_cast<int>(cudaStreamSynchronize(s.stream));if(status)return status;
+    for(int side=0;side<2;++side) {
+        const int from=1-side;
+        status=MPI_Sendrecv(pinned?t.send_host[side]:t.send_device[side],static_cast<int>(count),packet_mpi_type,
+            peers[side],side,pinned?t.recv_host[from]:received[from],static_cast<int>(count),packet_mpi_type,
+            peers[from],side,t.communicator,MPI_STATUS_IGNORE);
+        if(status!=MPI_SUCCESS)return status;
+        if(pinned && peers[from]!=MPI_PROC_NULL) {
+            status=static_cast<int>(cudaMemcpyAsync(received[from],t.recv_host[from],bytes,cudaMemcpyHostToDevice,s.stream));
+            if(status)return status;
+        }
+    }
+    return static_cast<int>(cudaStreamSynchronize(s.stream));
+}
+}
+
 extern "C" int astr_device_air5_compensation_axis(void *handle,int axis,int normalize)
 {
     if(!handle || axis<1 || axis>3 || normalize<0 || normalize>1)return ASTR_DEVICE_INVALID_ARGUMENT;

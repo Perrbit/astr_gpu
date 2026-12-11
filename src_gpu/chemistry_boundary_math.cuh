@@ -66,7 +66,8 @@ __device__ inline int pressure_outlet(const double inner[11],double target,bool 
     temperature=target/(new_rho*r);
     return primitive_to_conservative(new_rho,u,temperature,y,tv,result);
 }
-__device__ inline int isothermal_wall(const double one[11],const double two[11],double wall_t,bool preserve,double result[11])
+__device__ inline int isothermal_wall(const double one[11],const double two[11],double wall_t,bool preserve,double result[11],
+    double wall_velocity=0.)
 {
     for(int c=0;c<11;++c)result[c]=0.;
     double rho_one,rho_two,u_one[3],u_two[3],t_one,t_two,y_one[5],y_two[5],tv_one,tv_two,p_one,p_two;
@@ -74,7 +75,50 @@ __device__ inline int isothermal_wall(const double one[11],const double two[11],
     status=conservative_to_primitive(two,preserve,rho_two,u_two,t_two,y_two,tv_two,p_two);if(status)return status;
     const double wall_p=(4.*p_one-p_two)/3.;if(wall_p<=0)return invalid_density;
     double r=0.;for(int s=0;s<5;++s)r+=(y_one[s]*data::ru)/data::molar_mass[s];
-    const double wall_rho=wall_p/(r*wall_t),velocity[3]={};
+    const double wall_rho=wall_p/(r*wall_t),velocity[3]={0.,wall_velocity,0.};
     return primitive_to_conservative(wall_rho,velocity,wall_t,y_one,wall_t,result);
+}
+__device__ inline double zero_gradient(double one,double two) {return (4.*one-two)/3.;}
+
+__device__ inline int open_face(const double one[11],const double two[11],bool outlet,
+    double target,bool preserve,double result[11])
+{
+    double r1,r2,u1[3],u2[3],t,y1[5],y2[5],tv1,tv2,p1,p2;
+    int status=conservative_to_primitive(one,preserve,r1,u1,t,y1,tv1,p1);if(status)return status;
+    status=conservative_to_primitive(two,preserve,r2,u2,t,y2,tv2,p2);if(status)return status;
+    double rho=zero_gradient(r1,r2),p=zero_gradient(p1,p2),u[3],y[5],r=0.,cv=0.;
+    if(!(rho>0.))return invalid_density;
+    if(!pressure_in_domain(p))return out_of_domain;
+    for(int d=0;d<3;++d)u[d]=zero_gradient(u1[d],u2[d]);
+    double theta=1.;
+    bool limit_composition=false;
+    for(int s=0;s<5;++s) {
+        y[s]=zero_gradient(y1[s],y2[s]);
+        if(y[s]<0.) {
+            limit_composition=true;
+            theta=fmin(theta,y1[s]/(y1[s]-y[s]));
+        }
+    }
+    if(limit_composition) {
+        // Round the bound inward for the same slope used in the fused update.
+        theta=nextafter(theta,0.);
+        for(int s=0;s<5;++s)y[s]=fma(theta,y[s]-y1[s],y1[s]);
+    }
+    for(int s=0;s<5;++s) {
+        r+=y[s]*gas_constant(s);cv+=y[s]*cv_tr(s);
+    }
+    if(outlet) {
+        const double gamma=1.+r/cv,c=sqrt(gamma*p/rho);
+        if(u[0]<=0.)return out_of_domain;
+        if(u[0]<c) {
+            const double dp=target-p;
+            u[0]-=dp/(rho*c);
+            rho+=dp/(c*c);
+            if(!(rho>0.))return invalid_density;
+            if(u[0]<=0. || u[0]>=sqrt(gamma*target/rho))return out_of_domain;
+            p=target;
+        }
+    }
+    return primitive_to_conservative(rho,u,p/(rho*r),y,zero_gradient(tv1,tv2),result);
 }
 }}}

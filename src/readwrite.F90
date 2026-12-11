@@ -2370,6 +2370,10 @@ module readwrite
     use commvar, only: lcomb,flowtype,lfilter,limmbou,rkscheme,lrestart,numq,ndims,conschm,difschm
     use commarray, only: q
     use sponge_layer, only: lsponge
+#ifdef ASTR_GPU_CPP
+    use commvar, only: use_gpu,spg_def
+    use bc, only: bctype
+#endif
     use fludyna, only: updatefvar
     use chemistry_compensation, only: configure_air5_compensation,air5_carry
     use chemistry_flow_runtime, only: configure_air5_integration_control
@@ -2377,7 +2381,7 @@ module readwrite
     character(len=32) :: value,restart_mode
     character(len=5) :: name
     integer :: choice,low,high,status,length,ierr,m,version
-    logical :: present_version,present_high,present_carry
+    logical :: present_version,present_high,present_carry,unsupported_sponge
     if(lcomb) call configure_air5_integration_control(im,jm,km)
     value='off'
     call get_case_option('compensation',value,length,status)
@@ -2391,9 +2395,18 @@ module readwrite
     call MPI_Allreduce(choice,high,1,MPI_INTEGER,MPI_MAX,MPI_COMM_WORLD,ierr)
     if(low<0 .or. low/=high) error stop 'invalid or inconsistent ASTR_AIR5_COMPENSATION'
     if(choice==1) then
-      if(.not.lcomb .or. numq/=11 .or. ndims/=3 .or. limmbou .or. lsponge .or. &
+#ifdef ASTR_GPU_CPP
+      if(use_gpu.and.flowtype=='air5hbl'.and.spg_def=='layer'.and.all(bctype==[11,21,41,50,1,1]))then
+        unsupported_sponge=.false.
+      else
+        unsupported_sponge=lsponge
+      endif
+#else
+      unsupported_sponge=lsponge
+#endif
+      if(.not.lcomb .or. numq/=11 .or. ndims/=3 .or. limmbou .or. unsupported_sponge .or. &
          rkscheme/='rk3' .or. (trim(flowtype)/='air5hbl' .and. trim(flowtype)/='air5sbli')) &
-        error stop 'compensation requires AIR5 HBL/SBLI RK3 without immersed body or sponge'
+        error stop 'AIR5 compensation requires HBL/SBLI RK3, no immersed body, and a supported sponge configuration'
       if(lfilter.and.(conschm(4:4)/='e'.or.difschm(4:4)/='e')) &
         error stop 'compensated AIR5 filtering requires explicit schemes'
       if(lfilter) then

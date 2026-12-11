@@ -486,16 +486,19 @@ module bc
     profile_inflow_mach_pressure_enabled=profile_inflow_mach_pressure
   end function profile_inflow_mach_pressure_enabled
   !
-  subroutine configure_wall_blowing
+  subroutine configure_wall_blowing(air5_wall)
     use commvar, only: lrestart
     use output_input_resources, only: wall_source_path
     implicit none
+    logical,intent(in),optional :: air5_wall
     integer :: fh,i,ich,env_status,env_length
-    logical :: lexist
+    logical :: lexist,air5_profile
     character(len=1400) :: filewbs,filephase
     character(len=32) :: mode
 
     if(wall_blowing_configured) return
+    air5_profile=.false.
+    if(present(air5_wall)) air5_profile=air5_wall
 
     if(mpirank==0) then
       mode='current'
@@ -571,9 +574,9 @@ module bc
     call bcast(wall_blowing_nmod_z)
     call bcast(wall_blowing_phase)
     if(wall_blowing_legacy_random) then
-      if(trim(flowtype)/='bl' .or. ndims/=3 .or. numq/=5 .or. &
-         bctype(3)/=41) &
-        stop 'legacy_random wall forcing requires 3D five-variable bl with lower bc41'
+      if(ndims/=3.or.bctype(3)/=41.or. &
+        .not.((trim(flowtype)=='bl'.and.numq==5).or.(air5_profile.and.trim(flowtype)=='air5hbl'.and.numq==11))) &
+        stop 'legacy_random wall forcing requires a 3D bl or AIR5 HBL with lower bc41'
       if(lrestart) stop 'legacy_random restart requires RNG state support; not yet admitted'
       if(wall_blowing_xa>=wall_blowing_xb .or. &
          wall_blowing_xb>=wall_blowing_xc .or. wall_blowing_nmod_z<1) &

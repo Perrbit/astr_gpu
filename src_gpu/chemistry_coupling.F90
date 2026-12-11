@@ -8,12 +8,14 @@ module chemistry_device_coupling
     real(c_double) :: rtol,atol_factor,activity_threshold
     real(c_double) :: ev_atol_factor
     real(c_double) :: local_activity(2)=0.0_c_double
+    integer(c_int) :: terminal_projection=0
   end type
   type,bind(C),public :: air5_device_report
     integer(c_int) :: status,max_counts(4),failure(6)
     integer(c_int64_t) :: skipped,total,minimum_bits(3),maximum_bits(2)
     real(c_double) :: failure_q(11),failure_carry(6)
     integer(c_int64_t) :: vibration_only
+    integer(c_int64_t) :: projected,projection_faces,max_projection_bits
 #ifdef ASTR_AIR5_WORKLOAD_PROBE
     integer(c_int64_t) :: sum_counts(4)
 #endif
@@ -76,6 +78,7 @@ contains
 
     local%status=0;local%max_counts=0;local%failure=0;local%skipped=0;local%total=0
     local%vibration_only=0
+    local%projected=0;local%projection_faces=0;local%max_projection_bits=0
     local%minimum_bits=0;local%maximum_bits=0;local%failure_q=0;local%failure_carry=0
 #ifdef ASTR_AIR5_WORKLOAD_PROBE
     local%sum_counts=0
