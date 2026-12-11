@@ -107,18 +107,41 @@ __device__ inline int open_face(const double one[11],const double two[11],bool o
     for(int s=0;s<5;++s) {
         r+=y[s]*gas_constant(s);cv+=y[s]*cv_tr(s);
     }
+    const double tv=zero_gradient(tv1,tv2);
     if(outlet) {
         const double gamma=1.+r/cv,c=sqrt(gamma*p/rho);
         if(u[0]<=0.)return out_of_domain;
         if(u[0]<c) {
             const double dp=target-p;
-            u[0]-=dp/(rho*c);
-            rho+=dp/(c*c);
-            if(!(rho>0.))return invalid_density;
-            if(u[0]<=0. || u[0]>=sqrt(gamma*target/rho))return out_of_domain;
+            const double corrected_u=u[0]-dp/(rho*c),corrected_rho=rho+dp/(c*c);
+            if(!(corrected_rho>0.))return invalid_density;
+            if(corrected_u<=0. || corrected_u>=sqrt(gamma*target/corrected_rho)) {
+                // Limit the incoming pressure correction, not the extrapolated flow.
+                // Keep the admissible stored state to avoid rounding across sonic.
+                status=primitive_to_conservative(rho,u,p/(rho*r),y,tv,result);
+                if(status!=ok)return status;
+                double lower=0.,upper=1.;
+                for(int iteration=0;iteration<64;++iteration) {
+                    const double fraction=.5*(lower+upper);
+                    if(fraction==lower || fraction==upper)break;
+                    const double delta=fraction*dp;
+                    const double trial_rho=rho+delta/(c*c),trial_p=p+delta;
+                    const double trial_u[3]={u[0]-delta/(rho*c),u[1],u[2]};
+                    double trial[11],sound,recovered[3];
+                    if(trial_rho>0. && trial_u[0]>0. && trial_u[0]<sqrt(gamma*trial_p/trial_rho) &&
+                       primitive_to_conservative(trial_rho,trial_u,trial_p/(trial_rho*r),y,tv,trial)==ok &&
+                       frozen_sound(trial,sound,recovered)==ok && recovered[0]>0. && recovered[0]<sound) {
+                        lower=fraction;
+                        for(int m=0;m<11;++m)result[m]=trial[m];
+                    } else upper=fraction;
+                }
+                return ok;
+            }
+            u[0]=corrected_u;
+            rho=corrected_rho;
             p=target;
         }
     }
-    return primitive_to_conservative(rho,u,p/(rho*r),y,zero_gradient(tv1,tv2),result);
+    return primitive_to_conservative(rho,u,p/(rho*r),y,tv,result);
 }
 }}}

@@ -181,8 +181,27 @@ void open_faces()
         if(status!=astr::air5::invalid_composition)std::exit(36);
         initial[offset(q,3,jm-1,0,9)]=frozen[0][9];
     }
+    // C17 step 67, RK3: the full prescribed-pressure correction crosses sonic.
+    constexpr double near_sonic[2][11]={
+        {4.34408747975945173e-03,5.37606503747995479e+00,1.02529990312957953e-01,-2.82706882392967986e-08,
+         1.64664998708810890e+04,3.33191415975660687e-03,1.01216151197697788e-03,2.83029623407842113e-12,
+         1.18016229282630535e-08,3.57264338146833584e-12,2.58930897392972793e+03},
+        {4.32748207571527922e-03,5.37878993789344939e+00,9.89868595494790837e-02,-6.42345728788851465e-08,
+         1.64636141787647575e+04,3.31917781902635106e-03,1.00829244695045108e-03,2.82583346017981116e-12,
+         1.18033477410471503e-08,3.56490119194097818e-12,2.59291309812150894e+03}};
+    for(int k=0;k<=km;++k)for(int j=1;j<jm;++j)for(int n=0;n<2;++n)for(int c=0;c<11;++c)
+        initial[offset(q,im-1-n,j,k,c)]=near_sonic[n][c];
+    check(astr_device_state_upload(handle,ASTR_DEVICE_Q,initial.data(),initial.size()*8));
+    check(astr_device_air5_hbl_open_face(handle,0,1,1,4656.,0));
+    int status;check(astr_device_air5_check(handle,&status));check(status);
+    check(astr_device_state_download(handle,ASTR_DEVICE_Q,first.data(),first.size()*8));
+    const double density=get(first,im,2,0,0),u=get(first,im,2,0,1)/density;
+    // The limiting pressure is about 4745.254 Pa, above the incompatible target.
+    if(!(density>4.34898e-3 && density<4.34900e-3 && u>1235.9 && u<1236.0))std::exit(47);
+    for(int i=im+1;i<=im+halo;++i)for(int c=0;c<11;++c)
+        if(get(first,i,2,0,c)!=get(first,im,2,0,c))std::exit(48);
     check(astr_device_state_destroy(&handle));
-    std::puts("AIR5_OPEN_FACES_PASS pressure regimes, top extrapolation, corners and limited trace NO on both faces");
+    std::puts("AIR5_OPEN_FACES_PASS pressure regimes, near-sonic correction, top extrapolation, corners and limited trace NO");
 }
 
 void fields(const std::vector<double> &input,const std::vector<int> &reference_status,const std::vector<double> &reference)

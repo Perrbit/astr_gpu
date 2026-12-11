@@ -23,7 +23,9 @@ int release_sponge(SpongePlan *plan)
 {
     if(!plan) return 0;
     int status=0;
-    void *pointers[]={plan->region[0].coefficient,plan->region[1].coefficient,plan->work,plan->carry.face[0][0]};
+    void *pointers[]={plan->region[0].coefficient,plan->region[1].coefficient,plan->work,
+        plan->carry.face[0][0],plan->carry.face[0][1],plan->carry.face[1][0],
+        plan->carry.face[1][1],plan->carry.face[2][0],plan->carry.face[2][1]};
     for(void *p:pointers) if(p) {
         const int result=static_cast<int>(cudaFree(p));
         if(status==0) status=result;
@@ -117,21 +119,15 @@ extern "C" int astr_device_sponge_prepare(void *parent,const int first[3],const 
     if(status==0 && maximum)
         status=static_cast<int>(cudaMalloc(&plan->work,(compensated?2:1)*q.extent[3]*maximum*sizeof(Real)));
     if(status==0 && compensated) {
-        size_t total=0,area[3];
-        for(int d=0;d<3;++d) {
+        // Use allocation base addresses for the six device MPI receive slots.
+        for(int d=0;d<3 && status==0;++d) {
             plan->carry.upper[d]=s.upper[d];
-            area[d]=static_cast<size_t>(s.upper[(d+1)%3]+1)*(s.upper[(d+2)%3]+1)*q.extent[3];
-            total+=2*area[d];
-        }
-        Real *faces=nullptr;
-        status=static_cast<int>(cudaMalloc(&faces,total*sizeof(Real)));
-        if(status==0) {
-            Real *next=faces;
-            for(int d=0;d<3;++d)for(int side=0;side<2;++side) {
-                plan->carry.face[d][side]=next;
-                next+=area[d];
+            const size_t bytes=static_cast<size_t>(s.upper[(d+1)%3]+1)*(s.upper[(d+2)%3]+1)*q.extent[3]*sizeof(Real);
+            for(int side=0;side<2 && status==0;++side) {
+                Real *&face=plan->carry.face[d][side];
+                status=static_cast<int>(cudaMalloc(&face,bytes));
+                if(status==0) status=static_cast<int>(cudaMemsetAsync(face,0,bytes,s.stream));
             }
-            status=static_cast<int>(cudaMemsetAsync(faces,0,total*sizeof(Real),s.stream));
         }
     }
     const int synchronized=static_cast<int>(cudaStreamSynchronize(s.stream));
