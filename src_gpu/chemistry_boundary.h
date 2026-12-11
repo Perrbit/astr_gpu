@@ -15,6 +15,7 @@ int astr_device_air5_wall_lower_y(void *handle,double temperature,int preserve_a
 int astr_device_air5_wall_velocity_upload(void *handle,const double *velocity,size_t count);
 int astr_device_air5_pressure_outlet_upper_x(void *handle,double pressure,int preserve_all);
 int astr_device_air5_hbl_open_face(void *handle,int axis,int skip_low,int skip_high,double pressure,int preserve_all);
+int astr_device_air5_hbl_backflow_prepare(void *handle,const double reference[10]);
 int astr_device_air5_hbl_open_edges(void *handle,const int lower[3],const int upper[3]);
 /* Target copies complete before prepare returns. Explicit updates reuse fixed
  * allocations; after prepare there is no per-application target upload.

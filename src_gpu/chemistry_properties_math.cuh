@@ -34,37 +34,56 @@ __device__ inline int validate_state(double rho,const double z[5])
     for(int s=0;s<5;++s) density+=z[s];
     return fabs(density-rho)>1.e-10*fmax(rho,1.) ? invalid_composition : ok;
 }
-__device__ inline bool pressure_in_domain(double p)
-{
-    const double tolerance=64.*DBL_EPSILON*data::pressure_max;
-    return finite(p) && p>=data::pressure_min-tolerance && p<=data::pressure_max+tolerance;
-}
 __device__ inline double gas_constant(int s) { return data::ru/data::molar_mass[s]; }
 __device__ inline double cv_tr(int s) { return data::cv_tr_factor[s]*gas_constant(s); }
 __device__ inline double species_ev(int s,double tv)
 {
     const double theta=data::theta_v[s];
-    return theta>0 ? gas_constant(s)*theta/(exp(theta/tv)-1.) : 0.;
+    if(theta<=0.) return 0.;
+    const double x=theta/tv;
+    if(x>500.) return gas_constant(s)*theta*exp(-x)/(-expm1(-x));
+    return gas_constant(s)*theta/(x<1.e-4?expm1(x):exp(x)-1.);
 }
 __device__ inline double species_cvv(int s,double tv)
 {
     const double theta=data::theta_v[s];
     if(theta<=0) return 0;
-    const double x=theta/tv,e=exp(x);
+    const double x=theta/tv;
+    if(x>300. || x<1.e-4) {
+        const double e=exp(-x);
+        if(e==0.)return 0.;
+        const double ratio=x/(-expm1(-x));
+        return gas_constant(s)*ratio*ratio*e;
+    }
+    const double e=exp(x);
     return gas_constant(s)*x*x*e/((e-1.)*(e-1.));
 }
 __device__ inline double species_vibrational_difference(int s,double t,double tv)
 {
     const double theta=data::theta_v[s];
     if(theta<=0) return 0;
-    const double a=theta/t,b=theta/tv,delta=theta*((t-tv)/(t*tv));
-    return gas_constant(s)*theta*exp(a)*expm1(delta)/(expm1(a)*expm1(b));
+    if(t==tv) return 0.;
+    const double a=theta/t,b=theta/tv;
+    if(a<=300. && b<=300. && a>=1.e-4 && b>=1.e-4) {
+        const double delta=theta*((t-tv)/(t*tv));
+        return gas_constant(s)*theta*exp(a)*expm1(delta)/(expm1(a)*expm1(b));
+    }
+    const double e=exp(-fmin(a,b));
+    if(e==0.) return 0.;
+    const double delta=((t-tv)/fmax(t,tv))*fmax(a,b);
+    const double factor=copysign(-expm1(-fabs(delta)),delta);
+    return (gas_constant(s)*theta*e/(-expm1(-a)))*(factor/(-expm1(-b)));
 }
 __device__ inline void species_vibrational_pair(int s,double tv,double &energy,double &cv)
 {
     energy=0;cv=0;
     if(data::theta_v[s]<=0) return;
-    const double x=data::theta_v[s]/tv,e=exp(x),denominator=e-1.,r=gas_constant(s);
+    const double x=data::theta_v[s]/tv;
+    if(x>300. || x<1.e-4) {
+        energy=species_ev(s,tv);cv=species_cvv(s,tv);
+        return;
+    }
+    const double e=exp(x),denominator=e-1.,r=gas_constant(s);
     energy=r*data::theta_v[s]/denominator;
     cv=r*x*x*e/(denominator*denominator);
 }
@@ -74,12 +93,12 @@ __device__ inline int ev_from_tv(const double z[5],double tv,double &ev)
     int status=validate_species(z);
     if(status!=ok) return status;
     if(!finite(tv)) return nonfinite;
-    if(tv<data::temperature_min || tv>data::temperature_max) return out_of_domain;
+    if(tv<=0.) return out_of_domain;
     double vibrating=0;
     for(int s=0;s<5;++s) if(data::theta_v[s]>0) vibrating+=z[s];
     if(vibrating<=DBL_MIN) return no_vibrational_capacity;
     for(int s=0;s<5;++s) ev+=z[s]*species_ev(s,tv);
-    return ok;
+    return finite(ev)?ok:nonfinite;
 }
 __device__ inline int tv_from_ev(const double z[5],double ev,double &tv)
 {
@@ -87,6 +106,7 @@ __device__ inline int tv_from_ev(const double z[5],double ev,double &tv)
     int status=validate_species(z);
     if(status!=ok) return status;
     if(!finite(ev)) return nonfinite;
+    if(ev<=0.) return out_of_domain;
     double vibrating=0;
     for(int s=0;s<5;++s) if(data::theta_v[s]>0) vibrating+=z[s];
     if(vibrating<=DBL_MIN) return no_vibrational_capacity;
@@ -95,14 +115,25 @@ __device__ inline int tv_from_ev(const double z[5],double ev,double &tv)
     if(status!=ok) return status;
     status=ev_from_tv(z,data::temperature_max,ev_upper);
     if(status!=ok) return status;
-    const double tolerance=8.*DBL_EPSILON*fmax(fmax(fabs(ev_lower),fabs(ev)),1.);
-    if(ev<ev_lower-tolerance || ev>ev_upper+tolerance) return out_of_domain;
-    if(fabs(ev-ev_lower)<=tolerance) { tv=data::temperature_min;return ok; }
-    if(fabs(ev-ev_upper)<=tolerance) { tv=data::temperature_max;return ok; }
     double lower=data::temperature_min,upper=data::temperature_max;
+    const bool inside=ev>=ev_lower && ev<=ev_upper;
+    const double tolerance=8.*DBL_EPSILON*(inside?fmax(ev,1.):ev);
+    if(ev==ev_lower)return ok;
+    if(ev==ev_upper) { tv=upper;return ok; }
+    if(ev<ev_lower) { upper=lower;lower=0.; }
+    while(ev>ev_upper) {
+        lower=upper;
+        if(upper==DBL_MAX)return nonconverged;
+        upper=upper>DBL_MAX*.5?DBL_MAX:2.*upper;
+        status=ev_from_tv(z,upper,ev_upper);
+        if(status==nonfinite)break; // Overflow is an upper bracket for a finite target.
+        if(status!=ok)return status;
+    }
     for(int iteration=0;iteration<96;++iteration) {
-        tv=.5*(lower+upper);
+        tv=lower+.5*(upper-lower);
+        if(tv<=0.) return nonconverged;
         status=ev_from_tv(z,tv,ev_trial);
+        if(status==nonfinite) {upper=tv;continue;}
         if(status!=ok) return status;
         if(fabs(ev_trial-ev)<=tolerance) return ok;
         if(ev_trial<ev) lower=tv;else upper=tv;
@@ -119,7 +150,7 @@ __device__ inline int q5_from_state(double rho,const double momentum[3],const do
     if(rho<=0) return invalid_density;
     int status=validate_species(z);
     if(status!=ok) return status;
-    if(ev<0 || t<data::temperature_min || t>data::temperature_max) return out_of_domain;
+    if(ev<0 || t<=0.) return out_of_domain;
     double cv=0,formation=0;
     for(int s=0;s<5;++s) {
         cv+=z[s]*cv_tr(s);
@@ -128,12 +159,12 @@ __device__ inline int q5_from_state(double rho,const double momentum[3],const do
     const double kinetic=(momentum[0]*momentum[0]+momentum[1]*momentum[1]+
         momentum[2]*momentum[2])/(2.*rho);
     q5=kinetic+cv*t+ev+formation;
-    return ok;
+    return finite(q5)?ok:nonfinite;
 }
 __device__ inline int temperature_from_q5(double rho,const double momentum[3],const double z[5],
                                          double ev,double q5,double &t)
 {
-    t=data::temperature_min;
+    t=0.;
     if(!finite(rho)||!finite(ev)||!finite(q5)) return nonfinite;
     for(int d=0;d<3;++d) if(!finite(momentum[d])) return nonfinite;
     if(rho<=0) return invalid_density;
@@ -150,10 +181,7 @@ __device__ inline int temperature_from_q5(double rho,const double momentum[3],co
         momentum[2]*momentum[2])/(2.*rho);
     t=(q5-kinetic-ev-formation)/cv;
     if(!finite(t)) return nonfinite;
-    const double tolerance=64.*DBL_EPSILON*data::temperature_max;
-    if(t<data::temperature_min-tolerance || t>data::temperature_max+tolerance) return out_of_domain;
-    t=fmin(fmax(t,data::temperature_min),data::temperature_max);
-    return ok;
+    return t>0.?ok:out_of_domain;
 }
 __device__ inline int temperature_derivatives(const double z[5],double t,double dz[5],double &dev)
 {
@@ -162,7 +190,7 @@ __device__ inline int temperature_derivatives(const double z[5],double t,double 
     int status=validate_species(z);
     if(status!=ok) return status;
     if(!finite(t)) return nonfinite;
-    if(t<data::temperature_min || t>data::temperature_max) return out_of_domain;
+    if(t<=0.) return out_of_domain;
     double cv=0;
     for(int s=0;s<5;++s) cv+=z[s]*cv_tr(s);
     if(cv<=DBL_MIN) return invalid_composition;
@@ -177,7 +205,7 @@ __device__ inline int tv_derivatives(const double z[5],double tv,double dz[5],do
     int status=validate_species(z);
     if(status!=ok) return status;
     if(!finite(tv)) return nonfinite;
-    if(tv<data::temperature_min || tv>data::temperature_max) return out_of_domain;
+    if(tv<=0.) return out_of_domain;
     double cv=0;
     for(int s=0;s<5;++s) cv+=z[s]*species_cvv(s,tv);
     if(cv<=DBL_MIN) return no_vibrational_capacity;
@@ -191,9 +219,10 @@ __device__ inline int pressure(const double z[5],double t,double &p)
     int status=validate_species(z);
     if(status!=ok) return status;
     if(!finite(t)) return nonfinite;
-    if(t<data::temperature_min || t>data::temperature_max) return out_of_domain;
+    if(t<=0.) return out_of_domain;
     for(int s=0;s<5;++s) p+=z[s]*gas_constant(s)*t;
-    return ok;
+    if(!finite(p))return nonfinite;
+    return p>0.?ok:out_of_domain;
 }
 __device__ inline int frozen_sound(const double q[11],double &sound,double velocity[3])
 {
@@ -267,7 +296,7 @@ __device__ inline int transport_properties(double t,double tv,double p,const dou
     for(int s=0;s<5;++s) { mus[s]=0;mixture[s]=0; }
     for(int i=0;i<25;++i) binary[i]=0;
     if(!finite(t)||!finite(tv)||!finite(p)) return nonfinite;
-    if(t<=0 || tv<=0 || !pressure_in_domain(p)) return out_of_domain;
+    if(t<=0 || tv<=0 || p<=0) return out_of_domain;
     double fraction_sum=0,mole_sum=0,mole[5],ks[5],kvs[5],phi[25];
     for(int s=0;s<5;++s) {
         if(!finite(y[s])) return nonfinite;

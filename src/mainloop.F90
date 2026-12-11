@@ -152,7 +152,7 @@ module mainloop
     else
       open(fhand_err,file='errnode.log')
     endif
-    call crashcheck
+    call crashcheck(.false.)
     call select_next_dt()
     call sample_completed_mean_statistics(0.0_real_kind)
     call complete_restored_output_probe(loop_counter,rkfirst_pending)
@@ -181,7 +181,7 @@ module mainloop
       phase_started=insitu_clock()
       call time_integration_rk
       call report_insitu_timing('rk_call_inclusive',phase_started,nstep+1)
-      call crashcheck
+      call crashcheck(.true.)
       call report_insitu_timing('advance_inclusive',phase_started,nstep+1)
 #if defined(_CUDA) && defined(ASTR_BUILD_TESTING)
       call check_profile_device_sample_gpu()
@@ -1499,7 +1499,7 @@ module mainloop
   !| -------------                                                     |
   !| 27-Nov-2018: Created by J. Fang @ Warrington                      |
   !+-------------------------------------------------------------------+
-  subroutine crashcheck
+  subroutine crashcheck(completed_step)
 #ifdef ASTR_GPU_CPP
     use commvar, only: use_gpu
     use fluid_runtime, only: cpp_check_state
@@ -1517,12 +1517,13 @@ module mainloop
 #endif
     !
     ! local data
+    logical,intent(in) :: completed_step
     integer :: i,j,k,l,fh,ii,jj,kk
     logical :: ltocrash
     !
 #ifdef ASTR_GPU_CPP
     if(use_gpu) then
-      call cpp_check_state()
+      call cpp_check_state(completed_step)
       return
     endif
 #endif

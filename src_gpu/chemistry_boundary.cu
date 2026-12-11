@@ -9,6 +9,7 @@ struct Air5BoundaryPlan {
     double *fixed=nullptr,*profile=nullptr,*top=nullptr,*x_top=nullptr,*top_spacing=nullptr;
     double *wall_velocity=nullptr;
     double origin=0.,incident_x=0.;bool incident=false;
+    air5::boundary::BackflowReference backflow{};
 };
 int release_air5_boundary(Air5BoundaryPlan *plan)
 {
@@ -86,7 +87,7 @@ __global__ void farfield_kernel(AstrDeviceView q,const double *refs,const double
 }
 struct BoundaryEnds {int low[3],high[3];};
 __global__ void hbl_open_face_kernel(AstrDeviceView q,int axis,int upper,int span,int nz,int halo,
-    int skip_low,int skip_high,double pressure,bool preserve,int *failure)
+    int skip_low,int skip_high,double pressure,bool preserve,astr::air5::boundary::BackflowReference backflow,int *failure)
 {
     const int width=span-skip_low-skip_high;
     const int id=blockIdx.x*blockDim.x+threadIdx.x;if(id>=width*nz)return;
@@ -98,7 +99,8 @@ __global__ void hbl_open_face_kernel(AstrDeviceView q,int axis,int upper,int spa
         one[c]=data[astr::offset(q,outlet?upper-1:cross,outlet?cross:upper-1,k,c+1)];
         two[c]=data[astr::offset(q,outlet?upper-2:cross,outlet?cross:upper-2,k,c+1)];
     }
-    const int status=astr::air5::boundary::open_face(one,two,outlet,pressure,preserve,result);
+    const int status=astr::air5::boundary::open_face(one,two,outlet,pressure,preserve,result,
+        outlet && backflow.temperature>0.?&backflow:nullptr);
     if(status) {atomicMax(failure,status);return;}
     for(int n=upper;n<=upper+halo;++n)for(int c=0;c<11;++c)
         data[astr::offset(q,outlet?n:cross,outlet?cross:n,k,c+1)]=result[c];
@@ -227,6 +229,18 @@ extern "C" int astr_device_air5_hbl_outflow_upper_x(void *handle,int top,int dyn
     hbl_outflow_kernel<<<(count+255)/256,256,0,s.stream>>>(s.fields[ASTR_DEVICE_Q].view,s.upper[0],s.upper[1]+1,s.upper[2]+1,
         s.halo,dynamic!=0,top!=0,preserve!=0,s.air5_failure);return astr::finish_launch(s);
 }
+extern "C" int astr_device_air5_hbl_backflow_prepare(void *handle,const double reference[10])
+{
+    if(!handle || !reference)return ASTR_DEVICE_INVALID_ARGUMENT;
+    auto &s=*static_cast<astr::State *>(handle);
+    const int status=boundary_plan(s);if(status)return status;
+    auto &ref=s.air5_boundary->backflow;
+    ref.temperature=reference[0];ref.tv=reference[1];
+    for(int i=0;i<5;++i)ref.y[i]=reference[2+i];
+    ref.tangent[0]=reference[7];ref.tangent[1]=reference[8];
+    ref.normal_mach=reference[9];
+    return 0;
+}
 extern "C" int astr_device_air5_hbl_open_face(void *handle,int axis,int skip_low,int skip_high,double pressure,int preserve)
 {
     if(!handle || axis<0 || axis>1 || skip_low<0 || skip_low>1 || skip_high<0 || skip_high>1 ||
@@ -236,8 +250,9 @@ extern "C" int astr_device_air5_hbl_open_face(void *handle,int axis,int skip_low
     if(s.upper[axis]<2 || span<=skip_low+skip_high)return ASTR_DEVICE_INVALID_ARGUMENT;
     const int status=static_cast<int>(cudaMemsetAsync(s.air5_failure,0,sizeof(int),s.stream));if(status)return status;
     const size_t count=static_cast<size_t>(span-skip_low-skip_high)*nz;
+    const auto backflow=s.air5_boundary?s.air5_boundary->backflow:astr::air5::boundary::BackflowReference{};
     hbl_open_face_kernel<<<(count+255)/256,256,0,s.stream>>>(s.fields[ASTR_DEVICE_Q].view,axis,s.upper[axis],span,nz,
-        s.halo,skip_low,skip_high,pressure,preserve!=0,s.air5_failure);
+        s.halo,skip_low,skip_high,pressure,preserve!=0,backflow,s.air5_failure);
     return astr::finish_launch(s);
 }
 extern "C" int astr_device_air5_hbl_open_edges(void *handle,const int lower[3],const int upper[3])

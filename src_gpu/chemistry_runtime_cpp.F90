@@ -10,9 +10,7 @@ module chemistry_runtime_cpp
   use commarray, only: q,dxi,jacob,x
   use parallel, only: isize,jsize,ksize,mpileft,mpiright,mpidown,mpiup,mpiback,mpifront,mpirank,lio, &
     irk,krk,mpi_jmin
-  use chemistry_air5_data, only: air5_temperature_min_k,air5_pressure_min_pa,air5_pressure_max_pa
   use chemistry_flow_state, only: air5_conservative_to_primitive
-  use chemistry_thermo, only: air5_species_vibrational_energy
   use chemistry_flow_runtime
   use chemistry_flow_solver, only: air5_filter_configuration
   use chemistry_compensation, only: air5_compensated,air5_carry
@@ -49,13 +47,14 @@ module chemistry_runtime_cpp
   logical,save :: sponge_layers(2)=.false.
   integer,allocatable,save :: wall_rng_before_sample(:)
   real(c_double),save :: outlet_pressure,wall_temperature
+  real(c_double),save,protected,public :: air5_outlet_backflow_mach=0.0_c_double
 contains
   subroutine initialize_air5_cpp(handle,transport_mode)
     type(c_ptr),intent(in) :: handle
     integer(c_int),intent(in) :: transport_mode
     type(air5_device_options) :: chemistry
     integer(c_int) :: lower(3),upper(3),periodic(3),scalar,flux_mode
-    integer :: s,status
+    integer :: status
     integer :: filter_global(3),filter_offset(3)
     character(14),parameter :: flux_modes(0:2)=[character(14)::'separate','packed','packed-overlap']
     character(32) :: value
@@ -132,9 +131,7 @@ contains
       options%wall_axis=high_order_wall_axis-1
       options%wall_family=merge(1,0,high_order_adiabatic_wall_enabled)
     endif
-    do s=1,5
-      options%floor(s)=air5_species_vibrational_energy(s,air5_temperature_min_k)
-    enddo
+    options%floor=0.0_c_double
     value=''
     call get_case_option('source_evaluation',value,status=status)
     call require(status==1.or.(status==0.and.any(value==[character(32)::'joint','source-only'])), &
@@ -207,8 +204,18 @@ contains
         call air5_conservative_to_primitive(farfield_q,rho_ref,u_ref,t_ref,y_ref,tv_ref,p_ref,status)
         call check(status,'AIR5 outlet reference state')
         outlet_pressure=p_ref*pout
-        call require(outlet_pressure>=air5_pressure_min_pa.and.outlet_pressure<=air5_pressure_max_pa, &
-          'AIR5 bc21 outlet pressure is outside the AIR5 property range')
+        call require(ieee_is_finite(outlet_pressure).and.outlet_pressure>0.0_c_double, &
+          'AIR5 bc21 outlet pressure must be finite and positive')
+        call get_case_option('outlet_backflow_mach',value,status=status)
+        air5_outlet_backflow_mach=0.0_c_double
+        if(status==0) then
+          read(value,*,iostat=status) air5_outlet_backflow_mach
+          call require(status==0.and.air5_outlet_backflow_mach>1.0_c_double, &
+            'AIR5 bc21 outlet_backflow_mach must be greater than one')
+        endif
+        if(physical_high(1)==1) &
+          call check(air5_hbl_backflow_prepare(handle,[t_ref,tv_ref,y_ref,u_ref(2:3),air5_outlet_backflow_mach]), &
+            'AIR5 bc21 backflow reference')
         if(lio)write(*,'(a,es23.15)') 'ASTR_CPP_AIR5_OPEN_FACES x+=bc21 y+=bc50 outlet_pressure_Pa=',outlet_pressure
       else if(physical_high(2)==1)then
         call get_air5_incident_top(incident,incident_x,incident_q)

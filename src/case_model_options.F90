@@ -5,7 +5,7 @@ module case_model_options
   private
   public :: reset_model_options,read_model_group,publish_model_options,get_case_option
   public :: write_model_option_receipt,apply_ode_tolerances,apply_local_activity
-  integer,parameter :: count=38,token_length=1024
+  integer,parameter :: count=39,token_length=1024
   real(real64),parameter :: unset=-huge(0.0_real64)
   character(40),parameter :: keys(count)=[character(40) :: &
     'profile_inflow_mode','wall_blowing_mode','nscbc_farfield_mode','high_order_wall_mode', &
@@ -16,7 +16,7 @@ module case_model_options
     'source_mode','chemistry_tolerance','filter_mode','convection_limiter','diffusion_limiter', &
     'top_mode','top_tau','compensation','compensation_restart','step_history', &
     'low_activity_threshold','source_evaluation','ode_rtol','ode_atol_y','ode_atol_ev_factor', &
-    'local_activity_threshold','local_vt_threshold','ros2_terminal_policy']
+    'local_activity_threshold','local_vt_threshold','ros2_terminal_policy','outlet_backflow_mach']
   character(48),parameter :: retired(count)=[character(48) :: &
     'ASTR_PROFILE_INFLOW_MODE','ASTR_WALL_BLOWING_MODE','ASTR_NSCBC_FARFIELD_MODE','ASTR_HIGH_ORDER_WALL_MODE', &
     'ASTR_CONSERVATIVE_BOUNDARY_FILE','ASTR_NSCBC_FARFIELD_RHO','ASTR_NSCBC_FARFIELD_U','ASTR_NSCBC_FARFIELD_V', &
@@ -27,7 +27,7 @@ module case_model_options
     'ASTR_AIR5_SOURCE_MODE','ASTR_AIR5_CHEMISTRY_TOLERANCE','ASTR_AIR5_FILTER_MODE', &
     'ASTR_AIR5_CONVECTION_LIMITER','ASTR_AIR5_DIFFUSION_LIMITER','ASTR_AIR5_TOP_MODE','ASTR_AIR5_TOP_TAU', &
     'ASTR_AIR5_COMPENSATION','ASTR_AIR5_COMPENSATION_RESTART','ASTR_AIR5_STEP_HISTORY', &
-    'ASTR_AIR5_LOW_ACTIVITY','ASTR_AIR5_SOURCE_EVALUATION','','','','','','']
+    'ASTR_AIR5_LOW_ACTIVITY','ASTR_AIR5_SOURCE_EVALUATION','','','','','','','']
   character(token_length),save :: tokens(count)=''
   character(64) :: profile_inflow_mode='',wall_blowing_mode='',nscbc_farfield_mode='',high_order_wall_mode=''
   character(token_length) :: conservative_boundary_file=''
@@ -41,6 +41,7 @@ module case_model_options
   real(real64) :: shuosher_shock_x=unset,top_tau=unset,low_activity_threshold=unset
   real(real64) :: ode_rtol=unset,ode_atol_y=unset,ode_atol_ev_factor=unset
   real(real64) :: local_activity_threshold=unset,local_vt_threshold=unset
+  real(real64) :: outlet_backflow_mach=unset
 contains
   subroutine reset_model_options()
     tokens=''
@@ -55,6 +56,7 @@ contains
     shuosher_shock_x=unset;top_tau=unset;low_activity_threshold=unset
     ode_rtol=unset;ode_atol_y=unset;ode_atol_ev_factor=unset
     local_activity_threshold=unset;local_vt_threshold=unset
+    outlet_backflow_mach=unset
   end subroutine
 
   subroutine read_model_group(unit,group,status,message)
@@ -64,7 +66,8 @@ contains
     character(*),intent(out) :: message
     namelist /boundary_options/ profile_inflow_mode,wall_blowing_mode,nscbc_farfield_mode, &
       high_order_wall_mode,conservative_boundary_file,nscbc_farfield_rho,nscbc_farfield_u, &
-      nscbc_farfield_v,nscbc_farfield_w,nscbc_farfield_t,nscbc_farfield_shock_x,nscbc_farfield_shock_angle_deg
+      nscbc_farfield_v,nscbc_farfield_w,nscbc_farfield_t,nscbc_farfield_shock_x,nscbc_farfield_shock_angle_deg, &
+      outlet_backflow_mach
     namelist /transport_options/ perfect_gas_prandtl,sutherland_temperature_k,channel_force_mode,channel_force_fixed
     namelist /initial_conditions/ shuosher_shock_x
     namelist /precision_options/ gpu_precision_mode,gpu_mixed_candidate,gpu_mp_positivity
@@ -106,6 +109,7 @@ contains
       call number(33,ode_rtol);call number(34,ode_atol_y);call number(35,ode_atol_ev_factor)
       call number(36,local_activity_threshold);call number(37,local_vt_threshold)
       tokens(38)=ros2_terminal_policy
+      call number(39,outlet_backflow_mach)
       ! No physical value is ever fetched from the process environment.
       do i=1,count
         if(len_trim(retired(i))==0) cycle

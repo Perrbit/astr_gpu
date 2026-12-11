@@ -159,8 +159,8 @@ __device__ inline double translational_margin(const double q[11])
     if(q[0]<=0)return -DBL_MAX;
     double thermal=q[4]-q[10];
     for(int s=0;s<5;++s) {
-        if(fused)thermal=fma(-q[5+s],fma(data::temperature_min,cv_tr(s),data::formation_energy[s]),thermal);
-        else thermal-=q[5+s]*(data::formation_energy[s]+data::temperature_min*cv_tr(s));
+        if(fused)thermal=fma(-q[5+s],data::formation_energy[s],thermal);
+        else thermal-=q[5+s]*data::formation_energy[s];
     }
     const double twice_kinetic=fused ? fma(q[3],q[3],fma(q[2],q[2],q[1]*q[1])) :
         q[1]*q[1]+q[2]*q[2]+q[3]*q[3];
@@ -170,7 +170,7 @@ template<bool fused=false>
 __device__ inline bool state_admissible(const double q[11],const double floor[5])
 {
     for(int s=0;s<5;++s)if(q[5+s]<0)return false;
-    return q[0]>0 && vibrational_excess<fused>(q[10],q+5,floor)>=0 && translational_margin<fused>(q)>=0;
+    return q[0]>0 && q[10]>0 && vibrational_excess<fused>(q[10],q+5,floor)>=0 && translational_margin<fused>(q)>0;
 }
 __device__ inline int constraint_mask(const double q[11],const double floor[5],int &species_mask)
 {
@@ -185,7 +185,7 @@ __device__ inline int constraint_mask(const double q[11],const double floor[5],i
 template<bool fused=false>
 __device__ inline bool face_state_admissible(const double q[11],const double floor[5],bool species_budget)
 {
-    return species_budget?q[0]>0 && vibrational_excess<fused>(q[10],q+5,floor)>=0 && translational_margin<fused>(q)>=0
+    return species_budget?q[0]>0 && q[10]>0 && vibrational_excess<fused>(q[10],q+5,floor)>=0 && translational_margin<fused>(q)>0
                          :state_admissible<fused>(q,floor);
 }
 template<bool fused=false>

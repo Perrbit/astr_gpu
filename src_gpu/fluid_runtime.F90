@@ -847,13 +847,15 @@ contains
     write(phase,'(a,i0)') 'step',nstep
     call report_device_memory(phase)
   end subroutine
-  subroutine cpp_check_state()
+  subroutine cpp_check_state(completed_step)
+    logical,intent(in) :: completed_step
 #ifdef ASTR_FIXED_SINGLE_TEMPERATURE
     if(lcomb) return  ! Initialization and every committed coupled stage already validate the state.
 #endif
 #ifdef ASTR_AIR5_CHEMISTRY
     if(lcomb)then
-      call check_air5_cpp_state(context)
+      ! The AIR5 advance has already checked the last committed state.
+      if(.not.completed_step) call check_air5_cpp_state(context)
       return
     endif
 #endif

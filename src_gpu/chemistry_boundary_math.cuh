@@ -2,6 +2,9 @@
 #include "chemistry_properties_math.cuh"
 
 namespace astr { namespace air5 { namespace boundary {
+struct BackflowReference {
+    double temperature=0.,tv=0.,y[5]{},tangent[2]{},normal_mach=0.;
+};
 __device__ inline int similarity_farfield(const double base[11],double origin,double x,double result[11])
 {
     for(int c=0;c<11;++c)result[c]=0.;
@@ -51,7 +54,7 @@ __device__ inline int hbl_outflow(const double one[11],const double two[11],bool
 __device__ inline int pressure_outlet(const double inner[11],double target,bool preserve,double result[11])
 {
     for(int c=0;c<11;++c)result[c]=0.;
-    if(!pressure_in_domain(target))return out_of_domain;
+    if(!finite(target)||target<=0.)return out_of_domain;
     double rho,u[3],temperature,y[5],tv,pressure;
     int status=conservative_to_primitive(inner,preserve,rho,u,temperature,y,tv,pressure);if(status)return status;
     if(u[0]<=0)return out_of_domain;
@@ -73,27 +76,51 @@ __device__ inline int isothermal_wall(const double one[11],const double two[11],
     double rho_one,rho_two,u_one[3],u_two[3],t_one,t_two,y_one[5],y_two[5],tv_one,tv_two,p_one,p_two;
     int status=conservative_to_primitive(one,preserve,rho_one,u_one,t_one,y_one,tv_one,p_one);if(status)return status;
     status=conservative_to_primitive(two,preserve,rho_two,u_two,t_two,y_two,tv_two,p_two);if(status)return status;
-    const double wall_p=(4.*p_one-p_two)/3.;if(wall_p<=0)return invalid_density;
+    const double extrapolated_p=(4.*p_one-p_two)/3.;
+    const double wall_p=finite(extrapolated_p) && extrapolated_p>0.?extrapolated_p:p_one;
     double r=0.;for(int s=0;s<5;++s)r+=(y_one[s]*data::ru)/data::molar_mass[s];
     const double wall_rho=wall_p/(r*wall_t),velocity[3]={0.,wall_velocity,0.};
     return primitive_to_conservative(wall_rho,velocity,wall_t,y_one,wall_t,result);
 }
 __device__ inline double zero_gradient(double one,double two) {return (4.*one-two)/3.;}
 
+__device__ inline int pressure_outlet_backflow(double rho,const double u[3],double p,double sound,double target,
+    const BackflowReference &ref,double result[11])
+{
+    if(!finite(target) || target<=0.)return out_of_domain;
+    double r=0.,cv=0.;
+    for(int s=0;s<5;++s) {r+=ref.y[s]*gas_constant(s);cv+=ref.y[s]*cv_tr(s);}
+    const double rt=r*ref.temperature,a=sqrt((1.+r/cv)*rt);
+    if(u[0]<=-sound) {
+        // All characteristics enter from the supplied external state.
+        if(!(ref.normal_mach>1.))return out_of_domain;
+        const double velocity[3]={-ref.normal_mach*a,ref.tangent[0],ref.tangent[1]};
+        return primitive_to_conservative(target/rt,velocity,ref.temperature,ref.y,ref.tv,result);
+    }
+    const double impedance=rho*sound;
+    if(!finite(a)||!(a>0.)||!finite(impedance)||!(impedance>0.))return out_of_domain;
+    // Intersect the linear outgoing characteristic with the stagnation or sonic endpoint.
+    const double predicted=u[0]+(p-target)/impedance;
+    const double normal=fmax(-a,fmin(0.,predicted));
+    const double face_pressure=normal==predicted?target:fma(impedance,u[0]-normal,p);
+    const double velocity[3]={normal,ref.tangent[0],ref.tangent[1]};
+    return primitive_to_conservative(face_pressure/rt,velocity,ref.temperature,ref.y,ref.tv,result);
+}
+
 __device__ inline int open_face(const double one[11],const double two[11],bool outlet,
-    double target,bool preserve,double result[11])
+    double target,bool preserve,double result[11],const BackflowReference *backflow=nullptr)
 {
     double r1,r2,u1[3],u2[3],t,y1[5],y2[5],tv1,tv2,p1,p2;
     int status=conservative_to_primitive(one,preserve,r1,u1,t,y1,tv1,p1);if(status)return status;
     status=conservative_to_primitive(two,preserve,r2,u2,t,y2,tv2,p2);if(status)return status;
-    double rho=zero_gradient(r1,r2),p=zero_gradient(p1,p2),u[3],y[5],r=0.,cv=0.;
-    if(!(rho>0.))return invalid_density;
-    if(!pressure_in_domain(p))return out_of_domain;
-    for(int d=0;d<3;++d)u[d]=zero_gradient(u1[d],u2[d]);
+    double rho=zero_gradient(r1,r2),p=zero_gradient(p1,p2),tv=zero_gradient(tv1,tv2),u[3],y[5],r=0.,cv=0.;
+    const bool extrapolate=finite(rho) && rho>0. && finite(p) && p>0. && finite(tv) && tv>0.;
+    if(!extrapolate) {rho=r1;p=p1;tv=tv1;}
+    for(int d=0;d<3;++d)u[d]=extrapolate?zero_gradient(u1[d],u2[d]):u1[d];
     double theta=1.;
     bool limit_composition=false;
     for(int s=0;s<5;++s) {
-        y[s]=zero_gradient(y1[s],y2[s]);
+        y[s]=extrapolate?zero_gradient(y1[s],y2[s]):y1[s];
         if(y[s]<0.) {
             limit_composition=true;
             theta=fmin(theta,y1[s]/(y1[s]-y[s]));
@@ -107,15 +134,13 @@ __device__ inline int open_face(const double one[11],const double two[11],bool o
     for(int s=0;s<5;++s) {
         r+=y[s]*gas_constant(s);cv+=y[s]*cv_tr(s);
     }
-    const double tv=zero_gradient(tv1,tv2);
     if(outlet) {
         const double gamma=1.+r/cv,c=sqrt(gamma*p/rho);
-        if(u[0]<=0.)return out_of_domain;
+        if(u[0]<0.)return backflow?pressure_outlet_backflow(rho,u,p,c,target,*backflow,result):out_of_domain;
         if(u[0]<c) {
             const double dp=target-p;
             const double corrected_u=u[0]-dp/(rho*c),corrected_rho=rho+dp/(c*c);
-            if(!(corrected_rho>0.))return invalid_density;
-            if(corrected_u<=0. || corrected_u>=sqrt(gamma*target/corrected_rho)) {
+            if(!(corrected_rho>0.) || corrected_u<=0. || corrected_u>=sqrt(gamma*target/corrected_rho)) {
                 // Limit the incoming pressure correction, not the extrapolated flow.
                 // Keep the admissible stored state to avoid rounding across sonic.
                 status=primitive_to_conservative(rho,u,p/(rho*r),y,tv,result);

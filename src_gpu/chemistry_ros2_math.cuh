@@ -29,9 +29,7 @@ __device__ inline int validate_ros2_candidate(double rho,const double momentum[3
     if(status!=ok) return status;
     status=tv_from_ev(state,state[5],tv);
     if(status!=ok) return status;
-    status=pressure(state,t,p);
-    if(status!=ok) return status;
-    return pressure_in_domain(p)?ok:out_of_domain;
+    return pressure(state,t,p);
 }
 __device__ inline int ros2_fixed_step(double rho,const double momentum[3],double q5,const double state[6],
     double step,double candidate[6],double estimate[6],bool &retryable,int &rhs_evaluations,

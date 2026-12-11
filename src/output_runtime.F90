@@ -59,7 +59,7 @@ module output_runtime
     compact_statistics_requested,compact_statistics_supported, &
     initialize_compact_statistics_gpu=>initialize_compact_statistics_cpp
 #ifdef ASTR_AIR5_CHEMISTRY
-  use chemistry_runtime_cpp, only: air5_wall_sample_state
+  use chemistry_runtime_cpp, only: air5_wall_sample_state,air5_outlet_backflow_mach
   use chemistry_mean_statistics_cpp, only: initialize_air5_mean_statistics_cpp,complete_air5_mean_statistics_cpp_file, &
     slice_air5_mean_info_cpp,air5_mean_statistics_cpp_device_bytes
   use chemistry_conservation_cpp, only: configure_air5_conservation_cpp, &
@@ -569,28 +569,39 @@ contains
   end function
 #endif
 
-  subroutine check_capability()
+  subroutine validate_output_capability(statistics_requested,crashfix,ok,message)
     use boundary_high_order, only: high_order_adiabatic_wall_enabled,high_order_wall_enabled,high_order_boundary_enabled
     use bc, only: profile_nscbc_outlet_enabled,nscbc_farfield_incoming_only_enabled
+    logical,intent(in) :: statistics_requested,crashfix
+    logical,intent(out) :: ok
+    character(*),intent(out) :: message
     logical :: supported_case,joint_mean,initial_family
 #ifdef ASTR_BUILD_TESTING
     character(16) :: validation_mode
     integer :: validation_status
 #endif
-    call check(options%host_budget_bytes>0,'new output requires an explicit host buffer budget')
+    ok=.false.;message='checkpoint restore requires a host buffer budget'
+    if(len_trim(options%restore_directory)>0.and.options%host_budget_bytes<=0) return
 #ifdef ASTR_FIXED_SINGLE_TEMPERATURE
     if(lcomb) then
-      call check(.not.options%adaptive%enabled,'fixed single-temperature adaptive field output is not available')
-      call check(.not.options%exact_restart,'fixed single-temperature restart uses exact_restart=f')
+      message='fixed single-temperature adaptive field output is not available'
+      if(options%adaptive%enabled) return
+      message='fixed single-temperature restart uses exact_restart=f'
+      if(options%exact_restart) return
+      ok=.true.;message=''
       return
     endif
 #endif
-    if(options%volume%enabled.or.options%slices%enabled) call check(ndims==3.and. &
-      ((numq==5.and.num_species==0.and.num_modequ==0.and..not.lcomb).or.air5_output_case()), &
-      'field archives require a registered three-dimensional field layout')
+    if(options%volume%enabled.or.options%slices%enabled) then
+      message='field archives require a registered three-dimensional field layout'
+      if(ndims/=3.or..not.((numq==5.and.num_species==0.and.num_modequ==0.and..not.lcomb).or.air5_output_case())) return
+    endif
     ! Exact continuation has a stricter contract than ordinary solver execution.
-    if(.not.options%checkpoint%enabled.and.len_trim(options%restore_directory)==0) return
-    initial_family=ndims==3.and.nondimen.and..not.lreadgrid.and.ninit==0.and..not.lavg.and. &
+    if(.not.options%checkpoint%enabled.and.len_trim(options%restore_directory)==0) then
+      ok=.true.;message=''
+      return
+    endif
+    initial_family=ndims==3.and.nondimen.and..not.lreadgrid.and.ninit==0.and..not.statistics_requested.and. &
       ((all(bctype==1).and.lihomo.and.ljhomo.and.lkhomo.and. &
         (flowtype=='hit'.or.flowtype=='2dvort').and.conschm=='643e'.and.difschm=='643e').or. &
        (flowtype=='sod'.and.all(bctype==[50,50,1,1,1,1]).and..not.lihomo.and.ljhomo.and.lkhomo.and. &
@@ -623,23 +634,27 @@ contains
     endif
 #endif
     supported_case=supported_case.and.numq==5.and.num_species==0.and.num_modequ==0.and. &
-      .not.lcomb.and.(.not.lavg.or..not.use_gpu.or.trim(flowtype)=='bl')
-    call check((supported_case.or.air5_output_case()).and..not.limmbou.and. &
-      .not.lrestart.and.trim(rkscheme)=='rk3', &
-      'new output requires a registered TGV/HIT/vortex/Sod, wall, profile/dynamic plate or AIR5 RK3 configuration')
-    call check(.not.lcracon.or.(numq==5.and.num_species==0.and..not.lcomb), &
-      'checkpoint crashfix supports only non-reacting five-variable flow')
+      .not.lcomb.and.(.not.statistics_requested.or..not.use_gpu.or.trim(flowtype)=='bl')
+    message='new output requires a registered TGV/HIT/vortex/Sod, wall, profile/dynamic plate or AIR5 RK3 configuration'
+    if(.not.(supported_case.or.air5_output_case()).or.limmbou.or.lrestart.or.trim(rkscheme)/='rk3') return
+    message='checkpoint crashfix supports only non-reacting five-variable flow'
+    if(crashfix.and..not.(numq==5.and.num_species==0.and..not.lcomb)) return
     if((extruded_profile_output_case().or.read_profile_output_case().or.profile_low_order_nscbc_enabled()).and.bctype(2)==22) then
       joint_mean=profile_low_order_nscbc_enabled().or.(profile_nscbc_outlet_enabled().and. &
         conschm=='743e'.and.difschm=='643c'.and.nscbc_farfield_incoming_only_enabled().and. &
         .not.nscbc_farfield_sbli_shock_enabled()).or.(high_order_boundary_enabled.and.diffterm)
-      call check(.not.options%adaptive%enabled.and.(.not.lavg.or.joint_mean), &
-        'joint NSCBC checkpoint: unsupported mean-statistics configuration or adaptive output')
+      message='joint NSCBC checkpoint: unsupported mean-statistics configuration or adaptive output'
+      if(options%adaptive%enabled.or.(statistics_requested.and..not.joint_mean)) return
     endif
-    call check(ninit>=0.and.ninit<=3,'new output initialization dimension must be 0:3')
-    if(air5_output_case()) call check(ninit==0,'AIR5 external initialization is not registered')
-    if(air5_output_case().and.lavg) call check(diffterm, &
-      'AIR5 mean statistics require viscous gradients')
+    message='new output initialization dimension must be 0:3'
+    if(ninit<0.or.ninit>3) return
+    if(air5_output_case()) then
+      message='AIR5 external initialization is not registered'
+      if(ninit/=0) return
+      message='AIR5 mean statistics require viscous gradients'
+      if(statistics_requested.and..not.diffterm) return
+    endif
+    ok=.true.;message=''
   end subroutine
 
   subroutine load_output_options()
@@ -763,6 +778,7 @@ contains
 
   subroutine configure_output_runtime()
     character(128) :: value
+    character(256) :: capability_error
     integer :: status
     logical :: ok,read_conservation,valid_conservation
 #if defined(ASTR_GPU_CPP) && defined(ASTR_AIR5_CHEMISTRY)
@@ -780,7 +796,8 @@ contains
     if(read_profile_output_candidate().and.(wall_blowing_legacy_random.or.static_read_profile_definition()).and. &
       (options%checkpoint%enabled.or.len_trim(options%restore_directory)>0)) &
       call verify_read_profile_geometry()
-    call check_capability()
+    call validate_output_capability(lavg,lcracon,ok,capability_error)
+    call check(ok,trim(capability_error))
     read_conservation=air5_output_case()
 #if defined(ASTR_GPU_CPP) && defined(ASTR_AIR5_CHEMISTRY)
     read_conservation=read_conservation.or.(use_gpu.and.lcomb)
@@ -851,6 +868,10 @@ contains
         if(.not.ok) return
       endif
 #endif
+    endif
+    if(candidate%statistics%enabled.neqv.active_run%statistics%enabled) then
+      call validate_output_capability(candidate%statistics%enabled,candidate%crashfix,ok,message)
+      if(.not.ok) return
     endif
     if(.not.candidate%statistics%enabled) return
     requested_mean=.not.use_gpu.or.air5_output_case()
@@ -928,7 +949,6 @@ contains
     type(checkpoint_state_identity) :: identity
     integer(c_int) :: reuse,status_reuse
     if (.not.enabled) return
-    call check_capability()
     call refresh_output_mean_statistics()
     call begin_output_insitu()
 #if defined(ASTR_GPU_CPP) && defined(ASTR_AIR5_CHEMISTRY)
@@ -1464,14 +1484,16 @@ contains
     integer(int64) :: filter_control(5),saved_filter_control(5)
     integer(int64) :: saved_activity_version,saved_local_version
     integer(int64) :: terminal_policy,saved_terminal_policy
-    real(real64) :: saved_activity_threshold,ode(3),saved_ode(3),saved_local_activity(2)
+    real(real64) :: saved_activity_threshold,ode(3),saved_ode(3),saved_local_activity(2),backflow_mach,saved_backflow_mach
     logical :: filter_seen,activity_seen,ode_seen,ode_override,local_seen,terminal_seen,write_terminal
     integer :: i,status,unit,err,closed,ierr,count
     count=air5_resource_count()
     terminal_policy=merge(1_int64,0_int64,air5_terminal_projection)
     write_terminal=.false.
+    backflow_mach=0.0_real64
 #ifdef ASTR_GPU_CPP
     write_terminal=use_gpu
+    if(use_gpu) backflow_mach=air5_outlet_backflow_mach
 #endif
     expected_magic='ASTRA503'
     if(count==4) expected_magic='ASTRA504'
@@ -1525,6 +1547,7 @@ contains
           if(err==0.and.air5_local_activity(1)>0.0_real64) write(unit,iostat=err) &
             'ASTRACT2',int(air5_local_activity_version,int64),air5_local_activity
           if(err==0.and.write_terminal) write(unit,iostat=err) 'ASTRPOS1',terminal_policy
+          if(err==0.and.backflow_mach>1.0_real64) write(unit,iostat=err) 'ASTRBKF1',backflow_mach
           close(unit,iostat=closed)
         endif
       endif
@@ -1551,6 +1574,7 @@ contains
       saved_local_version=air5_local_activity_version
       saved_local_activity=0.0_real64
       saved_terminal_policy=0_int64;terminal_seen=.false.
+      saved_backflow_mach=0.0_real64
       filter_seen=.false.; activity_seen=.false.; ode_seen=.false.; local_seen=.false.
       do while(.not.checkpoint_stream_at_end(unit))
         read(unit,iostat=err) filter_magic
@@ -1582,6 +1606,10 @@ contains
           read(unit,iostat=err) saved_terminal_policy
           call check(err==0,'AIR5 ROS-2 terminal policy size')
           terminal_seen=.true.
+        case('ASTRBKF1')
+          call check(saved_backflow_mach==0.0_real64,'duplicate AIR5 outlet backflow reference')
+          read(unit,iostat=err) saved_backflow_mach
+          call check(err==0,'AIR5 outlet backflow reference size')
         case default
           call check(.false.,'AIR5 configuration unknown numerical tail')
         end select
@@ -1595,6 +1623,7 @@ contains
         call check(air5_terminal_policy_explicit.and.terminal_policy==0_int64, &
           'exact AIR5 checkpoint without a terminal policy requires explicit ros2_terminal_policy=reject-only')
       call check(saved_terminal_policy==terminal_policy,'AIR5 ROS-2 terminal policy contract mismatch')
+      call check(saved_backflow_mach==backflow_mach,'AIR5 outlet backflow Mach contract mismatch')
       call check(all(saved_integration_control==integration_control),'AIR5 integration control contract mismatch')
       call check(all(saved_ode==ode),'AIR5 ODE tolerances do not match')
       call check(all(saved_filter_control==filter_control),'AIR5 filter control contract mismatch')
@@ -2376,7 +2405,6 @@ contains
     integer :: file_count,resource_count,i,err
     type(checkpoint_state_identity) :: identity
     if (.not.enabled) return
-    call check_capability()
     call refresh_output_mean_statistics()
     identity=checkpoint_state_identity(int(nstep,int64),time,dt_used,deltat)
     call observe_output_adaptive(nstep,time)

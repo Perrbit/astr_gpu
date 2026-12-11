@@ -3,6 +3,7 @@
 #include "chemistry_coupling.h"
 #include "chemistry_boundary.h"
 #include "chemistry_boundary_math.cuh"
+#include "chemistry_ros2_math.cuh"
 #include "sponge_operator.h"
 #include "halo_transport.h"
 #include <cuda_runtime.h>
@@ -62,6 +63,15 @@ void wall_velocity()
                 if(std::fabs(actual[idx]-expected)>1.e-13*std::fabs(expected))std::exit(17);
             } else if(actual[idx]!=expected)std::exit(18);
         }
+    }
+    for(int c=0;c<11;++c)initial[offset(q,4,2,0,c)]=5.*interior[c];
+    check(astr_device_state_upload(handle,ASTR_DEVICE_Q,initial.data(),initial.size()*8));
+    check(astr_device_air5_wall_lower_y(handle,1800.,1));
+    check(astr_device_air5_check(handle,&status));check(status);
+    check(astr_device_state_download(handle,ASTR_DEVICE_Q,baseline.data(),baseline.size()*8));
+    for(int c=0;c<11;++c) {
+        const auto idx=offset(q,4,0,0,c);
+        if(std::fabs(baseline[idx]-actual[idx])>1.e-13*std::max(1.,std::fabs(actual[idx])))std::exit(60);
     }
     check(astr_device_state_destroy(&handle));
     std::puts("AIR5_WALL_VELOCITY_PASS suction/blowing/zero, kinetic energy, unchanged species and vibrational energy, face ghosts");
@@ -200,8 +210,129 @@ void open_faces()
     if(!(density>4.34898e-3 && density<4.34900e-3 && u>1235.9 && u<1236.0))std::exit(47);
     for(int i=im+1;i<=im+halo;++i)for(int c=0;c<11;++c)
         if(get(first,i,2,0,c)!=get(first,im,2,0,c))std::exit(48);
+
+    double backflow[10]={900.,1000.,.70,.29,0.,.01,0.,1.,-2.,0.};
+    check(astr_device_air5_hbl_backflow_prepare(handle,backflow));
+    auto inflow=[&](double speed,double target) {
+        for(int k=0;k<=km;++k)for(int j=1;j<jm;++j)for(int n=0;n<2;++n) {
+            const double rho=.05;
+            const double incoming[11]={rho,rho*speed,0.,0.,rho*(specific_total_without_kinetic+.5*speed*speed),
+                rho*.75,rho*.25,0.,0.,0.,rho*2.e4};
+            for(int c=0;c<11;++c)initial[offset(q,im-1-n,j,k,c)]=incoming[c];
+        }
+        check(astr_device_state_upload(handle,ASTR_DEVICE_Q,initial.data(),initial.size()*8));
+        check(astr_device_air5_hbl_open_face(handle,0,1,1,target,1));
+        check(astr_device_air5_check(handle,&status));
+        if(status==0)check(astr_device_state_download(handle,ASTR_DEVICE_Q,first.data(),first.size()*8));
+        return status;
+    };
+    check(inflow(-40.,20100.));
+    const double inflow_rho=get(first,im,2,0,0),inflow_u=get(first,im,2,0,1)/inflow_rho;
+    const double expected_u=-40.-100./(.05*std::sqrt(1.4*20000./.05));
+    if(std::fabs(inflow_u-expected_u)>1.e-10 ||
+        get(first,im,2,0,2)/inflow_rho!=1. || get(first,im,2,0,3)/inflow_rho!=-2. ||
+        std::fabs(get(first,im,2,0,5)/inflow_rho-.70)>1.e-14 ||
+        std::fabs(get(first,im,2,0,8)/inflow_rho-.01)>1.e-14)std::exit(49);
+    for(int i=im+1;i<=im+halo;++i)for(int c=0;c<11;++c)
+        if(get(first,i,2,0,c)!=get(first,im,2,0,c))std::exit(50);
+    check(inflow(-40.,16000.));
+    constexpr double n2=.70/.028,o2=.29/.032,o=.01/.016;
+    const double rt=900.*astr::air5::data::ru*(n2+o2+o);
+    const double impedance=.05*std::sqrt(1.4*20000./.05),outgoing=20000.-40.*impedance;
+    if(get(first,im,2,0,1)!=0. || std::fabs(get(first,im,2,0,0)*rt-outgoing)>1.e-8)std::exit(51);
+    check(inflow(-40.,70000.));
+    const double sonic_rho=get(first,im,2,0,0),sonic_velocity=get(first,im,2,0,1)/sonic_rho;
+    const double cv=900.*astr::air5::data::ru*(2.5*(n2+o2)+1.5*o);
+    if(std::fabs(sonic_velocity+std::sqrt((1.+rt/cv)*rt))>1.e-10 ||
+        std::fabs(sonic_rho*rt+impedance*sonic_velocity-outgoing)>1.e-8)std::exit(56);
+    if(inflow(-1800.,20100.)!=astr::air5::out_of_domain)std::exit(52);
+    backflow[9]=1.4;
+    check(astr_device_air5_hbl_backflow_prepare(handle,backflow));
+    check(inflow(-1800.,20100.));
+    second=first;
+    check(inflow(-2100.,20100.));
+    const double supersonic_rho=get(first,im,2,0,0),sound=std::sqrt((1.+rt/cv)*rt);
+    if(std::fabs(supersonic_rho*rt-20100.)>1.e-8 ||
+        std::fabs(get(first,im,2,0,1)/supersonic_rho+1.4*sound)>1.e-10)std::exit(57);
+    for(int c=0;c<11;++c) {
+        if(get(first,im,2,0,c)!=get(second,im,2,0,c))std::exit(58);
+        for(int i=im+1;i<=im+halo;++i)
+            if(get(first,i,2,0,c)!=get(first,im,2,0,c))std::exit(59);
+    }
+    const double outward[11]={.05,90.,0.,0.,.05*(specific_total_without_kinetic+.5*1800.*1800.),
+        .05*.75,.05*.25,0.,0.,0.,.05*2.e4};
+    for(int c=0;c<11;++c) {
+        initial[offset(q,im-1,2,1,c)]=outward[c];
+        initial[offset(q,im-2,2,1,c)]=5.*outward[c];
+        initial[offset(q,3,jm-1,1,c)]=outward[c];
+        initial[offset(q,3,jm-2,1,c)]=5.*outward[c];
+    }
+    check(astr_device_state_upload(handle,ASTR_DEVICE_Q,initial.data(),initial.size()*8));
+    check(astr_device_air5_hbl_open_face(handle,0,1,1,20100.,1));
+    check(astr_device_air5_check(handle,&status));check(status);
+    check(astr_device_air5_hbl_open_face(handle,1,1,0,0.,1));
+    check(astr_device_air5_check(handle,&status));check(status);
+    check(astr_device_state_download(handle,ASTR_DEVICE_Q,first.data(),first.size()*8));
+    for(int c=0;c<11;++c) {
+        const double scale=std::max(1.,std::fabs(outward[c]));
+        if(std::fabs(get(first,im,2,1,c)-outward[c])>1.e-13*scale ||
+           std::fabs(get(first,3,jm,1,c)-outward[c])>1.e-13*scale)std::exit(61);
+    }
     check(astr_device_state_destroy(&handle));
-    std::puts("AIR5_OPEN_FACES_PASS pressure regimes, near-sonic correction, top extrapolation, corners and limited trace NO");
+    std::puts("AIR5_OPEN_FACES_PASS outflow, subsonic and supersonic backflow, admissible extrapolation, corners and trace NO");
+}
+
+__global__ void extrapolation_check(int *result)
+{
+    using namespace astr::air5;
+    const int row=threadIdx.x;
+    if(row>=4)return;
+    // C17 step 343, RK2, global node (14,24,198), captured at viscous flux entry.
+    double q[11]={5.37048848995877025e-03,3.02745451491678281e+01,-2.30448281616900452e+00,
+        1.13921394660854280e-02,8.79187265738557180e+04,4.11915874420969597e-03,1.25132296467022719e-03,
+        3.71015730176374984e-12,6.76781905724081567e-09,9.54963202182978863e-12,1.21338449618552613e+03};
+    const double expected_t[4]={644.552008286747,240.,9000.,-10.};
+    const double expected_tv[4]={1946.11904434974,200.,10000.,500.};
+    const double expected_p[4]={997.956611800174,950.,1.2e6,0.};
+    const double velocity[3]={21.,-1.,3.},fractions[5]={.76,.23,.002,.004,.004};
+    if(row==1 || row==2) {
+        double r=0.;for(int s=0;s<5;++s)r+=fractions[s]*gas_constant(s);
+        result[row]=primitive_to_conservative(expected_p[row]/(r*expected_t[row]),velocity,
+            expected_t[row],fractions,expected_tv[row],q);
+        if(result[row]!=ok)return;
+    }
+    if(row==3)q[4]=0.;
+    double rho,t,tv,p,u[3],y[5],mu,ktr,kv,mus[5],binary[25],mix[5],src[6],jac[36],progress[12];
+    const int recovered=conservative_to_primitive(q,true,rho,u,t,y,tv,p);
+    if(row==3) { result[row]=recovered==out_of_domain?0:53;return; }
+    if(recovered!=ok || fabs(t-expected_t[row])>1.e-8 || fabs(tv-expected_tv[row])>1.e-7 ||
+        fabs(p-expected_p[row])>1.e-6) { result[row]=54;return; }
+    result[row]=transport_properties(t,tv,p,y,mu,ktr,kv,mus,binary,mix);
+    if(result[row]==ok)result[row]=instantaneous_source<true>(rho,q+1,q[4],q+5,src,jac,progress,coupled);
+    if(result[row]==ok)result[row]=validate_ros2_candidate(rho,q+1,q[4],q+5);
+    if(row==0 && result[row]==ok) {
+        constexpr double half=1.2e-9;
+        double atol[6],final[6],suggested;
+        for(int s=0;s<5;++s)atol[s]=1.e-12*rho;
+        atol[5]=1.e-12*fmax(q[10],1.);
+        Ros2Counts counts;
+        result[row]=ros2_advance(rho,q+1,q[4],q+5,half,half,1.e-8,atol,200000,
+            final,suggested,counts,coupled,false,nullptr,nullptr,nullptr,nullptr,false,true);
+        if(result[row]==ok)result[row]=validate_ros2_candidate(rho,q+1,q[4],final);
+        if(result[row]==ok && counts.accepted==0)result[row]=55;
+    }
+}
+
+void extrapolation()
+{
+    int *device=nullptr,status[4];
+    check(cudaMalloc(&device,sizeof(status)));
+    extrapolation_check<<<1,4>>>(device);
+    check(cudaDeviceSynchronize());
+    check(cudaMemcpy(status,device,sizeof(status),cudaMemcpyDeviceToHost));
+    check(cudaFree(device));
+    for(int code:status)check(code);
+    std::puts("AIR5_EXTRAPOLATION_PASS captured C17 low-pressure transport and ROS2 half-step, cold/hot states and invalid energy");
 }
 
 void fields(const std::vector<double> &input,const std::vector<int> &reference_status,const std::vector<double> &reference)
@@ -412,6 +543,7 @@ int main(int argc,char **argv)
 {
     if(argc==2 && std::strcmp(argv[1],"--wall-velocity")==0) {wall_velocity();return 0;}
     if(argc==2 && std::strcmp(argv[1],"--open-faces")==0) {open_faces();return 0;}
+    if(argc==2 && std::strcmp(argv[1],"--extrapolation")==0) {extrapolation();return 0;}
     if(argc==2 && std::strcmp(argv[1],"--sponge")==0) {
         MPI_Init(&argc,&argv);sponge();MPI_Finalize();return 0;
     }

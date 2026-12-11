@@ -19,12 +19,11 @@ __device__ inline int vt_source(const double z[5],double t,double tv,const doubl
     if(status!=ok) return status;
     if(!finite(t)||!finite(tv)) return nonfinite;
     if(derivatives) for(int v=0;v<6;++v) if(!finite(dt[v])||!finite(dtv[v])) return nonfinite;
-    if(t<data::temperature_min || t>data::temperature_max || tv<data::temperature_min ||
-       tv>data::temperature_max) return out_of_domain;
+    if(t<=0. || tv<=0.) return out_of_domain;
     double p;
     status=pressure(z,t,p);
     if(status!=ok) return status;
-    if(!pressure_in_domain(p)||!data::relaxation_uses_relaxing_species_density) return out_of_domain;
+    if(!data::relaxation_uses_relaxing_species_density) return out_of_domain;
     double concentration[5],mole[5],sum=0,gas_density=0;
     for(int r=0;r<5;++r) {
         concentration[r]=z[r]/data::molar_mass[r];sum+=concentration[r];
@@ -137,7 +136,6 @@ __device__ inline int instantaneous_source(double rho,const double momentum[3],d
     if(status!=ok) return status;
     status=pressure(state,t,p);
     if(status!=ok) return status;
-    if(!pressure_in_domain(p)) return out_of_domain;
     if(activity) { diagnostics->temperatures[0]=t;diagnostics->temperatures[1]=tv; }
     if(mode==frozen) return ok;
     if(with_jacobian) {

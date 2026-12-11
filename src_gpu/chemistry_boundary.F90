@@ -10,6 +10,7 @@ module chemistry_device_boundary
   public :: air5_top_boundary_prepare,air5_hbl_outflow_upper_x,air5_farfield_upper_y,air5_hbl_boundary_carry_reset
   public :: air5_characteristic_top_prepare,air5_characteristic_top_rhs
   public :: air5_hbl_boundary_apply,air5_postshock_boundary_apply
+  public :: air5_hbl_backflow_prepare
   interface
     integer(c_int) function air5_characteristic_top_prepare(handle,spacing,count) &
         bind(C,name='astr_device_air5_characteristic_top_prepare')
@@ -52,6 +53,11 @@ module chemistry_device_boundary
       type(c_ptr),value :: handle
       integer(c_int),value :: axis,skip_low,skip_high,preserve
       real(c_double),value :: pressure
+    end function
+    integer(c_int) function air5_hbl_backflow_prepare(handle,reference) bind(C,name='astr_device_air5_hbl_backflow_prepare')
+      import c_ptr,c_int,c_double
+      type(c_ptr),value :: handle
+      real(c_double),intent(in) :: reference(10)
     end function
     integer(c_int) function air5_hbl_open_edges(handle,lower,upper) bind(C,name='astr_device_air5_hbl_open_edges')
       import c_ptr,c_int
