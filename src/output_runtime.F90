@@ -2397,6 +2397,10 @@ contains
     write(name,'("step",i0.12)') nstep
     path=trim(options%directory)//'/checkpoints/'//trim(name)//'.tmp'
     call checkpoint_state_context(trim(options%directory)//'/checkpoints/'//trim(name),last_runtime_checkpoint())
+    if(options%prune_before_write) then
+      call prune_checkpoint_before_write(trim(options%directory)//'/checkpoints',ledger,MPI_COMM_WORLD,ok)
+      call check(ok,'cannot retire oldest checkpoint before write')
+    endif
     call create_batch(trim(path),MPI_COMM_WORLD,ok)
     call check(ok,'cannot create checkpoint candidate')
     identity=checkpoint_state_identity(int(nstep,int64),time,dt_used,deltat)

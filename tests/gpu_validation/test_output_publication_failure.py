@@ -26,7 +26,8 @@ def reference(request, tmp_path_factory):
     args = SimpleNamespace(output=tmp_path_factory.mktemp("publication_" + request.param),
         executable=EXE, mpiexec=MPIEXEC, case="tgv", mode="steps", restart_step=5,
         initial_dimension=0, legacy_statistics=False, statistics=False,
-        initial_restart=False, filter_workspace="scalar", force="feedback", axis="x", no_samples=True)
+        initial_restart=False, filter_workspace="scalar", force="feedback", axis="x",
+        no_samples=True, wall_samples=False)
     continuous, _ = run_case(args, ROOT, request.param, 2, "continuous", 12, buffer_bytes=4096)
     seed, _ = run_case(args, ROOT, request.param, 2, "seed", 5, buffer_bytes=4096)
     return args, request.param, continuous, seed
@@ -57,6 +58,42 @@ def test_runtime_failure_then_exact_recovery(reference, fault_library, phase, tm
     final = "outdat/new/checkpoints/step000000000012/state.h5"
     compare_fields(restored / final, continuous / final)
     assert sum(p.stat().st_size for p in args.output.rglob("*") if p.is_file()) < 64 * 1024**2
+
+
+@pytest.mark.parametrize("phase,prune_before_write", [
+    ("batch_create", False), ("batch_create", True), ("batch_rename", True),
+])
+def test_third_checkpoint_failure(reference, fault_library, tmp_path, phase, prune_before_write):
+    args, backend, continuous, _ = reference
+    args = SimpleNamespace(**vars(args))
+    args.output = tmp_path
+    label = "cannot create checkpoint candidate" if phase == "batch_create" else "cannot publish/retain checkpoint"
+    failed, _ = run_case(args, ROOT, backend, 2, "failed", 12, buffer_bytes=4096,
+                         prune_before_write=prune_before_write,
+                         publication_fault=(fault_library, phase, 12, 5), reject=label)
+    checkpoints = failed / "outdat/new/checkpoints"
+    assert (checkpoints / "step000000000005").exists() == (not prune_before_write)
+    assert (checkpoints / "LATEST").read_text() == "step000000000010\n"
+    assert not (checkpoints / "step000000000012").exists()
+    recovery = checkpoints / "step000000000010"
+    assert (recovery / "COMPLETE").is_file()
+    restored, _ = run_case(args, ROOT, backend, 2, "restored", 12, restore=recovery, buffer_bytes=4096,
+                           prune_before_write=prune_before_write)
+    final = "outdat/new/checkpoints/step000000000012/state.h5"
+    compare_fields(restored / final, continuous / final)
+
+
+def test_prune_before_write_retains_two_complete_batches(reference, tmp_path):
+    args, backend, continuous, _ = reference
+    args = SimpleNamespace(**vars(args))
+    args.output = tmp_path
+    run, _ = run_case(args, ROOT, backend, 2, "completed", 12, buffer_bytes=4096, prune_before_write=True)
+    checkpoints = run / "outdat/new/checkpoints"
+    assert {p.parent.name for p in checkpoints.glob("*/COMPLETE")} == {
+        "step000000000010", "step000000000012"}
+    assert (checkpoints / "LATEST").read_text() == "step000000000012\n"
+    final = "outdat/new/checkpoints/step000000000012/state.h5"
+    compare_fields(run / final, continuous / final)
 
 
 def test_first_resumed_write_reports_source(reference, fault_library, tmp_path):

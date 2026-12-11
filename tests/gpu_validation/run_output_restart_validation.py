@@ -67,7 +67,7 @@ def run_case(args, root, backend, ranks, name, steps, restore=None, enabled=True
              lfilter=True, insitu_config=None, topology=None, controller_replay=None, initial_resource=None,
              rhs_snapshot_step=None, memcheck=False, device_reserve_bytes=0,
              monitor_resources=False, resource_baseline=None,
-             output_config_override=None, omit_output_config=False,
+             output_config_override=None, omit_output_config=False, prune_before_write=False,
              legacy_restart=False, legacy_output=False, no_field_io=False, grid=None,adaptive_config=None,tgv_reynolds=None,
              resident_audit=False, pixel_audit=False,
              test_fault=None, failure_after_start=False, tgv_mapping=None, insitu_timing=False,
@@ -297,6 +297,7 @@ def run_case(args, root, backend, ranks, name, steps, restore=None, enabled=True
         enabled={'.true.' if write_checkpoint else '.false.'},mode='{args.mode}',
  interval_steps={interval if args.mode == 'steps' else 0},
  interval_time={interval if args.mode == 'time' else 0},keep={checkpoint_keep},
+ {"prune_before_write=.true.," if prune_before_write else ""}
  initial_frame={'.true.' if args.initial_restart else '.false.'}
 /
 &volume

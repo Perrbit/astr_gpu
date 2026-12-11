@@ -22,6 +22,7 @@ module output_config
 
   type :: output_options
     logical :: exact_restart=.false.,checkpoint_statistics=.true.
+    logical :: prune_before_write=.false.
     integer :: format_version=output_format_version,keep=2
     character(1024) :: directory='outdat/output',restore_directory=''
     character(1024) :: product_catalog='input.products.jsonl'
@@ -118,7 +119,7 @@ contains
     character(10),parameter :: groups(3)=[character(10)::'checkpoint','volume','slices']
     type(output_product_options) :: product_options
     integer(int64) :: indices(output_slice_capacity,3)
-    logical :: opened,active,exact_restart,checkpoint_statistics
+    logical :: opened,active,exact_restart,checkpoint_statistics,prune_before_write
     namelist /output/ format_version,directory,restore_directory,restart_output, &
       buffer_bytes,host_budget_bytes,device_budget_bytes,device_reserve_bytes,exact_restart,checkpoint_statistics, &
       product_catalog,product_poll_steps
@@ -153,11 +154,12 @@ contains
     candidate%exact_restart=exact_restart; candidate%checkpoint_statistics=checkpoint_statistics
     candidate%product_catalog=product_catalog;candidate%product_poll_steps=product_poll_steps
     do kind=1,2
-      call read_product(unit,trim(groups(kind)),product_options,keep,indices,ok,message)
+      call read_product(unit,trim(groups(kind)),product_options,keep,prune_before_write,indices,ok,message)
       if(.not.ok) goto 900
       select case(kind)
       case(1)
         candidate%checkpoint=product_options; candidate%keep=keep
+        candidate%prune_before_write=prune_before_write
       case(2)
         candidate%volume=product_options
       end select
@@ -172,7 +174,7 @@ contains
       backspace(unit,iostat=status)
       if(status/=0) goto 900
       if(trim(syntax_line(line))=='&slices') then
-        call read_product(unit,'slices',product_options,keep,indices,ok,message)
+        call read_product(unit,'slices',product_options,keep,prune_before_write,indices,ok,message)
         if(.not.ok) goto 900
         ok=.not.product_options%enabled.and.all(indices==-1).and..not.product_options%velocity_gradient.and. &
           .not.product_options%qcriterion.and..not.product_options%vorticity
@@ -233,11 +235,12 @@ contains
     endif
   end subroutine
 
-  subroutine read_product(unit,name,options,keep,indices,ok,message)
+  subroutine read_product(unit,name,options,keep,prune_before_write,indices,ok,message)
     integer,intent(in) :: unit
     character(*),intent(in) :: name
     type(output_product_options),intent(out) :: options
     integer,intent(out) :: keep
+    logical,intent(out) :: prune_before_write
     integer(int64),intent(out) :: indices(output_slice_capacity,3)
     logical,intent(out) :: ok
     character(*),intent(out) :: message
@@ -250,7 +253,7 @@ contains
       j_indices(output_slice_capacity),k_indices(output_slice_capacity)
     real(real_kind) :: interval_time
     integer :: status,axis
-    namelist /checkpoint/ enabled,mode,interval_steps,interval_time,initial_frame,keep
+    namelist /checkpoint/ enabled,mode,interval_steps,interval_time,initial_frame,keep,prune_before_write
     namelist /volume/ enabled,mode,interval_steps,interval_time,initial_frame,final_frame, &
       fields,velocity_gradient,vorticity,qcriterion,adaptive,dense_interval_steps,dense_interval_time,event_ids,window_ids
     namelist /slices/ enabled,mode,interval_steps,interval_time,initial_frame,final_frame, &
@@ -262,6 +265,7 @@ contains
     velocity_gradient=.false.; vorticity=.false.; qcriterion=.false.
     adaptive=.false.; dense_interval_steps=0; dense_interval_time=0; event_ids=''; window_ids=''
     mode='steps'; fields='basic'; interval_steps=0; interval_time=0; keep=2
+    prune_before_write=.false.
     i_indices=-1; j_indices=-1; k_indices=-1; indices=-1
     call expect_group(unit,name,ok,message)
     if(.not.ok) return
@@ -294,6 +298,8 @@ contains
     end select
     message='checkpoint: keep must be 1 or 2'
     if(keep/=1.and.keep/=2) return
+    message='checkpoint: prune_before_write requires keep=2 to preserve the latest batch'
+    if(prune_before_write.and.keep/=2) return
     message=name//': fields must be basic; select derived quantities with named flags'
     if(fields/='basic') return
     indices(:,1)=i_indices; indices(:,2)=j_indices; indices(:,3)=k_indices
@@ -403,7 +409,7 @@ contains
     character(16) :: labels(7)
     integer(int64) :: integers(10),indices(output_slice_capacity,3)
     real(real_kind) :: intervals(3)
-    logical :: flags(6,3),restart_flags(2)
+    logical :: flags(6,3),restart_flags(3)
     integer :: rank,status,bad,total,integer_type,real_type,i
 
     call MPI_Comm_rank(comm,rank,status)
@@ -444,7 +450,7 @@ contains
       intervals=products%interval_time
       labels(1)=candidate%restart_output
       paths=[candidate%directory,candidate%restore_directory,candidate%product_catalog]
-      restart_flags=[candidate%exact_restart,candidate%checkpoint_statistics]
+      restart_flags=[candidate%exact_restart,candidate%checkpoint_statistics,candidate%prune_before_write]
       indices(:,1)=candidate%i_indices; indices(:,2)=candidate%j_indices; indices(:,3)=candidate%k_indices
       do i=1,3
         flags(:,i)=[products(i)%enabled,products(i)%initial_frame,products(i)%final_frame, &
@@ -465,7 +471,7 @@ contains
     call require_mpi(status,comm)
     call MPI_Bcast(flags,size(flags),MPI_LOGICAL,0,comm,status)
     call require_mpi(status,comm)
-    call MPI_Bcast(restart_flags,2,MPI_LOGICAL,0,comm,status)
+    call MPI_Bcast(restart_flags,size(restart_flags),MPI_LOGICAL,0,comm,status)
     call require_mpi(status,comm)
     call MPI_Bcast(labels,size(labels)*len(labels),MPI_CHARACTER,0,comm,status)
     call require_mpi(status,comm)
@@ -479,6 +485,7 @@ contains
     candidate%product_poll_steps=integers(10);candidate%product_catalog=paths(3)
     candidate%restart_output=labels(1)
     candidate%exact_restart=restart_flags(1); candidate%checkpoint_statistics=restart_flags(2)
+    candidate%prune_before_write=restart_flags(3)
     candidate%directory=paths(1); candidate%restore_directory=paths(2)
     candidate%i_indices=indices(:,1); candidate%j_indices=indices(:,2); candidate%k_indices=indices(:,3)
     do i=1,3

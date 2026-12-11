@@ -7,7 +7,7 @@ module checkpoint_bundle
   private
   public :: seal_checkpoint_bundle, validate_checkpoint_bundle
   public :: publish_checkpoint_bundle
-  public :: checkpoint_retention, publish_retained_checkpoint
+  public :: checkpoint_retention, prune_checkpoint_before_write, publish_retained_checkpoint
   public :: last_published_checkpoint
   public :: write_checkpoint_resource_refs
   public :: checkpoint_stream_at_end
@@ -245,9 +245,8 @@ contains
     integer,intent(in) :: keep,comm
     type(checkpoint_retention),intent(inout) :: ledger
     logical,intent(out) :: ok
-    character(128) :: files(max_files),agreed_names(3)
-    character(:),allocatable :: entries
-    integer :: rank,err,bad,total,count,i,state(2),agreed(2),retired
+    character(128) :: agreed_names(3)
+    integer :: rank,err,bad,total,state(2),agreed(2)
     call agreement(root,comm,ok,rank)
     if (.not.ok) return
     bad=0
@@ -275,6 +274,31 @@ contains
     ledger%count=ledger%count+1
     ledger%names(ledger%count)=name
     if (ledger%count<=keep) return
+    call retire_oldest_checkpoint(root,ledger,comm,rank,ok)
+  end subroutine
+
+  subroutine prune_checkpoint_before_write(root,ledger,comm,ok)
+    character(*),intent(in) :: root
+    type(checkpoint_retention),intent(inout) :: ledger
+    integer,intent(in) :: comm
+    logical,intent(out) :: ok
+    integer :: rank
+    ok=.true.
+    if (ledger%count<2) return
+    call agreement(root,comm,ok,rank)
+    if (.not.ok) return
+    ! With two published batches, the newest remains available throughout the write.
+    call retire_oldest_checkpoint(root,ledger,comm,rank,ok)
+  end subroutine
+
+  subroutine retire_oldest_checkpoint(root,ledger,comm,rank,ok)
+    character(*),intent(in) :: root
+    type(checkpoint_retention),intent(inout) :: ledger
+    integer,intent(in) :: comm,rank
+    logical,intent(out) :: ok
+    character(128) :: files(max_files)
+    character(:),allocatable :: entries
+    integer :: err,count,i,retired
     ! Only names successfully published by this live ledger can be retired.
     call validate_checkpoint_bundle(trim(root)//'/'//trim(ledger%names(1)),comm,ok,files,count)
     if (ok) then
