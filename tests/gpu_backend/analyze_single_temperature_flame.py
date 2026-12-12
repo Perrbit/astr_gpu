@@ -43,7 +43,7 @@ def motion(frames):
                 unburned_speed_m_s=average(t, [row["upstream_u_m_s"] for row in frames], (t[0], t[-1])))
 
 
-def analyze(x, reference, frames, upstream, profile):
+def analyze(x, reference, frames, upstream, profile, time_window=None):
     if not np.all(np.isfinite(x)) or not np.all(np.diff(x) > 0.):
         raise ValueError("streamwise coordinates must be finite and strictly increasing")
     xr, tr, ur, rr = (reference[k] for k in ("x_m", "T_K", "u_m_s", "rho_kg_m3"))
@@ -53,6 +53,8 @@ def analyze(x, reference, frames, upstream, profile):
     xr = xr - crossing(xr, tr, threshold)
     diagnostics = []
     for step, time, field in frames:
+        if time_window is not None and not time_window[0] <= time < time_window[1]:
+            continue
         if not np.isfinite(time) or not all(np.isfinite(v).all() for v in field.values()):
             raise ValueError(f"nonfinite frame at step {step}")
         temp, un, rho = (field[k] for k in ("temperature", "velocity_x", "density"))
@@ -79,7 +81,10 @@ def analyze(x, reference, frames, upstream, profile):
         for left, right in zip(diagnostics, diagnostics[1:])
     ):
         raise ValueError("provide at least four frames in strictly increasing step and time order")
-    middle = len(diagnostics) // 2
+    middle = (len(diagnostics) // 2 if time_window is None else
+              sum(row["time_s"] < .5*sum(time_window) for row in diagnostics))
+    if middle < 2 or len(diagnostics) - middle < 2:
+        raise ValueError("each physical-time subwindow needs at least two frames")
     fits = dict(full=motion(diagnostics), early=motion(diagnostics[:middle]), late=motion(diagnostics[middle:]))
     for fit in fits.values():
         fit["burning_speed_m_s"] = fit["unburned_speed_m_s"] - fit["front_speed_m_s"]
@@ -108,6 +113,8 @@ def main():
     parser.add_argument("--line", type=int, nargs=2, metavar=("K", "J"), required=True)
     parser.add_argument("--upstream", type=float, nargs=2, metavar=("START_M", "END_M"), required=True)
     parser.add_argument("--profile", type=float, nargs=2, metavar=("START_M", "END_M"), required=True)
+    parser.add_argument("--time-window", type=float, nargs=2, metavar=("START_S", "END_S"),
+                        help="fit two equal physical-time subwindows of this interval")
     parser.add_argument("frames", type=Path, nargs="+")
     args = parser.parse_args()
     line = tuple(args.line)
@@ -115,10 +122,10 @@ def main():
         x = f["coordinates"][line + (slice(None), 0)]
     reference = np.genfromtxt(args.reference, delimiter=",", names=True)
     data = analyze(x, reference, read_frames(args.frames, line, reference.dtype.names[4:]),
-                   args.upstream, args.profile)
+                   args.upstream, args.profile, args.time_window)
     data.update(reference=str(args.reference), geometry=str(args.geometry), line_kj=line,
                 frame_directories=[str(p) for p in args.frames],
-                upstream_window_m=args.upstream, profile_window_m=args.profile)
+                upstream_window_m=args.upstream, profile_window_m=args.profile, time_window_s=args.time_window)
     print(json.dumps(data, allow_nan=False, indent=2))
 
 

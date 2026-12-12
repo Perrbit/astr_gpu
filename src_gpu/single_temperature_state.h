@@ -37,6 +37,7 @@ int astr_single_temperature_strang_open_step(void *handle,const double inverse_s
 /* Stage internals: physical nodes only. Diffusive channels are -tau_i, the
  * mechanical/conductive energy flux, then species enthalpy and species mass. */
 int astr_single_temperature_transport_properties(void *handle);
+int astr_single_temperature_enable_soret(void *handle);
 int astr_single_temperature_diffusive_nodes(void *handle,const double inverse_spacing[3],int axis);
 int astr_single_temperature_open_ghosts(void *handle,const int ends[2],const double *targets);
 /* SWBLI prescribed faces: inlet_q(j,c), top_q(i,c), with node index fastest.

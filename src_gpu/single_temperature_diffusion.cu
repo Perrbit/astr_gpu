@@ -23,18 +23,20 @@ __device__ void point(size_t id,Extent size,int x[3])
     x[0]=id%size.n[0];id/=size.n[0];x[1]=id%size.n[1];x[2]=id/size.n[1];
 }
 
+template<bool Soret>
 __global__ void properties(Primitives p,AstrDeviceView transport,Extent size,size_t count,int *failure)
 {
     const size_t id=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;
     if(id>=count)return;
     int x[3];point(id,size,x);
-    double z[num_species],d[num_species],mu,lambda;
+    double z[num_species],d[num_species],thermal[Soret?num_species:1],mu,lambda;
     for(int s=0;s<num_species;++s)z[s]=at(p.q,x[0],x[1],x[2],s+6);
-    const int status=mixture_transport(at(p.t,x[0],x[1],x[2]),at(p.p,x[0],x[1],x[2]),z,mu,lambda,d);
+    const int status=mixture_transport<Soret>(at(p.t,x[0],x[1],x[2]),at(p.p,x[0],x[1],x[2]),z,mu,lambda,d,thermal);
     if(status!=ok) {atomicMax(failure,status);return;}
     at(transport,x[0],x[1],x[2],1)=mu;
     at(transport,x[0],x[1],x[2],2)=lambda;
     for(int s=0;s<num_species;++s)at(transport,x[0],x[1],x[2],s+3)=d[s];
+    if(Soret)for(int s=0;s<num_species;++s)at(transport,x[0],x[1],x[2],s+3+num_species)=thermal[s];
 }
 
 __device__ double derivative(AstrDeviceView view,const int x[3],int c,int axis,double inverse)
@@ -76,7 +78,7 @@ __global__ void velocity_gradients(AstrDeviceView u,AstrDeviceView grad,Extent s
         at(grad,x[0],x[1],x[2],c,d+1)=boundary_derivative<true>(u,x,c,d,spacing.inverse[d],size,ends);
 }
 
-template<bool Swbli>
+template<bool Swbli,bool Soret>
 __global__ void nodal_flux(Primitives p,AstrDeviceView transport,AstrDeviceView flux,
     Extent size,size_t count,int axis,Spacing spacing,SwbliEnds ends,int *failure)
 {
@@ -87,7 +89,8 @@ __global__ void nodal_flux(Primitives p,AstrDeviceView transport,AstrDeviceView 
         t=at(p.t,x[0],x[1],x[2]),pressure=at(p.p,x[0],x[1],x[2]);
     double div=0.;
     for(int d=0;d<3;++d)div+=boundary_derivative<Swbli>(p.u,x,d+1,d,spacing.inverse[d],size,ends);
-    double core=-lambda*boundary_derivative<Swbli>(p.t,x,1,axis,spacing.inverse[axis],size,ends);
+    const double grad_t=boundary_derivative<Swbli>(p.t,x,1,axis,spacing.inverse[axis],size,ends);
+    double core=-lambda*grad_t;
     for(int d=0;d<3;++d) {
         const double normal=boundary_derivative<Swbli>(p.u,x,axis+1,d,spacing.inverse[d],size,ends);
         const double cross=d==axis?normal:boundary_derivative<Swbli>(p.u,x,d+1,axis,spacing.inverse[axis],size,ends);
@@ -125,6 +128,7 @@ __global__ void nodal_flux(Primitives p,AstrDeviceView transport,AstrDeviceView 
             }
         }
         raw[s]=-at(transport,x[0],x[1],x[2],s+3)*(pressure/t)*gradient*spacing.inverse[axis];
+        if(Soret&&!wall)raw[s]-=at(transport,x[0],x[1],x[2],s+3+num_species)*(grad_t/t);
         y[s]=at(p.y,x[0],x[1],x[2],s+1);
     }
     // Pairwise form of J_s = raw_s - Y_s*sum(raw), without subtracting
@@ -153,6 +157,17 @@ size_t physical(const State &s,Extent &size)
 }
 }
 
+extern "C" int astr_single_temperature_enable_soret(void *handle)
+{
+#ifdef ASTR_SINGLE_TEMPERATURE_SORET
+    if(!handle)return ASTR_DEVICE_INVALID_ARGUMENT;
+    auto &s=*static_cast<State *>(handle);
+    return astr::allocate_field(s.fields[ASTR_DEVICE_SINGLE_TEMPERATURE_TRANSPORT],s.upper,0,4,2+2*num_species);
+#else
+    return ASTR_DEVICE_INVALID_ARGUMENT;
+#endif
+}
+
 extern "C" int astr_single_temperature_transport_properties(void *handle)
 {
     if(!handle)return ASTR_DEVICE_INVALID_ARGUMENT;
@@ -165,7 +180,12 @@ extern "C" int astr_single_temperature_transport_properties(void *handle)
         if(status)return status;
     }
     Extent size{};const size_t count=physical(s,size);
-    properties<<<(count+threads-1)/threads,threads,0,s.stream>>>(p,transport.view,size,count,s.fluid_failure);
+#ifdef ASTR_SINGLE_TEMPERATURE_SORET
+    if(transport.view.extent[3]==2+2*num_species)
+        properties<true><<<(count+threads-1)/threads,threads,0,s.stream>>>(p,transport.view,size,count,s.fluid_failure);
+    else
+#endif
+        properties<false><<<(count+threads-1)/threads,threads,0,s.stream>>>(p,transport.view,size,count,s.fluid_failure);
     return astr::finish_launch(s);
 }
 
@@ -188,8 +208,14 @@ static int diffusive_nodes(void *handle,const double inverse_spacing[3],int axis
         if(status)return status;
     }
     Extent size{};const size_t count=physical(s,size);
-    nodal_flux<Swbli><<<(count+threads-1)/threads,threads,0,s.stream>>>(primitives(s),transport,flux.view,
-        size,count,axis,spacing,ends,s.fluid_failure);
+#ifdef ASTR_SINGLE_TEMPERATURE_SORET
+    if(transport.extent[3]==2+2*num_species)
+        nodal_flux<Swbli,true><<<(count+threads-1)/threads,threads,0,s.stream>>>(primitives(s),transport,flux.view,
+            size,count,axis,spacing,ends,s.fluid_failure);
+    else
+#endif
+        nodal_flux<Swbli,false><<<(count+threads-1)/threads,threads,0,s.stream>>>(primitives(s),transport,flux.view,
+            size,count,axis,spacing,ends,s.fluid_failure);
     return astr::finish_launch(s);
 }
 

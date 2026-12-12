@@ -28,11 +28,16 @@ def main():
     conserved = np.array([[gas.n_atoms(s, e)/gas.molecular_weights[s] for s in range(ns)]
                           for e in range(gas.n_elements)])
     air5 = gas.name == "air5"
+    air6 = "nasa9" in model and "AR" in gas.species_names
     if air5:
         cases = [
             (4200., 101325., (1.e-8, 1.e-6, 2.e-5), "N2:.767,O2:.233"),
             (2400., 2.e5, (1.e-8, 1.e-6, 2.e-5), "N2:.73,O2:.19,O:.07,NO:.01"),
         ]
+    elif air6:
+        composition = "N2:.7552,O2:.2314,AR:.0134"
+        gas.TDY = 6000., .89785, composition
+        cases = [(6000., gas.P, (1.e-8, 1.e-6, 2.e-5), composition)]
     else:
         premix = "H2:2,O2:1,N2:3.76"
         cases = [(900., 101325., (1.e-6, 2.e-5), premix),
@@ -40,7 +45,7 @@ def main():
                  (2100., 2.e5, (1.e-6, 5.e-6, 5.e-5), premix)]
     inputs, references, states = [], [], []
     for t, p, endpoints, composition in cases:
-        if air5:
+        if air5 or air6:
             gas.TPY = t, p, composition
         else:
             gas.TPX = t, p, composition
@@ -105,6 +110,9 @@ def main():
         oxygen = gas.species_index("O")
         assert fractions[2, 0, oxygen] > z_initial[2, oxygen] / rho[2], "no oxygen dissociation"
         assert fractions[-1, 0, oxygen] < z_initial[-1, oxygen] / rho[-1], "no oxygen recombination"
+    elif air6:
+        oxygen = gas.species_index("O")
+        assert fractions[-1, 0, oxygen] > z_initial[-1, oxygen] / rho[-1], "no oxygen dissociation"
     else:
         assert np.any(y[:, :, 3] > 0.), "the test did not exercise local rejection"
     if model["phase"] == "gas_mix":

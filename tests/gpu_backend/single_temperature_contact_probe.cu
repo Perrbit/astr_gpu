@@ -10,9 +10,11 @@
 #include <cstring>
 #include <vector>
 
+extern "C" int astr_test_single_temperature_soret_limiter(void *handle);
+
 namespace {
 using astr::single_temperature::data::num_conserved;
-constexpr int halo=3,transverse=4,width=num_conserved+2;
+constexpr int halo=3,transverse=4;
 int rank=0;
 
 void check(int status,const char *action)
@@ -83,7 +85,11 @@ int main(int argc,char **argv)
     const bool open_transport=std::strcmp(argv[4],"open-transport")==0;
     const bool open_strang=std::strcmp(argv[4],"open-strang")==0;
     const bool open_run=open_transport||open_strang;
-    const bool diffusive=std::strcmp(argv[4],"transport")==0;
+    const bool limiter=std::strcmp(argv[4],"soret-limit")==0;
+    const bool soret=limiter||std::strcmp(argv[4],"soret-transport")==0||std::strcmp(argv[4],"soret-flux")==0;
+    const bool nodal=limiter||std::strcmp(argv[4],"soret-flux")==0||std::strcmp(argv[4],"diffusion-flux")==0;
+    const bool diffusive=std::strcmp(argv[4],"transport")==0||soret;
+    const int width=num_conserved+2+(nodal?num_conserved:0);
     const bool device=std::strcmp(argv[3],"device")==0;
     FILE *input=std::fopen(argv[1],"rb");check(!input,"open contact input");
     int sizes[2];
@@ -112,6 +118,7 @@ int main(int argc,char **argv)
     void *handle=nullptr;
     const int im=nx/np;
     check(astr_single_temperature_create(local_rank,im,transverse,transverse,halo,1,&handle),"create contact state");
+    if(soret)check(astr_single_temperature_enable_soret(handle),"enable Soret transport");
     check(astr_device_transport_prepare(handle,MPI_Comm_c2f(cart),lo,hi,topology,num_conserved,
         device?ASTR_HALO_DEVICE:ASTR_HALO_PINNED,1,periodic),"prepare contact halos");
     if(open_faces) {
@@ -122,14 +129,31 @@ int main(int argc,char **argv)
         return MPI_Finalize();
     }
     Field q(handle,ASTR_DEVICE_Q),pressure(handle,ASTR_DEVICE_PRESSURE),temperature(handle,ASTR_DEVICE_TEMPERATURE);
-    for(int k=0;k<=transverse;++k)for(int j=0;j<=transverse;++j)for(int i=0;i<=im;++i)
+    for(int k=0;k<=transverse;++k)for(int j=0;j<=transverse;++j)
+        for(int i=nodal?-halo:0;i<=(nodal?im+halo:im);++i)
         for(int c=0;c<num_conserved;++c) {
             const int ig=rank*im+i;
-            q.at(i,j,k,c)=initial[(open_run?ig:ig%nx)*num_conserved+c];
+            q.at(i,j,k,c)=initial[(open_run?ig:(ig+nx)%nx)*num_conserved+c];
         }
     check(astr_device_state_upload(handle,ASTR_DEVICE_Q,q.values.data(),q.values.size()*sizeof(double)),"upload initial contact");
     const int ends[]={lo[0]==MPI_PROC_NULL,hi[0]==MPI_PROC_NULL};
-    for(int step=0;step<steps;++step) {
+    if(nodal) {
+        const int lo[]={-halo,0,0},hi[]={im+halo,transverse,transverse};
+        int status=0;
+        check(astr_single_temperature_refresh(handle,lo,hi),"recover nodal diffusion input");
+        for(int axis=1;axis<3;++axis) {
+            check(astr_device_exchange_axis(handle,ASTR_DEVICE_Q,axis,0),"populate transverse halos");
+            const int first[]={0,axis==1?-halo:0,axis==2?-halo:0};
+            const int last[]={im,transverse+(axis==1?halo:0),transverse+(axis==2?halo:0)};
+            check(astr_single_temperature_refresh(handle,first,last),"recover transverse diffusion input");
+        }
+        check(astr_single_temperature_transport_properties(handle),"recover nodal transport properties");
+        check(astr_single_temperature_diffusive_nodes(handle,scalars+1,0),"compute nodal diffusion");
+        check(astr_single_temperature_check(handle,&status),"inspect nodal diffusion status");
+        check(status,"valid nodal diffusion");
+        if(limiter)check(astr_test_single_temperature_soret_limiter(handle),"test the coupled face limiter");
+    }
+    for(int step=0;step<steps&&!nodal;++step) {
         int status=0;
         if(open_strang)
             check(astr_single_temperature_strang_open_step(handle,scalars+1,scalars[0],
@@ -145,7 +169,7 @@ int main(int argc,char **argv)
         check(status,"advance contact physics");
     }
     double metrics[6];check(astr_device_transport_metrics(handle,metrics,0),"communication metrics");
-    if(np>1)check(!(metrics[4]>0.)||metrics[5]!=(device?0.:2.*metrics[4]),"unexpected application-level staging");
+    if(np>1&&!nodal)check(!(metrics[4]>0.)||metrics[5]!=(device?0.:2.*metrics[4]),"unexpected application-level staging");
     q.download(handle);pressure.download(handle);temperature.download(handle);
     const int nlocal=im+(open_run&&rank==np-1);
     std::vector<double> row(nlocal*width),result;
@@ -154,6 +178,12 @@ int main(int argc,char **argv)
         for(int c=0;c<num_conserved;++c) row[i*width+c]=q.at(i,0,0,c);
         row[i*width+num_conserved]=pressure.at(i,0,0,0);
         row[i*width+num_conserved+1]=temperature.at(i,0,0,0);
+    }
+    if(nodal) {
+        Field flux(handle,ASTR_DEVICE_SINGLE_TEMPERATURE_DIFFUSIVE_FLUX);
+        flux.download(handle);
+        for(int i=0;i<nlocal;++i)for(int c=0;c<num_conserved;++c)
+            row[i*width+num_conserved+2+c]=flux.at(i,0,0,c);
     }
     if(open_run) {
         std::vector<int> counts(np,im*width),displs(np);

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare the Jachimowski planar premixed flame initial HDF5 inputs offline."""
+"""Prepare planar premixed hydrogen flame initial HDF5 inputs offline."""
 
 import argparse
 import hashlib
@@ -69,8 +69,18 @@ def main():
     shift = -.25*u[0]
     speed = np.interp(xx,xr,u)+shift
     raw_y = np.column_stack([np.interp(xx,xr,ref[s]) for s in names])
-    if np.max(abs(raw_y.sum(axis=1)-1.)) > 128.*np.finfo(float).eps:
+    tolerance = 128.*np.finfo(float).eps
+    if np.max(abs(raw_y.sum(axis=1)-1.)) > tolerance:
         raise ValueError("reference mass fractions are not closed; regenerate the reference")
+    gas.TPX = INLET_TEMPERATURE,PRESSURE,"H2:2,O2:1,N2:3.76"
+    inlet_mass_flux = gas.density*(u[0]+shift)
+    inlet_Y = gas.Y.tolist()
+    # An inert species absent at the inlet has no source or diffusive flux at Y=0.
+    absent = [i for i,y in enumerate(inlet_Y) if y == 0. and i not in manifest["data"]["active_species"]]
+    inert_noise = float(np.max(abs(raw_y[:,absent]),initial=0.))
+    if inert_noise > tolerance:
+        raise ValueError("reference contains nonzero inert species absent from the specified inlet")
+    raw_y[:,absent] = 0.
     composition,adjustment = remove_negative_traces(gas,raw_y)
     q = np.zeros((5+len(names),len(xx)))
     for i,(yy,tt,v) in enumerate(zip(composition,temperature,speed)):
@@ -79,9 +89,6 @@ def main():
         density = gas.density
         q[:,i] = np.r_[density,density*v,0.,0.,density*(gas.int_energy_mass+.5*v*v),density*yy]
 
-    gas.TPX = INLET_TEMPERATURE,PRESSURE,"H2:2,O2:1,N2:3.76"
-    inlet_mass_flux = gas.density*(u[0]+shift)
-    inlet_Y = gas.Y.tolist()
     transverse = args.transverse_spacing*np.arange(TRANSVERSE+1)
     shape = (len(transverse),len(transverse),len(xx))
     args.output.mkdir(parents=True,exist_ok=False)
@@ -99,7 +106,8 @@ def main():
                   dy_dz_m=args.transverse_spacing,transverse_intervals=TRANSVERSE,
                   inlet_temperature_K=INLET_TEMPERATURE,inlet_mass_fractions=inlet_Y,
                   inlet_mass_flux_kg_m2_s=float(inlet_mass_flux),outlet_pressure_Pa=PRESSURE,
-                  max_mass_closure=float(np.max(abs(q[5:].sum(axis=0)/q[0]-1.))),**adjustment)
+                  max_mass_closure=float(np.max(abs(q[5:].sum(axis=0)/q[0]-1.))),
+                  inlet_absent_inerts=[names[i] for i in absent],max_abs_inert_correction=inert_noise,**adjustment)
     (args.output/"reference_and_targets.json").write_text(json.dumps(result,indent=2)+"\n")
     print(json.dumps(result,indent=2))
 

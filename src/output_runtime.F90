@@ -1320,11 +1320,13 @@ contains
         call checkpoint_state_header(path,header,comm=MPI_COMM_WORLD)
         call check(header(13)==checkpoint_single_temperature_role,'fixed single-temperature checkpoint state role')
         call checkpoint_state_header(path,header,metadata=metadata,comm=MPI_COMM_WORLD)
-        call check(all(metadata(single_temperature_metadata_size-2:single_temperature_metadata_size-1)== &
-          manifest(single_temperature_metadata_size-2:single_temperature_metadata_size-1)), &
+        call check(all(metadata(single_temperature_metadata_size-3:single_temperature_metadata_size-2)== &
+          manifest(single_temperature_metadata_size-3:single_temperature_metadata_size-2)), &
           'fixed single-temperature ODE tolerances do not match')
-        call check(metadata(single_temperature_metadata_size)==manifest(single_temperature_metadata_size), &
+        call check(metadata(single_temperature_metadata_size-1)==manifest(single_temperature_metadata_size-1), &
           'fixed single-temperature local activity threshold does not match')
+        call check(metadata(single_temperature_metadata_size)==manifest(single_temperature_metadata_size), &
+          'fixed single-temperature Soret setting does not match')
         call check(all(metadata==manifest), &
           'fixed single-temperature mechanism, executable, grid or boundary targets do not match')
       else

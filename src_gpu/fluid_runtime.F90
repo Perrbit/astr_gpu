@@ -33,11 +33,12 @@ module fluid_runtime
   use single_temperature_device_state, only: single_temperature_create,single_temperature_refresh,single_temperature_check, &
     single_temperature_cfl_rates,single_temperature_strang_step,single_temperature_refresh_open, &
     single_temperature_open_cfl_rates,single_temperature_strang_open_step, &
-    single_temperature_swbli_prepare,single_temperature_swbli_refresh,single_temperature_swbli_step
+    single_temperature_swbli_prepare,single_temperature_swbli_refresh,single_temperature_swbli_step, &
+    single_temperature_enable_soret
   use single_temperature_runtime, only: configure_single_temperature_spacing,single_temperature_inverse_spacing, &
     premixed_boundary_enabled,single_temperature_open_ends,single_temperature_open_targets, &
     configure_single_temperature_ode,single_temperature_ode,single_temperature_activity, &
-    single_temperature_swbli_ends,read_single_temperature_swbli_targets
+    single_temperature_swbli_ends,read_single_temperature_swbli_targets,single_temperature_soret_enabled
   use bc, only: single_temperature_twall=>twall
   use single_temperature_mechanism_data, only: mechanism_species=>num_species,species_names,mechanism_digest
 #endif
@@ -216,6 +217,8 @@ contains
       call configure_single_temperature_ode()
       call configure_single_temperature_spacing()
       call create_solver_context(transport_mode,local_rank,sync)
+      if(single_temperature_soret_enabled()) call check(single_temperature_enable_soret(context), &
+        'enable single-temperature Soret (requires a mechanism generated with --soret)')
       call check(device_transport_prepare(context,int(MPI_COMM_WORLD,c_int), &
         int([mpileft,mpidown,mpiback],c_int),int([mpiright,mpiup,mpifront],c_int), &
         int([isize,jsize,ksize],c_int),int(numq,c_int),transport_mode,0_c_int, &
@@ -234,6 +237,7 @@ contains
       if(lio) then
         write(*,'(a,i0,a,a)') 'ASTR_SINGLE_TEMPERATURE n_species=',num_species,' mechanism=',mechanism_digest
         write(*,'(a,*(1x,a))') 'ASTR_SINGLE_TEMPERATURE species:',(trim(species_names(choice)),choice=1,mechanism_species)
+        write(*,'(a,a)') 'ASTR_SINGLE_TEMPERATURE SORET=',merge('on ','off',single_temperature_soret_enabled())
       endif
       write(*,'(a,i0,2a,a,i0,2a)') 'ASTR_GPU_CPP rank=',mpirank,' backend=',ASTR_GPU_CPP_NAME, &
         ' device=',local_rank,' sync=',trim(sync)

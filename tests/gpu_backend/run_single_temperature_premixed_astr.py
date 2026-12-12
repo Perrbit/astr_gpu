@@ -22,6 +22,7 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     for name in ("astr","mpiexec","initial","output"):
         parser.add_argument(f"--{name}",type=Path,required=True)
+    parser.add_argument("--soret", action="store_true")
     args=parser.parse_args()
     source=args.initial.resolve()
     target=json.loads((source/"reference_and_targets.json").read_text())
@@ -33,7 +34,7 @@ def main():
     pressure=target["outlet_pressure_Pa"]
     mdot=target["inlet_mass_flux_kg_m2_s"]
 
-    def run(label,np_rank,restore=None,change_target=False,automatic=False):
+    def run(label,np_rank,restore=None,change_target=False,automatic=False,change_soret=False):
         case=args.output.resolve()/label
         datin=case/"datin"
         datin.mkdir(parents=True)
@@ -48,6 +49,7 @@ def main():
             physics=dict(nondimen=False,lcomb=True,diffterm=True,ref_tem=target["inlet_temperature_K"],
                          ref_vel=mdot/rho,ref_len=target["x_bounds_m"][1]-target["x_bounds_m"][0],ref_den=rho),
             numerics=dict(conschm="643e",difschm="643e",rkscheme="rk3",lfilter=False),
+            chemistry=dict(single_temperature_soret=args.soret != change_soret),
             boundary=dict(bctype=[11,21,1,1,1,1]),
             premixed_boundary=dict(inlet_temperature=target["inlet_temperature_K"],inlet_mass_flux=mdot,
                                    outlet_pressure=1.01*pressure if change_target else pressure,
@@ -72,6 +74,9 @@ def main():
         if change_target:
             assert result.returncode and "grid or boundary targets do not match" in log,log[-6000:]
             return case,[]
+        if change_soret:
+            assert result.returncode and "single-temperature Soret setting does not match" in log,log[-6000:]
+            return case,[]
         assert result.returncode==0,log[-6000:]
         cfl=[float(x) for x in re.findall(r"ASTR_SINGLE_TEMPERATURE_CFL step=\s*\d+\s+C_upper=\s*(\S+)",log)]
         assert len(cfl)==(2 if restore else 4) and max(cfl)<=.5
@@ -84,6 +89,8 @@ def main():
     two,cfl_two=run("two",2)
     restored,cfl_restart=run("restored",2,restore=checkpoint(two,2))
     run("wrong_pressure",2,restore=checkpoint(two,2),change_target=True)
+    if args.soret:
+        run("wrong_soret",2,restore=checkpoint(two,2),change_soret=True)
     _,cfl_auto=run("automatic",2,automatic=True)
     q1,q2,qr=(state(case,4,5+len(target["species"])) for case in (one,two,restored))
     np.testing.assert_array_equal(q1,q2)
@@ -96,7 +103,7 @@ def main():
             np.testing.assert_array_equal(f[f"mass_fraction_{name}"][...],q2[5+i]/q2[0])
     data=dict(np1_cfl=cfl_one,np2_cfl=cfl_two,restarted_cfl=cfl_restart,automatic_cfl=cfl_auto,
               np1_np2_bitwise=True,restart_bitwise=True,species_output_bitwise=True,
-              boundary_target_mismatch_rejected=True)
+              boundary_target_mismatch_rejected=True,soret=args.soret)
     print(json.dumps(data))
     (args.output/"report.json").write_text(json.dumps(data,indent=2)+"\n")
 

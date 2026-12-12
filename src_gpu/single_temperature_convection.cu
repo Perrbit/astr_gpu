@@ -327,6 +327,40 @@ __device__ bool limit_addition(const double l[],const double r[],double delta[],
     return weight<1.;
 }
 
+#ifdef ASTR_BUILD_TESTING
+__global__ void soret_limiter_witness(AstrDeviceView q,AstrDeviceView flux)
+{
+    constexpr int left=3;
+    int x[]={left,0,0};
+    double l[num_conserved],r[num_conserved],addition[num_conserved]{},impulse[num_conserved]{},cold[num_species];
+    for(int c=0;c<num_conserved;++c) {
+        l[c]=at(q,left,0,0,c+1);r[c]=at(q,left+1,0,0,c+1);
+        if(c>=4)addition[c]=diffusive_face(flux,x,0,c+1);
+    }
+    double budget=DBL_MAX;
+    int largest=5;
+    for(int s=0;s<num_species;++s) {
+        cold[s]=species_thermo(s,data::temperature_bounds[0]).energy;
+        const int c=5+s;
+        if(addition[c]!=0.)budget=fmin(budget,(addition[c]>0.?l[c]:r[c])/fabs(addition[c]));
+        if(fabs(addition[c])>fabs(addition[largest]))largest=c;
+    }
+    // Magnify the real reconstructed species flux until an unlimited impulse would exhaust a donor.
+    for(int c=4;c<num_conserved;++c)addition[c]*=2.*budget;
+    const bool rejected=!impulse_valid(l,addition,-1.,cold)||!impulse_valid(r,addition,1.,cold);
+    const bool limited=limit_addition(l,r,impulse,addition,cold);
+    const double weight=impulse[largest]/addition[largest];
+    double error=0.,sum=0.,scale=0.;
+    for(int c=5;c<num_conserved;++c) {
+        error=fmax(error,fabs(impulse[c]-weight*addition[c]));
+        sum+=impulse[c];scale+=fabs(impulse[c]);
+    }
+    const bool valid=impulse_valid(l,impulse,-1.,cold)&&impulse_valid(r,impulse,1.,cold);
+    printf("ASTR_TEST_SORET_LIMIT rejected/limited/valid/weight/species/enthalpy/closure %d %d %d %.17e %.17e %.17e %.17e\n",
+        rejected,limited,valid,weight,error/scale,fabs(impulse[4]-weight*addition[4])/fabs(addition[4]),fabs(sum)/scale);
+}
+#endif
+
 template<bool Convective>
 __device__ double swbli_centered_face(ConvectiveFields f,AstrDeviceView flux,int x[3],int axis,int c,int last,
     SwbliEnds ends)
@@ -565,6 +599,16 @@ int refresh_transported_state(void *handle,const int ends[2],const double *targe
     return stage_check(handle,state_status,"transport state refresh");
 }
 }
+
+#ifdef ASTR_BUILD_TESTING
+extern "C" int astr_test_single_temperature_soret_limiter(void *handle)
+{
+    auto &s=*static_cast<State *>(handle);
+    soret_limiter_witness<<<1,1,0,s.stream>>>(s.fields[ASTR_DEVICE_Q].view,
+        s.fields[ASTR_DEVICE_SINGLE_TEMPERATURE_DIFFUSIVE_FLUX].view);
+    return astr::finish_launch(s);
+}
+#endif
 
 extern "C" int astr_single_temperature_swbli_refresh(void *handle,const int ends[4],double wall_temperature,int *state_status)
 {

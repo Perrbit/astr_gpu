@@ -11,6 +11,7 @@ module chemistry_runtime_cpp
   use parallel, only: isize,jsize,ksize,mpileft,mpiright,mpidown,mpiup,mpiback,mpifront,mpirank,lio, &
     irk,krk,mpi_jmin
   use chemistry_flow_state, only: air5_conservative_to_primitive
+  use chemistry_air5_data, only: air5_temperature_min_k
   use chemistry_flow_runtime
   use chemistry_flow_solver, only: air5_filter_configuration
   use chemistry_compensation, only: air5_compensated,air5_carry
@@ -619,18 +620,24 @@ contains
 
   subroutine prepare_air5_wall_heat(handle)
     type(c_ptr),intent(in) :: handle
-    character(32) :: floor_value,height_value
-    integer :: floor_status,height_status,status,i,j,k
+    character(32) :: value
+    integer :: status,i,j,k
     real(c_double) :: height,local_wall_y,wall_y,distance
-    call get_case_option('air5_wall_temperature_floor_k',floor_value,status=floor_status)
-    call get_case_option('air5_wall_temperature_floor_height_m',height_value,status=height_status)
-    if(floor_status==1.and.height_status==1)return
-    call require(floor_status==0.and.height_status==0,'AIR5 wall heat requires both floor and height')
-    read(floor_value,*,iostat=status) wall_heat_floor
-    call require(status==0.and.wall_heat_floor>0.0_c_double,'AIR5 wall heat floor must be positive')
-    read(height_value,*,iostat=status) height
-    call require(status==0.and.height>0.0_c_double,'AIR5 wall heat height must be positive')
-    call require(wall_blowing,'AIR5 wall heat requires the active legacy_random lower wall')
+    wall_heat_floor=0.0_c_double
+    if(.not.wall_blowing)return
+    wall_heat_floor=air5_temperature_min_k
+    call get_case_option('air5_wall_temperature_floor_k',value,status=status)
+    if(status==0)then
+      read(value,*,iostat=status) wall_heat_floor
+      call require(status==0.and.wall_heat_floor>=0.0_c_double,'AIR5 wall heat floor must be nonnegative')
+    endif
+    if(wall_heat_floor==0.0_c_double)return
+    height=6.0e-4_c_double
+    call get_case_option('air5_wall_temperature_floor_height_m',value,status=status)
+    if(status==0)then
+      read(value,*,iostat=status) height
+      call require(status==0.and.height>0.0_c_double,'AIR5 wall heat height must be positive')
+    endif
     do k=0,km
       do j=0,jm
         call require(all(x(0:im,j,k,1)==x(0:im,0,0,1)).and.all(x(0:im,j,k,2)==x(0,j,0,2)), &

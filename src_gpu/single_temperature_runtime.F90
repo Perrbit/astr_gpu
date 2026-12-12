@@ -13,12 +13,13 @@ module single_temperature_runtime
   use output_input_resources, only: initial_source_path
   use single_temperature_mechanism_data, only: mechanism_digest,mechanism_species=>num_species
   use insitu_checkpoint_batch, only: file_fingerprint
-  use case_model_options, only: apply_ode_tolerances,apply_local_activity
+  use case_model_options, only: apply_ode_tolerances,apply_local_activity,get_case_option
   implicit none
   private
   public :: read_single_temperature_initial,configure_single_temperature_spacing,single_temperature_inverse_spacing
   public :: single_temperature_checkpoint_metadata
   public :: configure_single_temperature_ode,single_temperature_ode,single_temperature_activity
+  public :: single_temperature_soret_enabled
   public :: premixed_boundary_enabled,inlet_temperature,inlet_mass_flux,inlet_mass_fractions,outlet_pressure
   public :: single_temperature_open_ends,single_temperature_open_targets,single_temperature_metadata_size
   public :: single_temperature_swbli_ends,read_single_temperature_swbli_targets
@@ -27,12 +28,18 @@ module single_temperature_runtime
   real(c_double),save :: inlet_temperature=0._c_double,inlet_mass_flux=0._c_double,outlet_pressure=0._c_double
   real(c_double),save :: inlet_mass_fractions(mechanism_species)=0._c_double
   integer,parameter :: single_temperature_boundary_end=14+mechanism_species
-  integer,parameter :: single_temperature_metadata_size=single_temperature_boundary_end+3
+  integer,parameter :: single_temperature_metadata_size=single_temperature_boundary_end+4
   real(c_double),protected,save :: single_temperature_ode(2)=[1.e-6_c_double,1.e-17_c_double]
   real(c_double),protected,save :: single_temperature_activity(1)=0._c_double
   integer(int64),save :: build_identity(2)
   logical,save :: build_identity_ready=.false.
 contains
+  logical function single_temperature_soret_enabled()
+    character(3) :: mode
+    call get_case_option('single_temperature_soret',mode)
+    single_temperature_soret_enabled=mode=='on'
+  end function
+
   subroutine require(condition,label)
     logical,intent(in) :: condition
     character(*),intent(in) :: label
@@ -63,7 +70,7 @@ contains
       call require(err==MPI_SUCCESS,'checkpoint executable identity broadcast')
       build_identity_ready=.true.
     endif
-    metadata(1)=4_int64
+    metadata(1)=5_int64
     do i=1,4
       hex_word=mechanism_digest(16*i-15:16*i)
       read(hex_word,'(Z16)') metadata(i+1)
@@ -72,8 +79,9 @@ contains
     metadata(8:10)=transfer(single_temperature_inverse_spacing,metadata(8:10))
     metadata(11)=merge(1_int64,0_int64,premixed_boundary_enabled)
     metadata(12:single_temperature_boundary_end)=transfer(single_temperature_open_targets(),metadata(12:))
-    metadata(single_temperature_boundary_end+1:)=transfer([single_temperature_ode,single_temperature_activity], &
-      metadata(12:))
+    metadata(single_temperature_boundary_end+1:single_temperature_metadata_size-1)= &
+      transfer([single_temperature_ode,single_temperature_activity],metadata(12:))
+    metadata(single_temperature_metadata_size)=merge(1_int64,0_int64,single_temperature_soret_enabled())
   end subroutine
 
   function single_temperature_open_ends() result(ends)

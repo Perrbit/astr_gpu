@@ -139,10 +139,50 @@ __device__ inline void arrhenius_coefficients(double a,double exponent,double re
     kr=reversible?copysign(exp(log_a+(exponent+reverse_correction)),a):0.;
 }
 
+#ifdef ASTR_SINGLE_TEMPERATURE_TROE
+// Evaluate k/[M] so that the existing progress-rate assembly supplies the
+// collider once. The two slopes are d(log(k/[M]))/dT and d(log(k))/d(log([M])).
+template<bool jacobian>
+__device__ inline double troe_exponent(double t,double log_t,double collider,const double *low,
+    const double *high,const double *coeff,double &temp_slope,double &collider_slope)
+{
+    constexpr double ln10=2.302585092994045684;
+    const double inv_t=1./t,ta0=low[2]/data::gas_constant,tainf=high[2]/data::gas_constant;
+    const double low_exp=low[1]*log_t-ta0*inv_t;
+    const double f3=coeff[1]==0.?0.:(1.-coeff[0])*exp(-t/coeff[1]);
+    const double f1=coeff[2]==0.?0.:coeff[0]*exp(-t/coeff[2]);
+    const double f2=coeff[3]==0.?0.:exp(-coeff[3]*inv_t);
+    const double center=f3+f1+f2,log_center=log(center),h=log_center/ln10;
+    if(collider==0.) {
+        // Pr -> 0: k tends to zero linearly in collider concentration.
+        constexpr double shape=.14*.14/(1.+.14*.14);
+        collider_slope=1.;temp_slope=0.;
+        return low_exp+shape*log_center;
+    }
+    const double log_pr=log(collider)+log(low[0])-log(high[0])+low_exp-(high[1]*log_t-tainf*inv_t);
+    const double small=exp(-fabs(log_pr)),log_denom=fmax(log_pr,0.)+log1p(small);
+    const double x=log_pr/ln10-.4-.67*h,y=.75-1.27*h-.14*x;
+    const double x2=x*x,y2=y*y,inv_shape=1./(x2+y2),shape=y2*inv_shape;
+    if(jacobian) {
+        const double gx=-2.*x*shape*inv_shape,gy=2.*y*x2*inv_shape*inv_shape;
+        const double log_f_pr=h*(gx-.14*gy);
+        const double slope_center=((coeff[1]==0.?0.:-f3/coeff[1])+
+            (coeff[2]==0.?0.:-f1/coeff[2])+f2*coeff[3]*inv_t*inv_t)/center;
+        const double weight=(log_pr>=0.?1.:small)/(1.+small);
+        const double limited_slope=log_f_pr-weight;
+        const double slope_low=(low[1]+ta0*inv_t)*inv_t,slope_high=(high[1]+tainf*inv_t)*inv_t;
+        collider_slope=1.+limited_slope;
+        temp_slope=slope_low+limited_slope*(slope_low-slope_high)+
+            (shape+h*(-.67*gx+(-1.27+.14*.67)*gy))*slope_center;
+    }
+    return low_exp-log_denom+shape*log_center;
+}
+#endif
+
 // Column-major active block; the inert densities, momentum and total energy are fixed.
 template<int jacobian_size,bool measure_activity=false>
 __device__ inline int source_at_temperature(double t,const double z[num_species],double source[num_species],
-    double *jacobian,double *reverse_rates=nullptr,ActivityData *activity=nullptr)
+    double *jacobian,double *reverse_rates=nullptr,ActivityData *activity=nullptr,double *forward_rates=nullptr)
 {
     static_assert(jacobian_size==0 || jacobian_size==num_active || jacobian_size==num_species,"invalid Jacobian size");
     if(!isfinite(t)||t<data::temperature_bounds[0]||t>data::temperature_bounds[1]) return temperature_out_of_range;
@@ -173,8 +213,27 @@ __device__ inline int source_at_temperature(double t,const double z[num_species]
         }
         const double activation_t=rate[2]/data::gas_constant;
         double kf,kr;
-        arrhenius_coefficients(rate[0],rate[1]*log_t-activation_t/t,delta_g-delta_n*log_reference_c,reversible,kf,kr);
-        if(reverse_rates) reverse_rates[r]=kr;
+        const double reverse_correction=delta_g-delta_n*log_reference_c;
+#ifdef ASTR_SINGLE_TEMPERATURE_TROE
+        const int falloff=data::troe_index[r];
+        double temp_slope=0.,collider_slope=1.;
+        if(falloff>=0) {
+            const double *low=data::troe_low_arrhenius+3*falloff;
+            const double exponent=troe_exponent<jacobian_size!=0>(t,log_t,collider,low,rate,
+                data::troe_coefficients+4*falloff,temp_slope,collider_slope);
+            arrhenius_coefficients(low[0],exponent,reverse_correction,reversible,kf,kr);
+        } else
+#endif
+        arrhenius_coefficients(rate[0],rate[1]*log_t-activation_t/t,reverse_correction,reversible,kf,kr);
+        if(reverse_rates || forward_rates) {
+            const double scale=
+#ifdef ASTR_SINGLE_TEMPERATURE_TROE
+                falloff>=0?collider:
+#endif
+                1.;
+            if(reverse_rates) reverse_rates[r]=scale*kr;
+            if(forward_rates) forward_rates[r]=scale*kf;
+        }
         const double forward=kf*concentration_product(c,lhs);
         const double reverse=reversible?kr*concentration_product(c,rhs):0.;
         const double base=forward-reverse,progress=collider*base;
@@ -186,11 +245,19 @@ __device__ inline int source_at_temperature(double t,const double z[num_species]
         for(int s=0;s<num_species;++s) if(rhs[s]!=lhs[s])
             source[s]+=(rhs[s]-lhs[s])*data::molecular_weights[s]*progress;
         if(jacobian_size) {
-            const double temp_diff=collider*(base*(rate[1]+activation_t/t)+reverse*(delta_h-delta_n))/t;
+            const double temp_diff=
+#ifdef ASTR_SINGLE_TEMPERATURE_TROE
+                falloff>=0?collider*(base*temp_slope+reverse*(delta_h-delta_n)/t):
+#endif
+                collider*(base*(rate[1]+activation_t/t)+reverse*(delta_h-delta_n))/t;
             for(int j=0;j<jacobian_size;++j) {
                 const int s=jacobian_size==num_species?j:data::active_species[j];
                 const double concentration_diff=collider*(kf*concentration_product(c,lhs,s)-
-                    (reversible?kr*concentration_product(c,rhs,s):0.))+(third_body?eff[s]*base:0.);
+                    (reversible?kr*concentration_product(c,rhs,s):0.))+(third_body?eff[s]*base
+#ifdef ASTR_SINGLE_TEMPERATURE_TROE
+                    *collider_slope
+#endif
+                    :0.);
                 const double derivative=concentration_diff/data::molecular_weights[s]-temp_diff*energy[s]/cv;
                 for(int i=0;i<jacobian_size;++i) {
                     const int m=jacobian_size==num_species?i:data::active_species[i];
@@ -232,8 +299,9 @@ __device__ inline double fit5(const double *a,double x)
     return (((a[4]*x+a[3])*x+a[2])*x+a[1])*x+a[0];
 }
 
+template<bool Soret=false>
 __device__ inline int mixture_transport(double t,double p,const double z[num_species],
-    double &viscosity,double &conductivity,double diffusion[num_species])
+    double &viscosity,double &conductivity,double diffusion[num_species],double *thermal=nullptr)
 {
     const double root_t=sqrt(t),log_t=log(t);
     double x[num_species],mu[num_species],binary[num_species][num_species],total=0.,concentration=0.;
@@ -252,19 +320,55 @@ __device__ inline int mixture_transport(double t,double p,const double z[num_spe
             binary[i][j]=binary[j][i]=t*root_t*fit5(data::binary_diffusion+5*pair,log_t)/p;
     }
     viscosity=0.;conductivity=.5*(lambda_a+1./lambda_h);
+#ifdef ASTR_SINGLE_TEMPERATURE_SORET
+    double amplitude[num_species];
+#endif
     for(int i=0;i<num_species;++i) {
-        double denominator=0.,diff_denominator=0.,other_mass=0.;
+        double denominator=0.,diff_denominator=0.,other_mass=0.,other_viscosity=0.;
         for(int j=0;j<num_species;++j) {
             const double ratio=data::molecular_weights[i]/data::molecular_weights[j];
             const double pi=1.+sqrt(mu[i]/mu[j])*sqrt(sqrt(1./ratio));
-            denominator+=x[j]*pi*pi/sqrt(8.*(1.+ratio));
-            if(i!=j) {diff_denominator+=x[j]/binary[i][j];other_mass+=z[j];}
+            const double weight=x[j]*pi*pi/sqrt(8.*(1.+ratio));
+            denominator+=weight;
+            if(i!=j) {diff_denominator+=x[j]/binary[i][j];other_mass+=z[j];if(Soret)other_viscosity+=weight;}
         }
         viscosity+=x[i]*mu[i]/denominator;
         // The dominant pure species has no diffusive flux; its coefficient is zero in Cantera's mixture model.
         diffusion[i]=other_mass==0.?0.:other_mass/(total*diff_denominator);
         if(!isfinite(diffusion[i])||diffusion[i]<0.) return invalid_transport;
+#ifdef ASTR_SINGLE_TEMPERATURE_SORET
+        if(Soret) {
+            amplitude[i]=(3.75*mu[i]/data::molecular_weights[i])*x[i]/(x[i]+1.065*other_viscosity);
+            thermal[i]=0.;
+        }
+#endif
     }
+#ifdef ASTR_SINGLE_TEMPERATURE_SORET
+    if(Soret) {
+        // Chapman--Cowling mixture-averaged thermal diffusion, in kg/(m s).
+        int pair=0;
+        for(int i=0;i<num_species;++i)for(int j=i+1;j<num_species;++j,++pair) {
+            const double *fit=data::soret_pairs+data::soret_pair_width*pair;
+            const double log_reduced=log_t+fit[0];
+            double cstar=fit[data::soret_pair_width-1];
+            for(int k=data::soret_pair_width-2;k>=1;--k)cstar=cstar*log_reduced+fit[k];
+            const double exchange=(1.2*cstar-1.)*(z[i]*amplitude[j]-z[j]*amplitude[i])/
+                (binary[i][j]*(data::molecular_weights[i]+data::molecular_weights[j]));
+            thermal[i]+=exchange;thermal[j]-=exchange;
+        }
+        double sum=0.;
+        for(int i=0;i<num_species;++i) {
+            thermal[i]*=diffusion[i]*data::molecular_weights[i]/concentration;
+            sum+=thermal[i];
+        }
+        for(int i=0;i<num_species;++i) {
+            thermal[i]-=(z[i]/total)*sum;
+            if(!isfinite(thermal[i]))return invalid_transport;
+        }
+    }
+#else
+    static_assert(!Soret,"the mechanism has no thermal diffusion data");
+#endif
     return isfinite(viscosity)&&isfinite(conductivity)&&viscosity>0.&&conductivity>0.?ok:invalid_transport;
 }
 }}

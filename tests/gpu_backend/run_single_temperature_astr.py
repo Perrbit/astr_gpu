@@ -18,15 +18,17 @@ DT = 2.e-9
 
 def initial_file(path, gas, digest, cells=CELLS):
     nx, ny, nz = cells
+    nasa9 = gas.species(0).thermo.input_data["model"] == "NASA9"
+    air = "N2:.7552,O2:.2314,AR:.0134" if nasa9 and "AR" in gas.species_names else "N2:.767,O2:.233"
     phase = [2. * np.pi * (np.arange(n + 1) % n) / n for n in cells]
     q = np.empty((5 + gas.n_species, nz + 1, ny + 1, nx + 1))
     for k, z in enumerate(phase[2]):
         for j, y in enumerate(phase[1]):
             for i, x in enumerate(phase[0]):
                 pressure = 101325. * (1. + .01 * np.cos(y))
-                if gas.name == "air5":
+                if nasa9:
                     gas.TPY = (4200. + 30. * np.sin(x), pressure,
-                               f"N2:.767,O2:.233,O:{.001 * (1. + .5 * np.cos(z))}")
+                               f"{air},O:{.001 * (1. + .5 * np.cos(z))}")
                 else:
                     gas.TPX = (1325. + 30. * np.sin(x), pressure, f"H2:{2. + .1 * np.cos(z)},O2:1,N2:3.76")
                 u = np.array([6. + np.sin(y), .5 * np.sin(z), .5 * np.sin(x)])
@@ -49,7 +51,7 @@ def copy_initial(source, target, cells, manifest):
 
 
 def configure(path, steps, restore, automatic, write_fields, volume=True, cells=CELLS, list_steps=1, ode=None,
-              local_activity=None):
+              local_activity=None, soret=False):
     datin = path / "datin"
     datin.mkdir(parents=True)
     (path / "outdat" / "production").mkdir(parents=True)
@@ -59,6 +61,8 @@ def configure(path, steps, restore, automatic, write_fields, volume=True, cells=
         chemistry.append(f"ode_rtol={ode[0]:.17e}, ode_atol_y={ode[1]:.17e}")
     if local_activity is not None:
         chemistry.append(f"local_activity_threshold={local_activity:.17e}")
+    if soret:
+        chemistry.append("single_temperature_soret=.true.")
     chemistry = "\n".join(["&chemistry", *chemistry, "/", ""]) if chemistry else ""
     (datin / "input.case").write_text(f"""&case_options
  flowtype='reacting-box', use_gpu=.true., iomode='h'
@@ -137,6 +141,7 @@ def main():
     parser.add_argument("--checkpoint-only", action="store_true")
     parser.add_argument("--ode", nargs=2, type=float, metavar=("RTOL", "ATOL_Y"))
     parser.add_argument("--local-activity", type=float)
+    parser.add_argument("--soret", action="store_true")
     args = parser.parse_args()
     manifest = json.loads(args.manifest.read_text())
     species = manifest["data"]["species"]
@@ -159,7 +164,7 @@ def main():
         ode = (args.ode[0], 2.*args.ode[1]) if different_ode else args.ode
         threshold = 0. if different_activity else args.local_activity
         datin = configure(case, steps, restore, automatic, not automatic, volume=not args.checkpoint_only, ode=ode,
-                          local_activity=threshold)
+                          local_activity=threshold, soret=args.soret)
         if restore is None and args.initial:
             (datin / "flowini3d.h5").hardlink_to(initial)
         elif restore is None:
@@ -175,6 +180,8 @@ def main():
             return
         assert done.returncode == 0, log[-6000:]
         assert f"mechanism={manifest['mechanism_digest']}" in log and "ASTR_SINGLE_TEMPERATURE_CFL" in log
+        if args.soret:
+            assert "ASTR_SINGLE_TEMPERATURE SORET=on" in log
         if ode:
             observed = re.search(r"ASTR_SINGLE_TEMPERATURE_ODE rtol/atol_y=([^\n]+)", log).group(1)
             np.testing.assert_array_equal(np.array(observed.split(), dtype=float), ode)

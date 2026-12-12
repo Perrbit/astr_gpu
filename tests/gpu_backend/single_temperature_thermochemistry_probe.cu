@@ -1,26 +1,35 @@
 #include <cuda_runtime.h>
+#include "single_temperature_thermochemistry.cuh"
+#ifndef ASTR_SINGLE_TEMPERATURE_SAME_STATE_ONLY
 #include "single_temperature_ros2.cuh"
 #include "single_temperature_open_boundary.cuh"
 #include "single_temperature_rk_density.cuh"
+#endif
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
 
+#ifndef ASTR_SINGLE_TEMPERATURE_SAME_STATE_ONLY
 extern "C" void single_temperature_metadata_probe(int counts[4],char digest[64]);
+#endif
 
 namespace {
 using namespace astr::single_temperature;
 constexpr int input_width=6+num_species, rates_offset=5+3*num_species+num_active*num_active;
-#ifdef ASTR_SINGLE_TEMPERATURE_NASA9
+#if defined(ASTR_SINGLE_TEMPERATURE_TROE)
+constexpr int output_width=rates_offset+2*num_reactions;
+#elif defined(ASTR_SINGLE_TEMPERATURE_NASA9)
 constexpr int output_width=rates_offset+num_reactions;
 #else
 constexpr int output_width=rates_offset;
 #endif
+#ifndef ASTR_SINGLE_TEMPERATURE_SAME_STATE_ONLY
 constexpr int advance_input_width=9+2*num_species,advance_diagnostics=16;
 constexpr int reactor_probe_attempt_limit=120000;
 constexpr int trace_input_width=5+num_species+data::num_conserved;
 constexpr int trace_output_width=2*data::num_conserved;
+#endif
 
 __global__ void evaluate(int n,const double *input,double *output,int *status)
 {
@@ -36,7 +45,10 @@ __global__ void evaluate(int n,const double *input,double *output,int *status)
         for(int s=0;s<num_species;++s)out[5+s]=species_thermo(s,t).enthalpy;
         result=mixture_transport(t,out[1],z,out[3],out[4],out+5+num_species);
         if(!result) {
-#ifdef ASTR_SINGLE_TEMPERATURE_NASA9
+#if defined(ASTR_SINGLE_TEMPERATURE_TROE)
+            result=source_at_temperature<num_active>(t,z,out+5+2*num_species,out+5+3*num_species,
+                out+rates_offset,nullptr,out+rates_offset+num_reactions);
+#elif defined(ASTR_SINGLE_TEMPERATURE_NASA9)
             result=source_at_temperature<num_active>(t,z,out+5+2*num_species,out+5+3*num_species,out+rates_offset);
 #else
             result=source_at_temperature<num_active>(t,z,out+5+2*num_species,out+5+3*num_species);
@@ -46,6 +58,7 @@ __global__ void evaluate(int n,const double *input,double *output,int *status)
     status[i]=result;
 }
 
+#ifndef ASTR_SINGLE_TEMPERATURE_SAME_STATE_ONLY
 template<int block_size>
 __device__ int advance_model(const double *q,double *out,int diagnostics,double threshold)
 {
@@ -98,6 +111,7 @@ __global__ void rk_density(int n,const double *input,double *output,int *status)
     const double *q=input+input_width*i;
     status[i]=rk_writeback_density(q[0],q+1,q[4],q+6,q[5],output[2*i],output[2*i+1]);
 }
+#endif
 
 void check(cudaError_t result)
 {
@@ -106,6 +120,7 @@ void check(cudaError_t result)
     std::exit(1);
 }
 
+#ifndef ASTR_SINGLE_TEMPERATURE_SAME_STATE_ONLY
 __global__ void evaluate_rate_range(double *rates)
 {
     arrhenius_coefficients(1.e200,-1000.,1000.,true,rates[0],rates[1]);
@@ -132,10 +147,15 @@ int rate_range()
     std::puts("SINGLE_TEMPERATURE_RATE_RANGE_PASS finite forward and reverse, signed and zero A, irreversible reverse");
     return 0;
 }
+#endif
 }
 
 int main(int argc,char **argv)
 {
+    int input_stride=input_width,output_stride=output_width,status_stride=1;
+#ifdef ASTR_SINGLE_TEMPERATURE_SAME_STATE_ONLY
+    if(argc!=3)return 2;
+#else
     if(argc==2&&std::strcmp(argv[1],"--rate-range")==0)return rate_range();
     const bool extended=argc==5&&std::strcmp(argv[3],"activity")==0;
     const bool integrate=extended||(argc==4&&std::strcmp(argv[3],"advance")==0);
@@ -153,13 +173,16 @@ int main(int argc,char **argv)
     single_temperature_metadata_probe(counts,digest);
     if(counts[0]!=num_species||counts[1]!=data::num_conserved||counts[2]!=num_reactions||
         counts[3]!=num_active||std::memcmp(digest,data::mechanism_digest,64)) return 3;
+    input_stride=integrate?advance_input_width:traces?trace_input_width:input_width;
+    output_stride=integrate?2*(diagnostics+num_species):traces?trace_output_width:density?2:output_width;
+    status_stride=integrate||traces?2:1;
+#endif
     FILE *f=std::fopen(argv[1],"rb");
     if(!f) return 2;
     int n=0;
     if(std::fread(&n,sizeof(n),1,f)!=1||n<=0) return 2;
-    std::vector<double> input(size_t(n)*(integrate?advance_input_width:traces?trace_input_width:input_width));
-    std::vector<double> output(size_t(n)*(integrate?2*(diagnostics+num_species):traces?trace_output_width:density?2:output_width));
-    std::vector<int> statuses(integrate||traces?2*size_t(n):size_t(n));
+    std::vector<double> input(size_t(n)*input_stride),output(size_t(n)*output_stride);
+    std::vector<int> statuses(size_t(n)*status_stride);
     if(std::fread(input.data(),sizeof(double),input.size(),f)!=input.size()||std::fclose(f)!=0) return 2;
     double *xd,*od;int *sd;
     check(cudaMalloc(&xd,input.size()*sizeof(double)));
@@ -167,10 +190,13 @@ int main(int argc,char **argv)
     check(cudaMalloc(&sd,statuses.size()*sizeof(int)));
     check(cudaMemcpy(xd,input.data(),input.size()*sizeof(double),cudaMemcpyHostToDevice));
     check(cudaMemset(od,0,output.size()*sizeof(double)));
+#ifndef ASTR_SINGLE_TEMPERATURE_SAME_STATE_ONLY
     if(integrate) advance<<<(n+127)/128,128>>>(n,xd,od,sd,diagnostics,threshold);
     else if(traces) boundary_traces<<<(n+127)/128,128>>>(n,xd,od,sd);
     else if(density) rk_density<<<(n+127)/128,128>>>(n,xd,od,sd);
-    else evaluate<<<(n+127)/128,128>>>(n,xd,od,sd);
+    else
+#endif
+        evaluate<<<(n+127)/128,128>>>(n,xd,od,sd);
     check(cudaGetLastError());check(cudaDeviceSynchronize());
     check(cudaMemcpy(output.data(),od,output.size()*sizeof(double),cudaMemcpyDeviceToHost));
     check(cudaMemcpy(statuses.data(),sd,statuses.size()*sizeof(int),cudaMemcpyDeviceToHost));

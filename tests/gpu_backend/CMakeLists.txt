@@ -20,6 +20,18 @@ if(ASTR_SINGLE_TEMPERATURE_MECHANISM_DIR)
   set_target_properties(astr_backend_single_temperature_thermochemistry PROPERTIES CUDA_STANDARD 14
     CUDA_STANDARD_REQUIRED YES CUDA_SEPARABLE_COMPILATION ON CUDA_RESOLVE_DEVICE_SYMBOLS ON
     POSITION_INDEPENDENT_CODE YES LINKER_LANGUAGE CUDA)
+  # Same-state qualification needs only the evaluator and its own mechanism table.
+  # Do not pull the full solver or the separate ROS-2 replay into the device link.
+  add_executable(astr_backend_single_temperature_same_state EXCLUDE_FROM_ALL
+    single_temperature_thermochemistry_probe.cu)
+  target_include_directories(astr_backend_single_temperature_same_state PRIVATE
+    "${CMAKE_SOURCE_DIR}/src_gpu" "${ASTR_SINGLE_TEMPERATURE_MECHANISM_DIR}")
+  target_compile_definitions(astr_backend_single_temperature_same_state PRIVATE
+    ASTR_SINGLE_TEMPERATURE_SAME_STATE_ONLY ASTR_SINGLE_TEMPERATURE_LOCAL_TABLES)
+  target_compile_options(astr_backend_single_temperature_same_state PRIVATE
+    "$<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;${ASTR_AIR5_FP_OPTIONS}>")
+  set_target_properties(astr_backend_single_temperature_same_state PROPERTIES
+    CUDA_STANDARD 14 CUDA_STANDARD_REQUIRED YES CUDA_SEPARABLE_COMPILATION OFF)
   add_executable(astr_backend_single_temperature_state EXCLUDE_FROM_ALL
     single_temperature_state_probe.cu)
   target_include_directories(astr_backend_single_temperature_state PRIVATE "${ASTR_SINGLE_TEMPERATURE_MECHANISM_DIR}")

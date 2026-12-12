@@ -7,8 +7,13 @@ module single_temperature_device_state
   public :: single_temperature_cfl_rates,single_temperature_strang_step
   public :: single_temperature_refresh_open,single_temperature_open_cfl_rates,single_temperature_strang_open_step
   public :: single_temperature_swbli_prepare,single_temperature_swbli_refresh,single_temperature_swbli_step
+  public :: single_temperature_enable_soret
 
   interface
+    integer(c_int) function single_temperature_enable_soret(handle) bind(C,name='astr_single_temperature_enable_soret')
+      import c_int,c_ptr
+      type(c_ptr),value :: handle
+    end function
     integer(c_int) function single_temperature_create(device,im,jm,km,halo,debug_sync,handle) &
         bind(C,name='astr_single_temperature_create')
       import c_int,c_ptr
