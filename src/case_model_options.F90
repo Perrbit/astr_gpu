@@ -5,7 +5,7 @@ module case_model_options
   private
   public :: reset_model_options,read_model_group,publish_model_options,get_case_option
   public :: write_model_option_receipt,apply_ode_tolerances,apply_local_activity
-  integer,parameter :: count=39,token_length=1024
+  integer,parameter :: count=41,token_length=1024
   real(real64),parameter :: unset=-huge(0.0_real64)
   character(40),parameter :: keys(count)=[character(40) :: &
     'profile_inflow_mode','wall_blowing_mode','nscbc_farfield_mode','high_order_wall_mode', &
@@ -16,7 +16,8 @@ module case_model_options
     'source_mode','chemistry_tolerance','filter_mode','convection_limiter','diffusion_limiter', &
     'top_mode','top_tau','compensation','compensation_restart','step_history', &
     'low_activity_threshold','source_evaluation','ode_rtol','ode_atol_y','ode_atol_ev_factor', &
-    'local_activity_threshold','local_vt_threshold','ros2_terminal_policy','outlet_backflow_mach']
+    'local_activity_threshold','local_vt_threshold','ros2_terminal_policy','outlet_backflow_mach', &
+    'air5_wall_temperature_floor_k','air5_wall_temperature_floor_height_m']
   character(48),parameter :: retired(count)=[character(48) :: &
     'ASTR_PROFILE_INFLOW_MODE','ASTR_WALL_BLOWING_MODE','ASTR_NSCBC_FARFIELD_MODE','ASTR_HIGH_ORDER_WALL_MODE', &
     'ASTR_CONSERVATIVE_BOUNDARY_FILE','ASTR_NSCBC_FARFIELD_RHO','ASTR_NSCBC_FARFIELD_U','ASTR_NSCBC_FARFIELD_V', &
@@ -27,7 +28,7 @@ module case_model_options
     'ASTR_AIR5_SOURCE_MODE','ASTR_AIR5_CHEMISTRY_TOLERANCE','ASTR_AIR5_FILTER_MODE', &
     'ASTR_AIR5_CONVECTION_LIMITER','ASTR_AIR5_DIFFUSION_LIMITER','ASTR_AIR5_TOP_MODE','ASTR_AIR5_TOP_TAU', &
     'ASTR_AIR5_COMPENSATION','ASTR_AIR5_COMPENSATION_RESTART','ASTR_AIR5_STEP_HISTORY', &
-    'ASTR_AIR5_LOW_ACTIVITY','ASTR_AIR5_SOURCE_EVALUATION','','','','','','','']
+    'ASTR_AIR5_LOW_ACTIVITY','ASTR_AIR5_SOURCE_EVALUATION','','','','','','','','','']
   character(token_length),save :: tokens(count)=''
   character(64) :: profile_inflow_mode='',wall_blowing_mode='',nscbc_farfield_mode='',high_order_wall_mode=''
   character(token_length) :: conservative_boundary_file=''
@@ -42,6 +43,7 @@ module case_model_options
   real(real64) :: ode_rtol=unset,ode_atol_y=unset,ode_atol_ev_factor=unset
   real(real64) :: local_activity_threshold=unset,local_vt_threshold=unset
   real(real64) :: outlet_backflow_mach=unset
+  real(real64) :: air5_wall_temperature_floor_k=unset,air5_wall_temperature_floor_height_m=unset
 contains
   subroutine reset_model_options()
     tokens=''
@@ -57,6 +59,7 @@ contains
     ode_rtol=unset;ode_atol_y=unset;ode_atol_ev_factor=unset
     local_activity_threshold=unset;local_vt_threshold=unset
     outlet_backflow_mach=unset
+    air5_wall_temperature_floor_k=unset;air5_wall_temperature_floor_height_m=unset
   end subroutine
 
   subroutine read_model_group(unit,group,status,message)
@@ -73,7 +76,8 @@ contains
     namelist /precision_options/ gpu_precision_mode,gpu_mixed_candidate,gpu_mp_positivity
     namelist /chemistry/ source_mode,chemistry_tolerance,filter_mode,convection_limiter,diffusion_limiter, &
       top_mode,top_tau,compensation,compensation_restart,step_history,low_activity_threshold,source_evaluation, &
-      ode_rtol,ode_atol_y,ode_atol_ev_factor,local_activity_threshold,local_vt_threshold,ros2_terminal_policy
+      ode_rtol,ode_atol_y,ode_atol_ev_factor,local_activity_threshold,local_vt_threshold,ros2_terminal_policy, &
+      air5_wall_temperature_floor_k,air5_wall_temperature_floor_height_m
     message=''
     select case(group)
     case('boundary_options');read(unit,nml=boundary_options,iostat=status,iomsg=message)
@@ -110,6 +114,7 @@ contains
       call number(36,local_activity_threshold);call number(37,local_vt_threshold)
       tokens(38)=ros2_terminal_policy
       call number(39,outlet_backflow_mach)
+      call number(40,air5_wall_temperature_floor_k);call number(41,air5_wall_temperature_floor_height_m)
       ! No physical value is ever fetched from the process environment.
       do i=1,count
         if(len_trim(retired(i))==0) cycle

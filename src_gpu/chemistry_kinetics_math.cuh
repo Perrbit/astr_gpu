@@ -147,6 +147,8 @@ __device__ inline int instantaneous_source(double rho,const double momentum[3],d
     if(mode==coupled || mode==chemical) {
         double concentration[5];
         for(int s=0;s<5;++s) concentration[s]=state[s]/data::molar_mass[s];
+        const double mixed_t=sqrt(t*tv),log_t=log(t),log_mixed_t=log(mixed_t);
+        const double z=10000./t,log_z=log(z);
         for(int r=0;r<12;++r) {
             const int *reactant=data::nu_reactant+5*r,*product=data::nu_product+5*r;
             double third_body=1;
@@ -155,11 +157,13 @@ __device__ inline int instantaneous_source(double rho,const double momentum[3],d
                 for(int s=0;s<5;++s) third_body+=data::third_body_efficiency[s+5*r]*concentration[s];
             }
             const double fp=mass_action(concentration,reactant),rp=mass_action(concentration,product);
-            const double tr=data::rate_uses_tv[r]?sqrt(t*tv):t;
-            const double kf=data::arrhenius_a[r]*pow(tr,data::arrhenius_b[r])*exp(-data::activation_temperature[r]/tr);
-            const double z=10000./t,*kc=data::ln_kc_coefficient+5*r;
-            const double ln_kc=kc[0]/z+kc[1]+kc[2]*log(z)+kc[3]*z+kc[4]*z*z;
-            const double kr=data::arrhenius_a[r]*pow(t,data::arrhenius_b[r])*exp(-data::activation_temperature[r]/t)/exp(ln_kc);
+            const double tr=data::rate_uses_tv[r]?mixed_t:t,log_tr=data::rate_uses_tv[r]?log_mixed_t:log_t;
+            const double log_a=log(data::arrhenius_a[r]),b=data::arrhenius_b[r],activation=data::activation_temperature[r];
+            const double *kc=data::ln_kc_coefficient+5*r;
+            const double ln_kc=kc[0]/z+kc[1]+kc[2]*log_z+kc[3]*z+kc[4]*z*z;
+            // The Arrhenius and equilibrium factors can underflow separately.
+            const double kf=exp(log_a+b*log_tr-activation/tr);
+            const double kr=exp(log_a+b*log_t+(-activation/t-ln_kc));
             const double forward=kf*third_body*fp,reverse=kr*third_body*rp,rate=forward-reverse;
             progress[r]=rate;
             double drate[6];

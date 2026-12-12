@@ -129,6 +129,16 @@ __device__ inline double concentration_product(const double c[num_species],const
     return result;
 }
 
+__device__ inline void arrhenius_coefficients(double a,double exponent,double reverse_correction,
+    bool reversible,double &kf,double &kr)
+{
+    if(a==0.) { kf=kr=0.;return; }
+    const double log_a=log(fabs(a));
+    kf=copysign(exp(log_a+exponent),a);
+    // Combine exponents before evaluating the reverse coefficient.
+    kr=reversible?copysign(exp(log_a+(exponent+reverse_correction)),a):0.;
+}
+
 // Column-major active block; the inert densities, momentum and total energy are fixed.
 template<int jacobian_size,bool measure_activity=false>
 __device__ inline int source_at_temperature(double t,const double z[num_species],double source[num_species],
@@ -162,8 +172,8 @@ __device__ inline int source_at_temperature(double t,const double z[num_species]
             }
         }
         const double activation_t=rate[2]/data::gas_constant;
-        const double kf=rate[0]*exp(rate[1]*log_t-activation_t/t);
-        const double kr=reversible?kf*exp(delta_g-delta_n*log_reference_c):0.;
+        double kf,kr;
+        arrhenius_coefficients(rate[0],rate[1]*log_t-activation_t/t,delta_g-delta_n*log_reference_c,reversible,kf,kr);
         if(reverse_rates) reverse_rates[r]=kr;
         const double forward=kf*concentration_product(c,lhs);
         const double reverse=reversible?kr*concentration_product(c,rhs):0.;

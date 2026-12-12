@@ -2,12 +2,15 @@
 #include "chemistry_boundary.h"
 #include "chemistry_boundary_math.cuh"
 #include "chemistry_characteristic_math.cuh"
+#include "chemistry_compensation_math.cuh"
 #include <new>
 
 namespace astr {
+struct Air5WallHeatReport {int nodes;double heat;};
 struct Air5BoundaryPlan {
     double *fixed=nullptr,*profile=nullptr,*top=nullptr,*x_top=nullptr,*top_spacing=nullptr;
     double *wall_velocity=nullptr;
+    Air5WallHeatReport *wall_heat=nullptr;
     double origin=0.,incident_x=0.;bool incident=false;
     air5::boundary::BackflowReference backflow{};
 };
@@ -20,6 +23,7 @@ int release_air5_boundary(Air5BoundaryPlan *plan)
     if(plan->x_top) {const int freed=static_cast<int>(cudaFree(plan->x_top));if(status==0)status=freed;}
     if(plan->top_spacing) {const int freed=static_cast<int>(cudaFree(plan->top_spacing));if(status==0)status=freed;}
     if(plan->wall_velocity) {const int freed=static_cast<int>(cudaFree(plan->wall_velocity));if(status==0)status=freed;}
+    if(plan->wall_heat) {const int freed=static_cast<int>(cudaFree(plan->wall_heat));if(status==0)status=freed;}
     delete plan;return status;
 }
 }
@@ -157,6 +161,46 @@ int boundary_plan(astr::State &s)
     if(!s.air5_boundary)s.air5_boundary=new(std::nothrow) astr::Air5BoundaryPlan{};
     return s.air5_boundary?0:static_cast<int>(cudaErrorMemoryAllocation);
 }
+struct WallHeatBox {int first[3],width[3],upper[3];size_t count;};
+__global__ void wall_heat_kernel(AstrDeviceView state,AstrDeviceView carry,AstrDeviceView jac,
+    WallHeatBox box,double floor_k,bool preserve,astr::Air5WallHeatReport *report)
+{
+    const size_t id=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;
+    if(id>=box.count)return;
+    const int i=box.first[0]+id%box.width[0],j=box.first[1]+(id/box.width[0])%box.width[1],
+        k=box.first[2]+id/(static_cast<size_t>(box.width[0])*box.width[1]);
+    auto *q=static_cast<double *>(state.data);
+    double local[11],t;
+    for(int c=0;c<11;++c)local[c]=q[astr::offset(state,i,j,k,c+1)];
+    using namespace astr::air5;
+    if(temperature_from_q5(local[0],local+1,local+5,local[10],local[4],t)!=ok || t>=floor_k)return;
+    double rho,u[3],y[5],tv,p;
+    if(conservative_to_primitive(local,preserve,rho,u,t,y,tv,p)!=ok)return;
+    double cv=0.;
+    for(int s=0;s<5;++s)cv+=local[5+s]*cv_tr(s);
+    const double increment=cv*(floor_k-t);
+    double &energy=q[astr::offset(state,i,j,k,5)];
+    double updated=energy;
+    if(carry.data) {
+        double &low=static_cast<double *>(carry.data)[astr::offset(carry,i,j,k,5)];
+        double updated_low=low;
+        compensated_add(updated,updated_low,increment);
+        if(!astr::air5::finite(updated) || !astr::air5::finite(updated_low))return;
+        low=updated_low;
+    } else {
+        updated+=increment;
+        if(!astr::air5::finite(updated))return;
+    }
+    energy=updated;
+
+    // Upper shared nodes belong to the next rank for counts. Both copies
+    // contribute half their local quadrature weight to the heat integral.
+    if(i!=box.upper[0] && j!=box.upper[1] && k!=box.upper[2])atomicAdd(&report->nodes,1);
+    const double weight=((i==0 || i==box.upper[0])?.5:1.)*((j==0 || j==box.upper[1])?.5:1.)*
+        ((k==0 || k==box.upper[2])?.5:1.);
+    const double volume=static_cast<const double *>(jac.data)[astr::offset(jac,i,j,k)];
+    atomicAdd(&report->heat,weight*volume*increment);
+}
 __global__ void wall_kernel(AstrDeviceView q,int nx,int nz,int halo,double temperature,bool preserve,
     const double *wall_velocity,int *failure)
 {
@@ -287,6 +331,31 @@ extern "C" int astr_device_air5_hbl_boundary_carry_reset(void *handle,const int 
     const size_t count=static_cast<size_t>(s.upper[0]+1)*(s.upper[1]+1)*(s.upper[2]+1);
     carry_reset_kernel<<<(count+255)/256,256,0,s.stream>>>(carry,s.upper[0]+1,s.upper[1]+1,s.upper[2]+1,ends,dynamic!=0);
     return astr::finish_launch(s);
+}
+extern "C" int astr_device_air5_wall_heat_prepare(void *handle)
+{
+    auto &s=*static_cast<astr::State *>(handle);
+    const int status=boundary_plan(s);if(status)return status;
+    return static_cast<int>(cudaMalloc(&s.air5_boundary->wall_heat,sizeof(astr::Air5WallHeatReport)));
+}
+extern "C" int astr_device_air5_wall_heat_apply(void *handle,const int first[3],const int last[3],
+    double floor_k,int preserve_all,int *nodes,double *heat)
+{
+    auto &s=*static_cast<astr::State *>(handle);
+    auto *device=s.air5_boundary->wall_heat;
+    WallHeatBox box{};box.count=1;
+    for(int a=0;a<3;++a) {
+        box.first[a]=first[a];box.width[a]=last[a]-first[a]+1;box.upper[a]=s.upper[a];box.count*=box.width[a];
+    }
+    int status=static_cast<int>(cudaMemsetAsync(device,0,sizeof(*device),s.stream));if(status)return status;
+    wall_heat_kernel<<<(box.count+255)/256,256,0,s.stream>>>(s.fields[ASTR_DEVICE_Q].view,
+        s.fields[ASTR_DEVICE_AIR5_CARRY].view,s.fields[ASTR_DEVICE_JACOBIAN].view,box,floor_k,preserve_all!=0,device);
+    status=astr::finish_launch(s);if(status)return status;
+    astr::Air5WallHeatReport report{};
+    status=static_cast<int>(cudaMemcpyAsync(&report,device,sizeof(report),cudaMemcpyDeviceToHost,s.stream));
+    if(status)return status;
+    status=static_cast<int>(cudaStreamSynchronize(s.stream));
+    *nodes=report.nodes;*heat=report.heat;return status;
 }
 extern "C" int astr_device_air5_fixed_boundary_prepare(void *handle,const double left[11],const double right[11])
 {

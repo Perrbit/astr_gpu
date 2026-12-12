@@ -33,7 +33,7 @@ module chemistry_runtime_cpp
   use chemistry_device_step
   use chemistry_mean_statistics_cpp, only: accumulate_air5_mean_statistics_cpp,set_air5_mean_sampling_cpp
   use chemistry_conservation_cpp, only: sample_air5_conservation_cpp
-  use bc, only: configure_wall_blowing,wall_blowing_amplitude,wall_blowing_velocity,bctype,pout
+  use bc, only: configure_wall_blowing,wall_blowing_amplitude,wall_blowing_velocity,wall_blowing_xa,wall_blowing_xc,bctype,pout
   implicit none
   private
   public :: initialize_air5_cpp,advance_air5_cpp,check_air5_cpp_state,transfer_air5_aux_cpp
@@ -47,7 +47,29 @@ module chemistry_runtime_cpp
   logical,save :: sponge_layers(2)=.false.
   integer,allocatable,save :: wall_rng_before_sample(:)
   real(c_double),save :: outlet_pressure,wall_temperature
+  real(c_double),save :: wall_heat_floor=0.0_c_double
+  integer(c_int),save :: wall_heat_first(3),wall_heat_last(3)
   real(c_double),save,protected,public :: air5_outlet_backflow_mach=0.0_c_double
+#ifdef ASTR_BUILD_TESTING
+  integer,save :: probe_unit=0,probe_steps(2)=0,probe_points(3,2)=0
+  interface
+    integer(c_int) function probe_convection(handle,ntypes,point,capturing,rhs) &
+        bind(C,name='astr_device_air5_convection_sample')
+      import c_int,c_ptr,c_double
+      type(c_ptr),value :: handle
+      integer(c_int),intent(in) :: ntypes(3),point(3)
+      integer(c_int),value :: capturing
+      real(c_double),intent(out) :: rhs(11,3)
+    end function
+    integer(c_int) function probe_memcpy_2d(host,host_pitch,device,device_pitch,width,height,direction) &
+        bind(C,name='cudaMemcpy2D')
+      import c_int,c_ptr,c_size_t
+      type(c_ptr),value :: host,device
+      integer(c_size_t),value :: host_pitch,device_pitch,width,height
+      integer(c_int),value :: direction
+    end function
+  end interface
+#endif
 contains
   subroutine initialize_air5_cpp(handle,transport_mode)
     type(c_ptr),intent(in) :: handle
@@ -158,6 +180,7 @@ contains
     activity=chemistry%activity_threshold>0.0_c_double.or.air5_local_activity(1)>0.0_c_double
     call check(air5_device_prepare(handle),'resident AIR5 fields')
     call check(air5_geometry_prepare(handle),'AIR5 geometry')
+    call prepare_air5_wall_heat(handle)
     call check(air5_chemistry_prepare(handle,chemistry),'AIR5 chemistry workspace')
     if(any(sponge_layers))call prepare_air5_sponge(handle)
     call check(air5_rk_prepare(handle),'AIR5 RK workspace')
@@ -237,6 +260,9 @@ contains
     if(lio)write(*,'(a,i0,a,i0)') 'ASTR_CPP_AIR5_CHEMISTRY block=',chemistry%block_size, &
       ' specialized=',chemistry%specialized_dispatch
     if(lio.and.wall_blowing) write(*,'(a)') 'ASTR_CPP_AIR5_WALL_BLOWING legacy_random; sampled once per flow RK writeback'
+#ifdef ASTR_BUILD_TESTING
+    if(hbl_open_faces.and.wall_blowing)call initialize_c17_probe()
+#endif
   end subroutine
 
   subroutine transfer_air5_aux_cpp(handle,writing)
@@ -286,9 +312,9 @@ contains
       call check(air5_rk_transport_stage(handle,rkstep,.true.,options,first(:,:regions),last(:,:regions),diagnostics, &
         state_boundary,no_boundary_rhs &
 #ifdef ASTR_BUILD_TESTING
-        ,observe_raw_convection,observe_conservative_filter &
+        ,observe_raw_convection,observe_conservative_filter,sample_c17_probe &
 #endif
-        ,refresh_wall_velocity=refresh_air5_wall_velocity,post_update_sponge=apply_air5_sponge &
+        ,refresh_wall_velocity=refresh_air5_wall_velocity,post_update_sponge=apply_air5_post_update &
         ),'AIR5 transport stage')
       if(options%phase_timing) then
         call log_phase('transport',rkstep,MPI_Wtime()-started)
@@ -315,6 +341,8 @@ contains
     collect=.not.reports_only.or.report_step().or.options%phase_timing
 #ifdef ASTR_BUILD_TESTING
     call snapshot_blowing_chemistry(handle,'chemistry_input',half)
+    if(half==1)call sample_c17_probe(handle,'chem1_input')
+    if(half==2)call sample_c17_probe(handle,'chem2_input')
 #endif
     if(options%phase_timing) started=MPI_Wtime()
     status=air5_chemistry_apply_regions(handle,regions,first(:,:regions),last(:,:regions),0.5_c_double*options%dt, &
@@ -329,6 +357,8 @@ contains
     if(options%phase_timing) applied=MPI_Wtime()
 #ifdef ASTR_BUILD_TESTING
     call snapshot_blowing_chemistry(handle,'chemistry_commit',half)
+    if(half==1)call sample_c17_probe(handle,'chem1_commit')
+    if(half==2)call sample_c17_probe(handle,'chem2_commit')
 #endif
     if(reuse_primitives)then
       call refresh_after_chemistry(handle,half,recovered_core)
@@ -361,6 +391,94 @@ contains
   end subroutine
 
 #ifdef ASTR_BUILD_TESTING
+  subroutine initialize_c17_probe()
+    use parallel, only: ig0,jg0,kg0
+    character(1024) :: path
+    character(64) :: filename
+    integer :: unit,rc,n
+    integer :: location(3)
+
+    call get_environment_variable('ASTR_TEST_C17_PROBE',path,status=rc)
+    if(rc==1)return
+    call require(rc==0,'C17 probe path')
+    open(newunit=unit,file=trim(path),status='old',action='read')
+    read(unit,*)probe_steps
+    read(unit,*)probe_points
+    close(unit)
+    do n=1,size(probe_points,2)
+      location=probe_points(:,n)-[ig0,jg0,kg0]
+      if(any(location<0).or.any(location>[im,jm,km]))cycle
+      write(filename,'(a,i0,a)') 'c17_probe_rank',mpirank,'.log'
+      open(newunit=probe_unit,file=filename,status='new',action='write')
+      write(probe_unit,'(a)') '# attempted_step stage phase time dt global_ijk xyz jacobian q_or_rhs(11) carry(11)'
+      exit
+    enddo
+  end subroutine
+
+  subroutine sample_c17_probe(handle,phase)
+    use commvar, only: time
+    use parallel, only: ig0,jg0,kg0
+    type(c_ptr),intent(in) :: handle
+    character(*),intent(in) :: phase
+    type(device_view) :: state,carry
+    integer(c_int) :: field
+    integer :: n,i,j,k,j0,l,layers(4),stage,axis
+    real(c_double) :: values(11),low(11),directional(11,3)
+    character(5),parameter :: direction_names(3)=['rhs_x','rhs_y','rhs_z']
+
+    if(probe_unit==0.or.nstep+1<probe_steps(1).or.nstep+1>probe_steps(2))return
+    stage=merge(rkstep,0,phase(1:3)/='che')
+    field=merge(device_rhs,device_q,phase=='rhs_conv'.or.phase=='rhs_full')
+    call check(device_state_view(handle,field,state),'C17 probe state')
+    if(field==device_q.and.options%compensated) &
+      call check(device_state_view(handle,device_air5_carry,carry),'C17 probe carry')
+    call check(device_state_synchronize(handle),'C17 probe synchronization')
+    do n=1,size(probe_points,2)
+      i=probe_points(1,n)-ig0
+      j0=probe_points(2,n)-jg0
+      k=probe_points(3,n)-kg0
+      if(i<0.or.i>im.or.j0<0.or.j0>jm.or.k<0.or.k>km)cycle
+      layers=[0,j0-1,j0,j0+1]
+      do l=1,size(layers)
+        j=layers(l)
+        if(field==device_rhs.and.l==1)cycle  ! No transport RHS at the prescribed wall.
+        if(j<0.or.j>jm)cycle
+        call c17_probe_point(state,[i,j,k],values)
+        low=0.
+        if(field==device_q.and.options%compensated)call c17_probe_point(carry,[i,j,k],low)
+        write(probe_unit,'(2(i0,1x),a,1x,2(es26.17e3,1x),3(i0,1x),26(es26.17e3,1x))') &
+          nstep+1,stage,phase,time,deltat,i+ig0,j+jg0,k+kg0,x(i,j,k,1:3),jacob(i,j,k),values,low
+        if(phase=='rhs_conv'.and.j==j0.and..not.options%symmetric_convection.and. &
+           options%convection_mode==air5_conv_full_state)then
+          call check(probe_convection(handle,options%ntypes,[i,j,k],merge(1_c_int,0_c_int,options%capturing), &
+            directional),'C17 probe convection axes')
+          do axis=1,3
+            write(probe_unit,'(2(i0,1x),a,1x,2(es26.17e3,1x),3(i0,1x),26(es26.17e3,1x))') &
+              nstep+1,stage,direction_names(axis),time,deltat,i+ig0,j+jg0,k+kg0, &
+              x(i,j,k,1:3),jacob(i,j,k),directional(:,axis),low
+          enddo
+        endif
+      enddo
+    enddo
+    flush(probe_unit)
+  end subroutine
+
+  subroutine c17_probe_point(view,point,values)
+    use iso_c_binding, only: c_intptr_t,c_null_ptr,c_loc
+    type(device_view),intent(in) :: view
+    integer,intent(in) :: point(3)
+    real(c_double),intent(out),target :: values(11)
+    type(c_ptr) :: address
+    integer(c_intptr_t) :: offset
+    integer(c_size_t),parameter :: word=8_c_size_t
+    integer(c_int),parameter :: device_to_host=2_c_int
+
+    offset=sum(int(point-view%lower(1:3),c_intptr_t)*int(view%stride(1:3),c_intptr_t))
+    address=transfer(transfer(view%data,0_c_intptr_t)+int(word,c_intptr_t)*offset,c_null_ptr)
+    call check(probe_memcpy_2d(c_loc(values),word,address,word*view%stride(4), &
+      word,size(values,kind=c_size_t),device_to_host),'C17 probe download')
+  end subroutine
+
   subroutine snapshot_blowing_chemistry(handle,label,half)
     use validation_io, only: rhs_validation_requested,write_air5_filter_validation_snapshot, &
       write_physical_scalar_validation_snapshot
@@ -498,6 +616,58 @@ contains
     write(*,'(a,i0,a,2(1x,i0),a,2(1x,es14.6))') 'ASTR_CPP_AIR5_SPONGE rank=',mpirank, &
       ' nodes=',counts,' max_weights=',max(0.0_c_double,maxval(xcoef)),max(0.0_c_double,maxval(ycoef))
   end subroutine
+
+  subroutine prepare_air5_wall_heat(handle)
+    type(c_ptr),intent(in) :: handle
+    character(32) :: floor_value,height_value
+    integer :: floor_status,height_status,status,i,j,k
+    real(c_double) :: height,local_wall_y,wall_y,distance
+    call get_case_option('air5_wall_temperature_floor_k',floor_value,status=floor_status)
+    call get_case_option('air5_wall_temperature_floor_height_m',height_value,status=height_status)
+    if(floor_status==1.and.height_status==1)return
+    call require(floor_status==0.and.height_status==0,'AIR5 wall heat requires both floor and height')
+    read(floor_value,*,iostat=status) wall_heat_floor
+    call require(status==0.and.wall_heat_floor>0.0_c_double,'AIR5 wall heat floor must be positive')
+    read(height_value,*,iostat=status) height
+    call require(status==0.and.height>0.0_c_double,'AIR5 wall heat height must be positive')
+    call require(wall_blowing,'AIR5 wall heat requires the active legacy_random lower wall')
+    do k=0,km
+      do j=0,jm
+        call require(all(x(0:im,j,k,1)==x(0:im,0,0,1)).and.all(x(0:im,j,k,2)==x(0,j,0,2)), &
+          'AIR5 wall heat applies to flat tensor-product x/y grids')
+      enddo
+    enddo
+    local_wall_y=huge(wall_y)
+    if(physical_low(2)==1)local_wall_y=x(0,0,0,2)
+    call MPI_Allreduce(local_wall_y,wall_y,1,MPI_DOUBLE_PRECISION,MPI_MIN,options%comm,status)
+    call check(status,'AIR5 wall heat wall coordinate')
+    wall_heat_first=[im+1,jm+1,0];wall_heat_last=[-1,-1,km]
+    do i=first(1,1),last(1,1)
+      if(x(i,0,0,1)<wall_blowing_xa.or.x(i,0,0,1)>wall_blowing_xc)cycle
+      wall_heat_first(1)=min(wall_heat_first(1),i);wall_heat_last(1)=i
+    enddo
+    do j=first(2,1),last(2,1)
+      distance=x(0,j,0,2)-wall_y
+      if(distance<=0.0_c_double.or.distance>height)cycle
+      wall_heat_first(2)=min(wall_heat_first(2),j);wall_heat_last(2)=j
+    enddo
+    if(all(wall_heat_first<=wall_heat_last))call check(air5_wall_heat_prepare(handle),'AIR5 wall heat report')
+    if(lio)write(*,'(a,4(1x,es24.16e3))') 'AIR5_WALL_HEAT floor_K height_m x_min_m x_max_m=', &
+      wall_heat_floor,height,wall_blowing_xa,wall_blowing_xc
+  end subroutine
+
+  integer(c_int) function apply_air5_post_update(handle) result(status)
+    type(c_ptr),intent(in) :: handle
+    integer(c_int) :: nodes
+    real(c_double) :: heat
+    status=apply_air5_sponge(handle)
+    if(status/=0.or.wall_heat_floor==0.0_c_double)return
+    if(any(wall_heat_first>wall_heat_last))return
+    status=air5_wall_heat_apply(handle,wall_heat_first,wall_heat_last,wall_heat_floor,options%preserve,nodes,heat)
+    if(status/=0)return
+    if(heat>0.0_c_double)write(*,'(a,4(1x,i0),1x,es25.16e3)') &
+      'AIR5_WALL_HEAT rank/step/stage/nodes/heat_J=',mpirank,nstep+1,rkstep,nodes,heat
+  end function
 
   integer(c_int) function apply_air5_sponge(handle) result(status)
     type(c_ptr),intent(in) :: handle

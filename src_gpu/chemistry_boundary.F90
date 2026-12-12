@@ -5,6 +5,7 @@ module chemistry_device_boundary
   private
   public :: air5_wall_lower_y,air5_pressure_outlet_upper_x
   public :: air5_wall_velocity_upload
+  public :: air5_wall_heat_prepare,air5_wall_heat_apply
   public :: air5_fixed_boundary_prepare,air5_fixed_boundary_apply
   public :: air5_profile_boundary_prepare,air5_profile_inflow_lower_x
   public :: air5_top_boundary_prepare,air5_hbl_outflow_upper_x,air5_farfield_upper_y,air5_hbl_boundary_carry_reset
@@ -12,6 +13,20 @@ module chemistry_device_boundary
   public :: air5_hbl_boundary_apply,air5_postshock_boundary_apply
   public :: air5_hbl_backflow_prepare
   interface
+    integer(c_int) function air5_wall_heat_prepare(handle) bind(C,name='astr_device_air5_wall_heat_prepare')
+      import c_ptr,c_int
+      type(c_ptr),value :: handle
+    end function
+    integer(c_int) function air5_wall_heat_apply(handle,first,last,floor_k,preserve,nodes,heat) &
+        bind(C,name='astr_device_air5_wall_heat_apply')
+      import c_ptr,c_int,c_double
+      type(c_ptr),value :: handle
+      integer(c_int),intent(in) :: first(3),last(3)
+      integer(c_int),value :: preserve
+      real(c_double),value :: floor_k
+      integer(c_int),intent(out) :: nodes
+      real(c_double),intent(out) :: heat
+    end function
     integer(c_int) function air5_characteristic_top_prepare(handle,spacing,count) &
         bind(C,name='astr_device_air5_characteristic_top_prepare')
       import c_ptr,c_int,c_double,c_size_t

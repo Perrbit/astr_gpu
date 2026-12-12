@@ -57,7 +57,8 @@ set_source_files_properties(
   chemistry_statistics.cu halo_transport.cu
   PROPERTIES COMPILE_OPTIONS "${ASTR_AIR5_FP_OPTIONS}")
 if(BUILD_TESTING)
-  set_property(SOURCE chemistry_step.F90 APPEND PROPERTY COMPILE_DEFINITIONS ASTR_BUILD_TESTING)
+  set_property(SOURCE chemistry_step.F90 chemistry_convection_budget.cu
+    APPEND PROPERTY COMPILE_DEFINITIONS ASTR_BUILD_TESTING)
 endif()
 target_link_libraries(astr_device_state PUBLIC MPI::MPI_C MPI::MPI_Fortran)
 

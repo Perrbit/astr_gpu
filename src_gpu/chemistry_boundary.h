@@ -13,6 +13,11 @@ extern "C" {
 int astr_device_air5_wall_lower_y(void *handle,double temperature,int preserve_all);
 /* Signed inward velocities in Fortran (i,k) order on this rank's lower wall. */
 int astr_device_air5_wall_velocity_upload(void *handle,const double *velocity,size_t count);
+int astr_device_air5_wall_heat_prepare(void *handle);
+/* Update interior q only; the report contains unique nodes and this rank's
+ * volume-weighted heat (J), including fractional contributions at shared faces. */
+int astr_device_air5_wall_heat_apply(void *handle,const int first[3],const int last[3],
+    double floor_k,int preserve_all,int *nodes,double *heat);
 int astr_device_air5_pressure_outlet_upper_x(void *handle,double pressure,int preserve_all);
 int astr_device_air5_hbl_open_face(void *handle,int axis,int skip_low,int skip_high,double pressure,int preserve_all);
 int astr_device_air5_hbl_backflow_prepare(void *handle,const double reference[10]);

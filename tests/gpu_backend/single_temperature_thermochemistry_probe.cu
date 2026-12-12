@@ -105,10 +105,38 @@ void check(cudaError_t result)
     std::fprintf(stderr,"%s\n",cudaGetErrorString(result));
     std::exit(1);
 }
+
+__global__ void evaluate_rate_range(double *rates)
+{
+    arrhenius_coefficients(1.e200,-1000.,1000.,true,rates[0],rates[1]);
+    arrhenius_coefficients(-1.e200,-1000.,1000.,true,rates[2],rates[3]);
+    arrhenius_coefficients(0.,-1000.,1000.,true,rates[4],rates[5]);
+    arrhenius_coefficients(1.e200,-1000.,1000.,false,rates[6],rates[7]);
+}
+
+int rate_range()
+{
+    double *device,rates[8];
+    check(cudaMalloc(&device,sizeof(rates)));
+    evaluate_rate_range<<<1,1>>>(device);
+    check(cudaMemcpy(rates,device,sizeof(rates),cudaMemcpyDeviceToHost));
+    check(cudaFree(device));
+    const double forward=static_cast<double>(1.e200L*std::exp(-1000.L));
+    const double expected[8]={forward,1.e200,-forward,-1.e200,0.,0.,forward,0.};
+    for(int i=0;i<8;++i) {
+        if(expected[i]==0.?rates[i]!=0.:!(std::abs(rates[i]/expected[i]-1.)<=3.e-13)) {
+            std::fprintf(stderr,"single-temperature rate %d: actual=%.17g expected=%.17g\n",i,rates[i],expected[i]);
+            return 1;
+        }
+    }
+    std::puts("SINGLE_TEMPERATURE_RATE_RANGE_PASS finite forward and reverse, signed and zero A, irreversible reverse");
+    return 0;
+}
 }
 
 int main(int argc,char **argv)
 {
+    if(argc==2&&std::strcmp(argv[1],"--rate-range")==0)return rate_range();
     const bool extended=argc==5&&std::strcmp(argv[3],"activity")==0;
     const bool integrate=extended||(argc==4&&std::strcmp(argv[3],"advance")==0);
     double threshold=0.;

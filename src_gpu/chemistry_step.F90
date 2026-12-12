@@ -59,7 +59,7 @@ contains
   integer(c_int) function air5_rk_transport_stage(handle,stage,prepared,options,first,last,diagnostics, &
       state_boundary,boundary_rhs &
 #ifdef ASTR_BUILD_TESTING
-      ,observe_raw,observe_filter &
+      ,observe_raw,observe_filter,observe_stage &
 #endif
       ,refresh_wall_velocity,post_update_sponge &
       ) result(status)
@@ -72,7 +72,7 @@ contains
     procedure(boundary_step),optional :: refresh_wall_velocity,post_update_sponge
 #ifdef ASTR_BUILD_TESTING
     procedure(boundary_step),optional :: observe_raw
-    procedure(filter_observer),optional :: observe_filter
+    procedure(filter_observer),optional :: observe_filter,observe_stage
 #endif
     real(c_double),parameter :: a(3)=[1.0_c_double,0.75_c_double,1.0_c_double/3.0_c_double]
     real(c_double),parameter :: b(3)=[0.0_c_double,0.25_c_double,2.0_c_double/3.0_c_double]
@@ -91,6 +91,9 @@ contains
 #endif
       )
     if(status/=0)return
+#ifdef ASTR_BUILD_TESTING
+    if(present(observe_stage))call observe_stage(handle,'rk_input')
+#endif
     if(options%capturing)call air5_prepare_shock_mask(handle,options%ntypes,options%shock_threshold,comm)
     status=air5_assemble_raw_convection(handle,options%ntypes,first(:,1),last(:,1),options%capturing, &
       options%symmetric_convection,comm)
@@ -119,6 +122,9 @@ contains
     endif
     status=boundary_rhs(handle)
     if(status/=0)return
+#ifdef ASTR_BUILD_TESTING
+    if(present(observe_stage))call observe_stage(handle,'rhs_conv')
+#endif
     if(options%viscous)then
       ! Convection and boundary RHS have not changed the prepared primitives or their halos.
       status=air5_add_viscous_rhs(handle,options%ntypes,int(size(first,2),c_int),first,last,options%floor, &
@@ -127,10 +133,16 @@ contains
         options%phase_timing,diagnostics%viscous_halo_seconds)
       if(status/=0)return
     endif
+#ifdef ASTR_BUILD_TESTING
+    if(present(observe_stage))call observe_stage(handle,'rhs_full')
+#endif
     do region=1,size(first,2)
       call check_api(air5_rk_update(handle,first(:,region),last(:,region),options%dt,a(stage),b(stage),c(stage), &
         merge(1_c_int,0_c_int,initial_stage)),comm,'transport RK update')
     enddo
+#ifdef ASTR_BUILD_TESTING
+    if(present(observe_stage))call observe_stage(handle,'rk_update')
+#endif
     if(present(post_update_sponge))then
       status=post_update_sponge(handle)
       if(status/=0)return
@@ -140,6 +152,9 @@ contains
       if(status/=0)return
     endif
     status=state_boundary(handle)
+#ifdef ASTR_BUILD_TESTING
+    if(status==0.and.present(observe_stage))call observe_stage(handle,'rk_boundary')
+#endif
     if(status/=0.or.stage/=3)return
     call check_api(air5_device_primitives(handle,[0_c_int,0_c_int,0_c_int],options%upper,options%preserve), &
       comm,'post-transport interior primitives')

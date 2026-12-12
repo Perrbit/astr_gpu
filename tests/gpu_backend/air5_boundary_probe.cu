@@ -2,6 +2,7 @@
 #include "chemistry_properties.h"
 #include "chemistry_coupling.h"
 #include "chemistry_boundary.h"
+#include "chemistry_transport.h"
 #include "chemistry_boundary_math.cuh"
 #include "chemistry_ros2_math.cuh"
 #include "sponge_operator.h"
@@ -26,7 +27,7 @@ __global__ void evaluate(const double *x,double *out,int *status,int n)
     }
 }
 size_t size(AstrDeviceView v) {return v.stride[4]*v.extent[4];}
-size_t offset(AstrDeviceView v,int i,int j,int k,int c)
+__host__ __device__ size_t offset(AstrDeviceView v,int i,int j,int k,int c)
 {return (i-v.lower[0])*v.stride[0]+(j-v.lower[1])*v.stride[1]+(k-v.lower[2])*v.stride[2]+c*v.stride[3];}
 
 void wall_velocity()
@@ -323,6 +324,131 @@ __global__ void extrapolation_check(int *result)
     }
 }
 
+__host__ __device__ void c17_cold_state(int row,double q[11])
+{
+    const double frozen[2][11]={
+        {5.28711296301821732e-03,3.06741817802652115e+01,-2.72354692504595031e+00,2.58635782723404262e-03,
+         8.95127710862563836e+04,4.05521063829816612e-03,1.23189788787727303e-03,2.76330931875847343e-12,
+         4.42779495755764402e-09,6.28451139078900607e-12,8.83141122560525218e+02},
+        {5.29081831879680501e-03,3.06963334801335961e+01,-2.71770258489972960e+00,7.20592042870597544e-03,
+         8.95926234845450526e+04,4.05805251864198649e-03,1.23276135442042505e-03,2.76580747129102681e-12,
+         4.43669421400681930e-09,6.27437139796854423e-12,8.84422602067274056e+02}};
+    for(int c=0;c<11;++c)q[c]=frozen[row][c];
+}
+
+__global__ void cold_rate_check(int *result)
+{
+    using namespace astr::air5;
+    const int row=threadIdx.x;
+    double q[11];c17_cold_state(row==1?1:0,q);
+    const double *z=q+5;
+    double energy=q[4],source[6],jac[36],progress[12];
+    if(row>=2) {
+        result[row]=q5_from_state(q[0],q+1,z,q[10],row==2?150.:152.,energy);
+        if(result[row]!=ok)return;
+    }
+    result[row]=instantaneous_source<true>(q[0],q+1,energy,z,source,jac,progress,coupled);
+    if(result[row]!=ok)return;
+    // At these states the forward contribution of reaction 1 is negligible.
+    double collider=0.;
+    for(int s=0;s<5;++s)collider+=data::third_body_efficiency[s]*z[s]/data::molar_mass[s];
+    const double atomic_n=z[2]/data::molar_mass[2];
+    const double reverse=-progress[0]/(collider*atomic_n*atomic_n);
+    const double expected[4]={.5757325301029761,1.5569349225856826,3.8574219576724365,5.609794774195308};
+    if(!(fabs(reverse/expected[row]-1.)<1.e-8)) {result[row]=62;return;}
+    if(row<2) {
+        constexpr double half=1.2e-9;
+        double atol[6],final[6],suggested;
+        double carry[2][6]={
+            {-4.03611199366674112e-19,-1.01511604772507556e-20,0.,-2.13257501673827447e-25,
+              6.31088724176809444e-29,-3.99680288865056355e-14},
+            {-3.68181399369802830e-19,-1.05998232414995178e-19,1.26217744835361889e-29,1.68021061924833746e-25,
+              3.40787911055477100e-28,-5.50670620214077644e-14}};
+        for(int s=0;s<5;++s)atol[s]=1.e-12*q[0];
+        atol[5]=1.e-12*fmax(q[10],1.);
+        Ros2Counts counts;
+        result[row]=ros2_advance(q[0],q+1,energy,z,half,half,1.e-8,atol,200000,
+            final,suggested,counts,coupled,false,carry[row],nullptr,nullptr,nullptr,false,true);
+        if(result[row]==ok)result[row]=validate_ros2_candidate(q[0],q+1,energy,final);
+        if(result[row]==ok && counts.accepted==0)result[row]=63;
+    }
+}
+
+__global__ void wall_heat_check(AstrDeviceView state,double *result,int *status)
+{
+    using namespace astr::air5;
+    const int row=threadIdx.x;
+    double q[11],frozen[11],rho,u[3],t,tv,y[5],p,t_cold,tv_cold;
+    c17_cold_state(row,frozen);
+    status[row]=conservative_to_primitive(frozen,false,rho,u,t_cold,y,tv_cold,p);
+    if(status[row])return;
+    for(int c=0;c<11;++c)q[c]=static_cast<const double *>(state.data)[offset(state,2+row,1,1,c)];
+    status[row]=conservative_to_primitive(q,false,rho,u,t,y,tv,p);
+    if(status[row])return;
+    if(t_cold>=300. || fabs(t-300.)>1.e-9 || tv!=tv_cold) {status[row]=64;return;}
+    result[3*row]=t_cold;result[3*row+1]=t;
+    result[3*row+2]=q[4]-frozen[4];
+    double atol[6],final[6],suggested;
+    for(int s=0;s<5;++s)atol[s]=1.e-12*rho;
+    atol[5]=1.e-12*fmax(q[10],1.);
+    Ros2Counts counts;
+    status[row]=ros2_advance(rho,q+1,q[4],q+5,1.2e-9,1.2e-9,1.e-8,atol,200000,
+        final,suggested,counts,coupled,false,nullptr,nullptr,nullptr,nullptr,false,true);
+    if(status[row]==ok)status[row]=validate_ros2_candidate(rho,q+1,q[4],final);
+}
+
+void wall_heat()
+{
+    constexpr int im=8,jm=7,km=6;
+    void *handle=nullptr;
+    check(astr_device_state_create(0,im,jm,km,5,1,&handle));
+    check(astr_device_air5_prepare(handle));
+    check(astr_device_air5_geometry_prepare(handle));
+    const AstrAir5ChemistryOptions options{1,0,0,1,1,32,0,1.e-9,1.e-13,0.,1.e-13};
+    check(astr_device_air5_chemistry_prepare(handle,&options));
+    check(astr_device_air5_wall_heat_prepare(handle));
+    AstrDeviceView q,carry,jac;
+    check(astr_device_state_view(handle,ASTR_DEVICE_Q,&q));
+    check(astr_device_state_view(handle,ASTR_DEVICE_AIR5_CARRY,&carry));
+    check(astr_device_state_view(handle,ASTR_DEVICE_JACOBIAN,&jac));
+    std::vector<double> before(size(q),-777.),after(size(q)),jvalue(size(jac),.002),
+        low(size(carry),1.e-22),after_low(size(carry));
+    const int points[6][3]={{2,1,1},{3,1,1},{2,2,1},{3,2,1},{2,0,1},{4,1,1}};
+    for(int row=0;row<6;++row) {
+        const int *p=points[row];double local[11];c17_cold_state(row==1?1:0,local);
+        if(row==2)local[4]+=2000.; // Warm, inside.
+        if(row==3)local[4]=0.;    // Invalid energy, inside.
+        for(int c=0;c<11;++c)before[offset(q,p[0],p[1],p[2],c)]=local[c];
+    }
+    check(astr_device_state_upload(handle,ASTR_DEVICE_Q,before.data(),before.size()*8));
+    check(astr_device_state_upload(handle,ASTR_DEVICE_JACOBIAN,jvalue.data(),jvalue.size()*8));
+    check(astr_device_state_upload(handle,ASTR_DEVICE_AIR5_CARRY,low.data(),low.size()*8));
+    const int first[3]={2,1,1},last[3]={3,2,1};
+    int nodes=0;double heat=0.;
+    check(astr_device_air5_wall_heat_apply(handle,first,last,300.,0,&nodes,&heat));
+    check(astr_device_state_download(handle,ASTR_DEVICE_Q,after.data(),after.size()*8));
+    check(astr_device_state_download(handle,ASTR_DEVICE_AIR5_CARRY,after_low.data(),after_low.size()*8));
+    for(int i=2;i<=3;++i) {
+        const size_t energy=offset(q,i,1,1,4),residue=offset(carry,i,1,1,4);
+        if(after[energy]<=before[energy])std::exit(65);
+        before[energy]=after[energy];low[residue]=after_low[residue];
+    }
+    if(nodes!=2 || std::memcmp(before.data(),after.data(),before.size()*8) ||
+        std::memcmp(low.data(),after_low.data(),low.size()*8))std::exit(66);
+    double *dev_values,values[6];int *dev_status,status[2];
+    check(cudaMalloc(&dev_values,sizeof(values)));check(cudaMalloc(&dev_status,sizeof(status)));
+    wall_heat_check<<<1,2>>>(q,dev_values,dev_status);
+    check(cudaDeviceSynchronize());
+    check(cudaMemcpy(status,dev_status,sizeof(status),cudaMemcpyDeviceToHost));
+    for(int code:status)check(code);
+    check(cudaMemcpy(values,dev_values,sizeof(values),cudaMemcpyDeviceToHost));
+    check(cudaFree(dev_values));check(cudaFree(dev_status));
+    if(fabs(heat-.002*(values[2]+values[5]))>1.e-12)std::exit(67);
+    std::printf("AIR5_WALL_HEAT_PASS %.10f -> %.10f K, %.10f -> %.10f K; heat=%.12g J; both ROS2 half-steps passed\n",
+        values[0],values[1],values[3],values[4],heat);
+    check(astr_device_state_destroy(&handle));
+}
+
 void extrapolation()
 {
     int *device=nullptr,status[4];
@@ -330,9 +456,17 @@ void extrapolation()
     extrapolation_check<<<1,4>>>(device);
     check(cudaDeviceSynchronize());
     check(cudaMemcpy(status,device,sizeof(status),cudaMemcpyDeviceToHost));
-    check(cudaFree(device));
     for(int code:status)check(code);
     std::puts("AIR5_EXTRAPOLATION_PASS captured C17 low-pressure transport and ROS2 half-step, cold/hot states and invalid energy");
+    cold_rate_check<<<1,4>>>(device);
+    check(cudaDeviceSynchronize());
+    check(cudaMemcpy(status,device,sizeof(status),cudaMemcpyDeviceToHost));
+    check(cudaFree(device));
+    for(int row=0;row<4;++row) {
+        if(status[row])std::fprintf(stderr,"AIR5 cold rate row=%d status=%d\n",row,status[row]);
+        check(status[row]);
+    }
+    std::puts("AIR5_COLD_RATE_PASS C17 step 369 frozen sources, Jacobians, ROS2 and 150/152 K reverse rates");
 }
 
 void fields(const std::vector<double> &input,const std::vector<int> &reference_status,const std::vector<double> &reference)
@@ -544,6 +678,7 @@ int main(int argc,char **argv)
     if(argc==2 && std::strcmp(argv[1],"--wall-velocity")==0) {wall_velocity();return 0;}
     if(argc==2 && std::strcmp(argv[1],"--open-faces")==0) {open_faces();return 0;}
     if(argc==2 && std::strcmp(argv[1],"--extrapolation")==0) {extrapolation();return 0;}
+    if(argc==2 && std::strcmp(argv[1],"--wall-heat")==0) {wall_heat();return 0;}
     if(argc==2 && std::strcmp(argv[1],"--sponge")==0) {
         MPI_Init(&argc,&argv);sponge();MPI_Finalize();return 0;
     }

@@ -231,6 +231,26 @@ __global__ void rhs_kernel(FaceFields fields,AstrDeviceView rhs,AstrDeviceView r
         at(rhs,p,c+1)=value;
     }
 }
+#ifdef ASTR_BUILD_TESTING
+struct ConvectionSample {double rhs[3][11];int status;};
+
+__global__ void convection_sample_kernel(FaceFields fields,AstrDeviceView ratio,const int8_t *mask,
+    Region shape,bool capturing,ConvectionSample *out)
+{
+    const int *p=shape.first;
+    NodeFaces faces{};
+    out->status=node_faces(fields,AstrDeviceView{},mask,shape,p,capturing,0,faces);
+    if(out->status)return;
+    for(int d=0;d<3;++d) {
+        const double l=face_ratio(ratio,p,d,p[d]-1),r=face_ratio(ratio,p,d,p[d]);
+        for(int c=0;c<11;++c) {
+            const double low=faces.ll[d][c]-faces.lr[d][c];
+            const double correction=fma(l,faces.l[d][c]-faces.ll[d][c],low);
+            out->rhs[d][c]=fma(-r,faces.r[d][c]-faces.lr[d][c],correction);
+        }
+    }
+}
+#endif
 int region_for(const astr::State &s,const int *ntypes,const int *first,const int *last,int capturing,Region &shape)
 {
     if(!ntypes || !first || !last || capturing<0 || capturing>1)return ASTR_DEVICE_INVALID_ARGUMENT;
@@ -318,6 +338,30 @@ extern "C" int astr_device_air5_convection_rhs(void *handle,const int ntypes[3],
         s.fields[ASTR_DEVICE_RHS].view,ratio,fluid,s.shock_mask,shape,capturing!=0,phase,s.air5_failure);
     return astr::finish_launch(s);
 }
+#ifdef ASTR_BUILD_TESTING
+extern "C" int astr_device_air5_convection_sample(void *handle,const int ntypes[3],const int p[3],
+    int capturing,double observed[33])
+{
+    auto &s=*static_cast<astr::State *>(handle);
+    Region shape{};
+    const int valid=region_for(s,ntypes,p,p,capturing,shape);
+    if(valid)return valid;
+    ConvectionSample *device=nullptr,host;
+    int status=static_cast<int>(cudaMalloc(&device,sizeof(host)));
+    if(status)return status;
+    convection_sample_kernel<<<1,1,0,s.stream>>>(face_fields(s),
+        s.fields[ASTR_DEVICE_AIR5_DIFFUSION_RATIO].view,s.shock_mask,shape,capturing!=0,device);
+    status=astr::finish_launch(s);
+    if(!status)status=static_cast<int>(cudaMemcpyAsync(&host,device,sizeof(host),cudaMemcpyDeviceToHost,s.stream));
+    if(!status)status=static_cast<int>(cudaStreamSynchronize(s.stream));
+    const int released=static_cast<int>(cudaFree(device));
+    if(status)return status;
+    if(released)return released;
+    if(host.status)return host.status;
+    for(int d=0;d<3;++d)for(int c=0;c<11;++c)observed[d*11+c]=host.rhs[d][c];
+    return 0;
+}
+#endif
 extern "C" int astr_device_air5_convection_read_report(void *handle,AstrAir5ConvectionReport *report)
 {
     if(!handle || !report)return ASTR_DEVICE_INVALID_ARGUMENT;
