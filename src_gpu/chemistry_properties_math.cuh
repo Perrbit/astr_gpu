@@ -100,6 +100,41 @@ __device__ inline int ev_from_tv(const double z[5],double tv,double &ev)
     for(int s=0;s<5;++s) ev+=z[s]*species_ev(s,tv);
     return finite(ev)?ok:nonfinite;
 }
+// On the standard bracket all nonzero theta/tv are in the ordinary exp range.
+__device__ inline double bracketed_ev(const double z[5],double tv)
+{
+    double ev=0.;
+    for(int s=0;s<5;++s) if(data::theta_v[s]>0.) {
+        const double theta=data::theta_v[s];
+        ev+=z[s]*(gas_constant(s)*theta/(exp(theta/tv)-1.));
+    }
+    return ev;
+}
+static __device__ __noinline__ int tv_from_ev_extended(const double z[5],double ev,double ev_upper,
+    double lower,double upper,double &tv)
+{
+    double ev_trial;
+    while(ev>ev_upper) {
+        lower=upper;
+        if(upper==DBL_MAX)return nonconverged;
+        upper=upper>DBL_MAX*.5?DBL_MAX:2.*upper;
+        const int status=ev_from_tv(z,upper,ev_upper);
+        if(status==nonfinite)break; // Overflow is an upper bracket for a finite target.
+        if(status!=ok)return status;
+    }
+    const double tolerance=8.*DBL_EPSILON*ev;
+    for(int iteration=0;iteration<96;++iteration) {
+        tv=lower+.5*(upper-lower);
+        if(tv<=0.) return nonconverged;
+        const int status=ev_from_tv(z,tv,ev_trial);
+        if(status==nonfinite) {upper=tv;continue;}
+        if(status!=ok) return status;
+        if(fabs(ev_trial-ev)<=tolerance) return ok;
+        if(ev_trial<ev) lower=tv;else upper=tv;
+        if(upper-lower<=8.*DBL_EPSILON*fmax(tv,1.)) return ok;
+    }
+    return nonconverged;
+}
 __device__ inline int tv_from_ev(const double z[5],double ev,double &tv)
 {
     tv=data::temperature_min;
@@ -110,31 +145,18 @@ __device__ inline int tv_from_ev(const double z[5],double ev,double &tv)
     double vibrating=0;
     for(int s=0;s<5;++s) if(data::theta_v[s]>0) vibrating+=z[s];
     if(vibrating<=DBL_MIN) return no_vibrational_capacity;
-    double ev_lower,ev_upper,ev_trial;
-    status=ev_from_tv(z,data::temperature_min,ev_lower);
-    if(status!=ok) return status;
-    status=ev_from_tv(z,data::temperature_max,ev_upper);
-    if(status!=ok) return status;
     double lower=data::temperature_min,upper=data::temperature_max;
-    const bool inside=ev>=ev_lower && ev<=ev_upper;
-    const double tolerance=8.*DBL_EPSILON*(inside?fmax(ev,1.):ev);
+    const double ev_lower=bracketed_ev(z,lower),ev_upper=bracketed_ev(z,upper);
+    if(!finite(ev_lower)||!finite(ev_upper))return nonfinite;
     if(ev==ev_lower)return ok;
     if(ev==ev_upper) { tv=upper;return ok; }
-    if(ev<ev_lower) { upper=lower;lower=0.; }
-    while(ev>ev_upper) {
-        lower=upper;
-        if(upper==DBL_MAX)return nonconverged;
-        upper=upper>DBL_MAX*.5?DBL_MAX:2.*upper;
-        status=ev_from_tv(z,upper,ev_upper);
-        if(status==nonfinite)break; // Overflow is an upper bracket for a finite target.
-        if(status!=ok)return status;
-    }
+    if(ev<ev_lower)return tv_from_ev_extended(z,ev,ev_lower,0.,lower,tv);
+    if(ev>ev_upper)return tv_from_ev_extended(z,ev,ev_upper,lower,upper,tv);
+    const double tolerance=8.*DBL_EPSILON*fmax(ev,1.);
     for(int iteration=0;iteration<96;++iteration) {
         tv=lower+.5*(upper-lower);
-        if(tv<=0.) return nonconverged;
-        status=ev_from_tv(z,tv,ev_trial);
-        if(status==nonfinite) {upper=tv;continue;}
-        if(status!=ok) return status;
+        const double ev_trial=bracketed_ev(z,tv);
+        if(!finite(ev_trial))return nonfinite;
         if(fabs(ev_trial-ev)<=tolerance) return ok;
         if(ev_trial<ev) lower=tv;else upper=tv;
         if(upper-lower<=8.*DBL_EPSILON*fmax(tv,1.)) return ok;
